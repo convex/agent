@@ -2,6 +2,7 @@
 
 import { convexTest } from "convex-test";
 import type { FunctionArgs } from "convex/server";
+import { getConvexSize } from "convex/values";
 import { describe, expect, test, vi } from "vitest";
 import { api, internal } from "./_generated/api.js";
 import type { Id } from "./_generated/dataModel.js";
@@ -2471,5 +2472,124 @@ describe("a new turn's order (issue #557)", () => {
       endOrder: deleted + 1,
     });
     expect(await send(t, threadId, "c")).toBe(deleted + 1);
+  });
+});
+
+describe("listing a thread's messages", () => {
+  test("splits a page that reads too much, bound by endCursor or not", async () => {
+    const t = convexTest({ schema, modules, transactionLimits: true });
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const big = "x".repeat(400_000);
+    let added = 0;
+    const add = async (count: number) => {
+      for (let batch = 0; batch < count / 5; batch++) {
+        await t.mutation(api.messages.addMessages, {
+          threadId,
+          messages: Array.from({ length: 5 }, () => ({
+            message: { role: "user" as const, content: `${added++} ${big}` },
+          })),
+        });
+      }
+    };
+    // convex-test checks the read limit but not the 16 MiB return limit.
+    const list = async (cursor: string | null, endCursor?: string) => {
+      const page = await t.query(api.messages.listMessagesByThreadId, {
+        threadId,
+        order: "desc",
+        paginationOpts: { numItems: 100, cursor, endCursor },
+      });
+      expect(getConvexSize(page)).toBeLessThanOrEqual(16 * 1024 * 1024);
+      return page;
+    };
+    // What usePaginatedQuery does: split a page at splitCursor while it reads
+    // too much, and load the next page from the last one's continueCursor.
+    const read = async (
+      cursor: string | null,
+      endCursor?: string,
+    ): Promise<number[]> => {
+      const page = await list(cursor, endCursor);
+      const listed =
+        page.pageStatus === "SplitRequired"
+          ? [
+              ...(await read(cursor, page.splitCursor!)),
+              ...(await read(page.splitCursor!, page.continueCursor)),
+            ]
+          : page.page.map((m) => Number(m.text!.split(" ", 1)[0]));
+      return endCursor !== undefined || page.isDone
+        ? listed
+        : [...listed, ...(await read(page.continueCursor))];
+    };
+    const newestFirst = () =>
+      Array.from({ length: added }, (_, i) => added - 1 - i);
+
+    await add(50);
+    expect(await read(null)).toEqual(newestFirst());
+
+    const first = await list(null);
+    await add(40);
+    expect([
+      ...(await read(null, first.continueCursor)),
+      ...(await read(first.continueCursor)),
+    ]).toEqual(newestFirst());
+  });
+
+  test("a bound page that comes back empty is not the end of the thread", async () => {
+    const t = convexTest({ schema, modules });
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const text = (status: "success" | "failed" | "pending") => ({
+      message: { role: "assistant" as const, content: "x".repeat(880_000) },
+      status,
+    });
+    const toolResult = (status: "success" | "failed" | "pending") => ({
+      message: {
+        role: "tool" as const,
+        content: [
+          {
+            type: "tool-result" as const,
+            toolCallId: "call",
+            toolName: "tool",
+            output: { type: "text" as const, value: "x".repeat(880_000) },
+          },
+        ],
+      },
+      status,
+    });
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [
+        { message: { role: "user", content: "older" } },
+        text("failed"),
+        text("pending"),
+        toolResult("success"),
+        toolResult("failed"),
+        toolResult("pending"),
+      ],
+    });
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "newest" } }],
+    });
+    const list = (cursor: string | null, endCursor?: string) =>
+      t.query(api.messages.listMessagesByThreadId, {
+        threadId,
+        order: "desc",
+        paginationOpts: { numItems: 100, cursor, endCursor },
+      });
+
+    // Each status and tool lane is read ahead, so the first message reads
+    // past the cap and the split's second half is empty.
+    const first = await list(null);
+    expect(first).toMatchObject({
+      page: [{ text: "newest" }],
+      pageStatus: "SplitRequired",
+      splitCursor: first.continueCursor,
+    });
+    expect(await list(first.splitCursor!, first.continueCursor)).toMatchObject({
+      page: [],
+      isDone: false,
+      continueCursor: first.continueCursor,
+    });
   });
 });

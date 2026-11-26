@@ -602,6 +602,37 @@ describe("useUIMessages over a filtered query", () => {
   });
 });
 
+describe("useUIMessages over pages the byte cap splits", () => {
+  test("emptying the older half of a split page leaves the rest to load", async () => {
+    const ids: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      const { messages } = await addMessages({
+        messages: [
+          { message: { role: "user", content: `${i} ${"x".repeat(800_000)}` } },
+        ],
+      });
+      ids.push(messages[0]._id);
+    }
+    const ui = renderUIMessages("ui", 50);
+    const listed = () =>
+      ui.results().map((m) => Number(m.text.split(" ", 1)[0]));
+    await ui.sync();
+    expect(listed()).toEqual([6, 7, 8, 9, 10, 11]);
+
+    await client.t.run((ctx) =>
+      ctx.runMutation(components.agent.messages.deleteByIds, {
+        messageIds: ids.slice(6, 11),
+      }),
+    );
+    await ui.sync();
+    while (ui.status() === "CanLoadMore") {
+      ui.loadMore(50);
+      await ui.sync();
+    }
+    expect(listed()).toEqual([0, 1, 2, 3, 4, 5, 11]);
+  });
+});
+
 describe("useThreadMessages when the first page ends inside an order", () => {
   function renderThreadMessages(
     initialNumItems: number,
