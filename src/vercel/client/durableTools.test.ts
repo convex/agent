@@ -591,6 +591,63 @@ test("an approved call and a call with its id in the step after it get different
   expect(pen.key).not.toBe(book.key);
 });
 
+test("a plain generation's calls approved one at a time with generate run once each, in one job scheduled by the last approval", async () => {
+  const t = createTest();
+  const threadId = await t.mutation((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  await t.action((ctx) =>
+    agent
+      .streamText(
+        ctx,
+        { threadId },
+        {
+          prompt: "Go.",
+          model: scripted(
+            toolStep([
+              { id: "a1", tool: "approvedPlace", input: { item: "book" } },
+              { id: "a2", tool: "approvedPlace", input: { item: "pen" } },
+            ]),
+          ),
+        },
+        deltas,
+      )
+      .then((result) => result.consumeStream()),
+  );
+  const approvalIds = (
+    (
+      await t.query((ctx) =>
+        ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+          threadId,
+          order: "asc",
+        }),
+      )
+    ).page as MessageDoc[]
+  )
+    .flatMap((m): { type: string; approvalId?: string }[] =>
+      Array.isArray(m.message?.content) ? m.message.content : [],
+    )
+    .flatMap((p) =>
+      p.type === "tool-approval-request" ? [p.approvalId!] : [],
+    );
+  expect(approvalIds).toHaveLength(2);
+  const done = scripted("Done.");
+  attempts.push((ctx, ids) => run(ctx, done, ids));
+  const approve = (approvalId: string) =>
+    t.mutation((ctx) =>
+      agent.approveToolCall(ctx, { threadId, approvalId, generate }),
+    );
+  // A job scheduled by the first approval would run a1 while a2 waits, and the
+  // second approval's job would supersede it without a1's result and run a1
+  // again.
+  expect("jobId" in (await approve(approvalIds[0]))).toBe(false);
+  expect("jobId" in (await approve(approvalIds[1]))).toBe(true);
+  await t.finishAllScheduledFunctions(() => {});
+  const orders = await t.run((ctx) => ctx.db.query("orders").collect());
+  expect(orders.map((o) => o.item)).toEqual(["book", "pen"]);
+  expect(done.doStreamCalls).toHaveLength(1);
+});
+
 test("a crash after a mutation committed in the step after an approval replays that step from its record", async () => {
   attempts.push((ctx, ids) =>
     run(

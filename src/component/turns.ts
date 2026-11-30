@@ -290,7 +290,7 @@ async function newestStep(ctx: MutationCtx, turn: Turn, since?: "anchor") {
 }
 
 type Part = { type: string; toolCallId?: string; approvalId?: string };
-const partsOf = (row: Row): Part[] =>
+const partsOf = (row: Pick<Row, "message">): Part[] =>
   Array.isArray(row.message?.content) ? (row.message.content as Part[]) : [];
 
 type Detected =
@@ -332,17 +332,25 @@ async function detect(
       (row, i) => i < step.length - 1 || row.message?.role === "assistant",
     )
     .reverse();
-  const calls = new Map<string, Id<"messages">>();
-  const requests = new Map<string, { call: string; row: Id<"messages"> }>();
+  const unresolved = unresolvedIn(rows);
+  return unresolved
+    ? { kind: "waiting", requestMessageId: unresolved._id }
+    : { kind: "answered" };
+}
+
+/**
+ * Of a step's rows, oldest first, the newest one with an approval request or
+ * tool call that no later row answers.
+ */
+function unresolvedIn<R extends Pick<Row, "message">>(rows: R[]) {
+  const calls = new Map<string, R>();
+  const requests = new Map<string, { call: string; row: R }>();
   for (const row of rows) {
     for (const part of partsOf(row)) {
-      if (part.type === "tool-call") calls.set(part.toolCallId!, row._id);
+      if (part.type === "tool-call") calls.set(part.toolCallId!, row);
       if (part.type === "tool-result") calls.delete(part.toolCallId!);
       if (part.type === "tool-approval-request") {
-        requests.set(part.approvalId!, {
-          call: part.toolCallId!,
-          row: row._id,
-        });
+        requests.set(part.approvalId!, { call: part.toolCallId!, row });
       }
       if (part.type === "tool-approval-response") {
         const request = requests.get(part.approvalId!);
@@ -351,11 +359,7 @@ async function detect(
       }
     }
   }
-  const unresolved =
-    [...requests.values()].at(-1)?.row ?? [...calls.values()].at(-1);
-  return unresolved
-    ? { kind: "waiting", requestMessageId: unresolved }
-    : { kind: "answered" };
+  return [...requests.values()].at(-1)?.row ?? [...calls.values()].at(-1);
 }
 
 type Ending =
@@ -1414,11 +1418,16 @@ export async function retryTurn(
   return jobId;
 }
 
-/** How an approval or tool output answers the turn its request belongs to. */
+/**
+ * How an approval or tool output answers the turn its request belongs to.
+ * `step` is the request's step after this save: its rows from the request on,
+ * oldest first, then the answer being saved.
+ */
 export async function planResponse(
   ctx: MutationCtx,
   request: Row,
   generate: string | undefined,
+  step: Pick<Row, "message">[],
 ): Promise<SaveTurn | undefined> {
   const turn = await turnOf(ctx, request);
   const caller = await callerJob(ctx);
@@ -1428,7 +1437,11 @@ export async function planResponse(
   }
   if (!live(turn)) {
     // A request of an ended turn takes its answer, but nothing continues it.
-    return generate === undefined || turn
+    // A plain request's answer starts a job only once it answers the step's
+    // last call or approval request, as detect waits for a live turn's: a job
+    // started by an earlier answer would be superseded by the next answer's
+    // planSend mid-run, and the next job wouldn't find its results.
+    return generate === undefined || turn || unresolvedIn(step)
       ? undefined
       : planSend(
           ctx,

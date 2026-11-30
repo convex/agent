@@ -1240,9 +1240,23 @@ export const respondToToolCallApprovals = mutation({
     // Read newest first through the request, so the first message read at
     // the request's order is that order's last step.
     const last = read.find((doc) => doc.order === request.order)!;
+    // The request's step for planResponse: the rows `read` holds at the
+    // request's order from its stepOrder on (it reads back to the request),
+    // oldest first.
+    const step = read
+      .filter(
+        (doc) =>
+          doc.order === request.order &&
+          doc.stepOrder >= request.stepOrder &&
+          doc.status !== "failed",
+      )
+      .reverse();
     const turnPlan =
       request.turnId || args.generate !== undefined
-        ? await planResponse(ctx, request, args.generate)
+        ? await planResponse(ctx, request, args.generate, [
+            ...step,
+            { message: plan.message },
+          ])
         : undefined;
     const saved = await addMessagesHandler(
       ctx,
