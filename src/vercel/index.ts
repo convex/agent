@@ -45,7 +45,6 @@ import {
   internalActionGeneric,
   internalMutationGeneric,
   type FunctionReference,
-  type FunctionVisibility,
   type GenericActionCtx,
   type GenericDataModel,
   type PaginationOptions,
@@ -54,10 +53,15 @@ import {
 } from "convex/server";
 import { convexToJson, v, type Value } from "convex/values";
 
-/** An action that generates a durable turn's reply to its prompt. */
+/**
+ * An internal action that generates a durable turn's reply to its prompt.
+ * `generateHandle` makes a function handle the component schedules with any
+ * thread's ids, so a public action here would let any client run it on any
+ * thread.
+ */
 type GenerateAction = FunctionReference<
   "action",
-  FunctionVisibility,
+  "internal",
   { threadId: string; promptMessageId: string }
 >;
 import type { threadFieldsSupportingPatch } from "../component/threads.js";

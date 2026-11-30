@@ -82,11 +82,13 @@ const app = defineTestApp({
 });
 const components = app.components;
 type Ids = { threadId: string; promptMessageId: string };
-const generate = makeFunctionReference<"action", Ids>("durable:generate");
+const generate = makeFunctionReference<"action", Ids>(
+  "durable:generate",
+) as unknown as FunctionReference<"action", "internal", Ids>;
 const attempts: ((ctx: ActionCtx, ids: Ids) => Promise<void>)[] = [];
 const { createTest } = app.defineModules({
   durable: {
-    generate: app.action({
+    generate: app.internalAction({
       args: { threadId: v.string(), promptMessageId: v.string() },
       handler: async (ctx, ids) => {
         await attempts.shift()!(ctx as ActionCtx, ids);
