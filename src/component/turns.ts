@@ -473,8 +473,26 @@ async function handOff(ctx: MutationCtx, turn: Turn, to: To) {
       }
     }
     if (to.newRow) {
+      // A timed-out row whose dead job recorded its step (tools.recordToolStep
+      // or tools.runToolMutation) goes back to pending under the new job, like
+      // the open rows patched above, so the job adopts it and tools.replay
+      // finds the step and results under the same messageId: a committed
+      // mutation or execute call doesn't run again. It keeps the text the
+      // timeout saved until the replayed step's save replaces it. Rows with
+      // no record are deleted, and the new job writes a new row.
       for (const row of await members(ctx, turn, "failed", "anchor")) {
-        if (row.error === TIMED_OUT) await deleteMessage(ctx, row);
+        if (row.error !== TIMED_OUT) continue;
+        const recorded = await ctx.db
+          .query("toolSteps")
+          .withIndex("messageId", (q) => q.eq("messageId", row._id))
+          .first();
+        if (recorded) {
+          await ctx.db.patch("messages", row._id, {
+            status: "pending",
+            error: undefined,
+            jobId: to.job,
+          });
+        } else await deleteMessage(ctx, row);
       }
     }
     await ctx.db.patch("turns", turn._id, {

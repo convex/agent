@@ -1,4 +1,4 @@
-import { beforeEach, expect, test } from "vitest";
+import { beforeEach, expect, test, vi } from "vitest";
 import { v } from "convex/values";
 import {
   defineSchema,
@@ -1177,4 +1177,177 @@ test("calls approved one at a time each keep the message that asked for them", a
     ["pen", `${requested}:a2`],
     ["cup", expect.not.stringContaining(requested)],
   ]);
+});
+
+const placingText = (): LanguageModelV4StreamPart[] => [
+  { type: "text-start", id: "t" },
+  { type: "text-delta", id: "t", delta: "Placing." },
+  { type: "text-end", id: "t" },
+];
+
+// A model that places the book unless its prompt shows the book was placed,
+// as a real model asked again would.
+function placesOnce() {
+  let n = 0;
+  return mockModel({
+    doStream: async (options: { prompt: unknown }) => {
+      const placed = JSON.stringify(options.prompt).includes("placed book");
+      return scripted(
+        placed
+          ? "Done."
+          : toolStep(
+              [{ id: `p${n++}`, tool: "place", input: { item: "book" } }],
+              placingText(),
+            ),
+      ).doStream(options as never);
+    },
+  } as never) as MockLanguageModel;
+}
+
+// Runs the submitted job until `dead`, lets the stream's 10-minute timeout
+// fail its reply (timeoutTurnStream), then retries and runs the retry.
+async function timesOutThenRetries(
+  s: Awaited<ReturnType<typeof submitted>>,
+  dead: () => boolean,
+) {
+  for (let i = 0; i < 5000 && !dead(); i++) {
+    await vi.advanceTimersByTimeAsync(1);
+  }
+  expect(dead()).toBe(true);
+  await s.t.finishInProgressScheduledFunctions();
+  await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
+  await s.t.finishInProgressScheduledFunctions();
+  const timedOut = (await s.docs()).map((m) => [m.status, m.error, m.text]);
+  expect(
+    await s.t.mutation((ctx) => agent.retryGeneration(ctx, s.ids)),
+  ).not.toBeNull();
+  const retrying = (await s.docs()).map((m) => [m.status, m.text]);
+  await s.t.finishAllScheduledFunctions(vi.runAllTimers);
+  return { timedOut, retrying };
+}
+
+test("a mutation call committed by a job that died before its step saved runs once when retried after its stream timed out", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    let committed = false;
+    let dead = false;
+    // Dies at the step's save, after its mutation committed and its text
+    // streamed.
+    attempts.push(
+      dying(placesOnce(), (args) => {
+        committed ||= "handle" in args;
+        dead ||= committed && "messages" in args;
+        return dead;
+      }),
+    );
+    attempts.push((ctx, ids) => run(ctx, placesOnce(), ids));
+    const s = await submitted();
+    const { timedOut, retrying } = await timesOutThenRetries(s, () => dead);
+    // The timeout ends the reply failed with what it streamed, including the
+    // mutation's streamed result as a tool row, which has no record.
+    expect(timedOut).toEqual([
+      ["success", undefined, "Go."],
+      ["failed", "timeout", "Placing."],
+      ["failed", "timeout", undefined],
+    ]);
+    // The retry reopens the recorded row, keeping its text, and deletes the
+    // tool row; the replayed step's save then replaces the row's content.
+    expect(retrying).toEqual([
+      ["success", "Go."],
+      ["pending", "Placing."],
+    ]);
+    const [book] = await s.orders();
+    expect([book.item, book.key]).toEqual([
+      "book",
+      `${await s.callRow("p0")}:p0`,
+    ]);
+    // The replayed call's body runs again, and gets back its recorded result.
+    expect(keys).toEqual([book.key, book.key]);
+    expect(
+      (await s.docs()).map((m) => [m.message?.role, m.status, m.text]),
+    ).toEqual([
+      ["user", "success", "Go."],
+      ["assistant", "success", "Placing."],
+      ["tool", "success", undefined],
+      ["assistant", "success", "Done."],
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("an execute call interrupted by a job that died runs its resume under the same key when retried after its stream timed out", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    holds.add("c0");
+    let dead = false;
+    attempts.push(async (ctx, ids) => {
+      const runMutation = ((ref: never, args: object) =>
+        dead
+          ? forever
+          : ctx.runMutation(ref, args as never)) as ActionCtx["runMutation"];
+      run(
+        { ...ctx, runMutation },
+        scripted(toolStep([{ id: "c0", tool: "charge" }])),
+        ids,
+      ).catch(() => {});
+      await charging.opened;
+      dead = true;
+      throw new Error("crashed");
+    });
+    attempts.push((ctx, ids) => run(ctx, scripted("Done."), ids));
+    const s = await submitted();
+    await timesOutThenRetries(s, () => dead);
+    expect(keys.map((k) => k.split(" ")[0])).toEqual(["charged", "resumed"]);
+    expect(keys[1].split(" ")[1]).toBe(keys[0].split(" ")[1]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("an approved call's result on its continuation's reply survives a retry after the continuation's stream timed out", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    attempts.push((ctx, ids) =>
+      run(
+        ctx,
+        scripted(
+          toolStep([
+            { id: "a1", tool: "approvedPlace", input: { item: "book" } },
+          ]),
+        ),
+        ids,
+      ),
+    );
+    let committed = false;
+    let dead = false;
+    attempts.push(
+      dying(scripted("Half."), (args) => {
+        if (committed) return (dead = true);
+        committed = "handle" in args;
+        return false;
+      }),
+    );
+    const done = scripted("Done.");
+    attempts.push((ctx, ids) => run(ctx, done, ids));
+    const s = await submitted();
+    await s.t.finishAllScheduledFunctions(vi.runAllTimers);
+    const approvalId = (await s.docs())
+      .flatMap((m): { type: string; approvalId?: string }[] =>
+        Array.isArray(m.message?.content) ? m.message.content : [],
+      )
+      .find((p) => p.type === "tool-approval-request")!.approvalId!;
+    await s.t.mutation((ctx) =>
+      agent.approveToolCall(ctx, {
+        threadId: s.ids.threadId,
+        approvalId,
+        generate,
+      }),
+    );
+    await timesOutThenRetries(s, () => dead);
+    expect((await s.orders()).map((o) => o.item)).toEqual(["book"]);
+    expect(promptOf(done, 0)).toContain("placed book");
+  } finally {
+    vi.useRealTimers();
+  }
 });
