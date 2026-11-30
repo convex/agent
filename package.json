@@ -134,7 +134,7 @@
     "convex-helpers": "0.1.134",
     "convex-test": "0.0.67",
     "dayjs": "1.11.20",
-    "dotenv": "18.0.1",
+    "dotenv": "18.0.10",
     "eslint": "10.13.0",
     "eslint-plugin-react-hooks": "7.1.1",
     "eslint-plugin-react-refresh": "0.5.2",
