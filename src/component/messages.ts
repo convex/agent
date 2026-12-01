@@ -1198,11 +1198,12 @@ function getMessage(
   threadId: Id<"threads"> | undefined,
   userId?: string,
 ) {
-  const scope = threadId
-    ? { threadId, userId }
-    : userId
-      ? { userId }
-      : undefined;
+  const scope =
+    threadId !== undefined
+      ? { threadId, userId }
+      : userId !== undefined
+        ? { userId }
+        : undefined;
   return scope
     ? getInScope(ctx, "messages", messageId, scope)
     : ctx.db.get("messages", messageId);

@@ -2623,7 +2623,7 @@ describe("context reads treat another thread's message like a missing one", () =
     const threadId = await newThread();
     const otherThreadId = await newThread();
     const own = await add(threadId, "apples one");
-    await add(threadId, "apples two");
+    const ownLater = await add(threadId, "apples two");
     const foreign = await add(otherThreadId, "apples secret");
     await add(otherThreadId, "apples later");
     const missing = await add(threadId, "gone");
@@ -2637,13 +2637,23 @@ describe("context reads treat another thread's message like a missing one", () =
       embeddings: { model: "m", dimension: 128, vectors: [vector] },
     });
     const stranger = messages[0]._id as Id<"messages">;
-    return { t, userId, threadId, newThread, own, foreign, stranger, missing };
+    return {
+      t,
+      userId,
+      threadId,
+      newThread,
+      own,
+      ownLater,
+      foreign,
+      stranger,
+      missing,
+    };
   }
   const outcome = <T>(result: Promise<T>) =>
     result.catch((e: Error) => `throws: ${e.message}`);
 
   test("listMessagesByThreadId and cloneThread", async () => {
-    const { t, threadId, newThread, foreign, missing } = await setup();
+    const { t, threadId, newThread, own, foreign, missing } = await setup();
     const list = (upToAndIncludingMessageId: Id<"messages">) =>
       outcome(
         t.query(api.messages.listMessagesByThreadId, {
@@ -2661,12 +2671,14 @@ describe("context reads treat another thread's message like a missing one", () =
         }),
       );
 
+    expect(await list(own)).toMatchObject({ page: [{ text: "apples one" }] });
     expect(await list(foreign)).toEqual(await list(missing));
+    expect(await clone(own)).toBe(1);
     expect(await clone(foreign)).toEqual(await clone(missing));
   });
 
   test("textSearch", async () => {
-    const { t, threadId, foreign, missing } = await setup();
+    const { t, threadId, ownLater, foreign, missing } = await setup();
     const search = (targetMessageId: Id<"messages">, text?: string) =>
       outcome(
         t.query(api.messages.textSearch, {
@@ -2677,14 +2689,19 @@ describe("context reads treat another thread's message like a missing one", () =
         }),
       );
 
+    expect(await search(ownLater)).toMatchObject([{ text: "apples one" }]);
     expect(await search(foreign)).toEqual(await search(missing));
+    expect(await search(ownLater, "apples")).toMatchObject([
+      { text: "apples one" },
+    ]);
     expect(await search(foreign, "apples")).toEqual(
       await search(missing, "apples"),
     );
   });
 
   test("searchMessages", async () => {
-    const { t, userId, threadId, foreign, stranger, missing } = await setup();
+    const { t, userId, threadId, ownLater, foreign, stranger, missing } =
+      await setup();
     const byTarget = (targetMessageId: Id<"messages">) =>
       outcome(
         t.action(api.messages.searchMessages, {
@@ -2708,12 +2725,21 @@ describe("context reads treat another thread's message like a missing one", () =
         }),
       );
 
+    expect(await byTarget(ownLater)).toMatchObject([
+      { text: "apples one" },
+      { text: "apples two" },
+    ]);
     expect(await byTarget(foreign)).toEqual(await byTarget(missing));
+    expect(await acrossThreads(ownLater)).toMatchObject([
+      { text: "apples one" },
+      { text: "apples secret" },
+      { text: "apples later" },
+    ]);
     expect(await acrossThreads(stranger)).toEqual(await acrossThreads(missing));
   });
 
   test("textSearch and searchMessages across a user's threads", async () => {
-    const { t, userId, stranger, missing } = await setup();
+    const { t, userId, ownLater, stranger, missing } = await setup();
     const textSearch = (targetMessageId: Id<"messages">) =>
       outcome(
         t.query(api.messages.textSearch, {
@@ -2733,6 +2759,11 @@ describe("context reads treat another thread's message like a missing one", () =
       );
 
     expect(await textSearch(stranger)).toEqual(await textSearch(missing));
+    expect(await vectorSearch(ownLater)).toMatchObject([
+      { text: "apples one" },
+      { text: "apples secret" },
+      { text: "apples later" },
+    ]);
     expect(await vectorSearch(stranger)).toEqual(await vectorSearch(missing));
   });
 
@@ -2751,7 +2782,7 @@ describe("context reads treat another thread's message like a missing one", () =
         })
       ).messages[0]._id as Id<"messages">;
     const stranger = await add("stranger", "apples stranger");
-    await add(userId, "apples after the stranger");
+    const own = await add(userId, "apples after the stranger");
     const search = (targetMessageId: Id<"messages">) =>
       outcome(
         t.action(api.messages.searchMessages, {
@@ -2765,6 +2796,12 @@ describe("context reads treat another thread's message like a missing one", () =
         }),
       );
 
+    expect(await search(own)).toMatchObject([
+      { text: "apples one" },
+      { text: "apples secret" },
+      { text: "apples two" },
+      { text: "apples later" },
+    ]);
     expect(await search(stranger)).toEqual(await search(missing));
   });
 
@@ -2786,5 +2823,18 @@ describe("context reads treat another thread's message like a missing one", () =
     expect(await fields(foreign)).toEqual(await fields(missing));
     expect(await byIds(own)).toMatchObject([{ _id: own }]);
     expect(await byIds(foreign)).toEqual(await byIds(missing));
+  });
+
+  test("getMessageSearchFields scoped to an empty userId", async () => {
+    const { t, stranger, missing } = await setup();
+    const fields = (messageId: Id<"messages">) =>
+      outcome(
+        t.query(api.messages.getMessageSearchFields, {
+          messageId,
+          searchAllMessagesForUserId: "",
+        }),
+      );
+
+    expect(await fields(stranger)).toEqual(await fields(missing));
   });
 });
