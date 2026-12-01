@@ -621,6 +621,7 @@ describe("generateText", () => {
     const r = await go({ runner: "generateText", deletePromptInTool: true });
     expect(r.modelCalls).toBe(1);
     expect(r.error).toBe("The prompt message was deleted");
+    expect(r.saved).toEqual([failed(EMPTY, "Message deleted")]);
   });
 });
 

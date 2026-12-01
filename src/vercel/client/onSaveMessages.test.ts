@@ -579,6 +579,27 @@ test("deleting a message, messages, a range or a thread is reported", async () =
   ]);
 });
 
+test("deleting a prompt reports the delete, then its pending reply's failure", async () => {
+  const { t, threadId, state } = await setup();
+  await t.mutation(component.messages.addMessages, {
+    threadId,
+    messages: [
+      { message: { role: "user", content: "gone" } },
+      { message: { role: "assistant", content: [] }, status: "pending" },
+    ],
+  });
+  const { messages: saved } = await state();
+  await t.mutation(api.hook.remove, {
+    threadId,
+    messageIds: [saved[0].messageId],
+  });
+  const { messages, reports } = await state();
+  expect(messages).toEqual([{ ...saved[1], status: "failed" }]);
+  expect(reports).toEqual([
+    [as("delete", saved[0]), as("update", messages[0])],
+  ]);
+});
+
 // Each thread's report is its own scheduled function, under Convex's limit of
 // 1,000 per mutation.
 test("a delete spanning more than 1,000 threads fails whole", async () => {
