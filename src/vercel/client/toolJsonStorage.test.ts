@@ -1,18 +1,21 @@
 import { expect, test } from "vitest";
 import { v } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
-import { tool } from "ai";
+import { dynamicTool, stepCountIs, tool } from "ai";
 import { z } from "zod/v4";
 import {
   Agent,
   createThread,
   createTool,
   deriveUIMessagesFromDeltas,
+  fromUIMessages,
   listMessages,
   listUIMessages,
+  saveMessages,
   toUIMessages,
 } from "../index.js";
 import { toModelMessage } from "../mapping.js";
+import { decodeUIMessageToolJson } from "../UIMessages.js";
 import { app, components } from "./setup.test.js";
 import { mockModel } from "./mockModel.js";
 
@@ -58,8 +61,48 @@ const approvalAgent = new Agent(components.agent, {
   },
 });
 
+// What @ai-sdk/mcp passes on from an MCP server's tool `_meta`.
+const toolMetadata = { $ref: "#/$defs/item", 名前: "人口" };
+const metadataAgent = new Agent(components.agent, {
+  name: "tool-metadata-json",
+  languageModel: mockModel({
+    contentSteps: [
+      [
+        {
+          type: "tool-call",
+          toolCallId: "call",
+          toolName: "lookup",
+          input: JSON.stringify({ city: "Paris" }),
+        },
+      ],
+      [{ type: "text", text: "Found." }],
+    ],
+  }),
+  tools: {
+    lookup: dynamicTool({
+      title: "Lookup",
+      metadata: toolMetadata,
+      inputSchema: z.object({ city: z.string() }),
+      execute: async () => "found",
+    }),
+  },
+  stopWhen: stepCountIs(2),
+});
+
 const { createTest, api } = app.defineModules({
   toolJson: {
+    metadata: app.action({
+      args: { threadId: v.string() },
+      handler: async (ctx, { threadId }) => {
+        const result = await metadataAgent.streamText(
+          ctx,
+          { threadId },
+          { prompt: "Look up Paris" },
+          { saveStreamDeltas: true },
+        );
+        await result.consumeStream();
+      },
+    }),
     approvalRequest: app.action({
       args: { threadId: v.string() },
       handler: async (ctx, { threadId }) => {
@@ -329,5 +372,66 @@ test("approves a call whose model input has a $ref key", async () => {
       type: "tool-result",
       output: { type: "text", value: "rent!" },
     }),
+  );
+});
+
+test("saves, streams and lists a tool whose metadata has a $ref key", async () => {
+  const t = createTest();
+  const threadId = await t.run((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  await t.action(api.toolJson.metadata, { threadId });
+  const lookup = expect.objectContaining({
+    type: "dynamic-tool",
+    toolName: "lookup",
+    state: "output-available",
+    title: "Lookup",
+    toolMetadata,
+  });
+
+  const streams = await t.query(components.agent.streams.list, {
+    threadId,
+    statuses: ["finished"],
+  });
+  const deltas = await t.query(components.agent.streams.listDeltas, {
+    threadId,
+    cursors: streams.map(({ streamId }) => ({ streamId, cursor: 0 })),
+  });
+  const streamed = await deriveUIMessagesFromDeltas(threadId, streams, deltas);
+  expect(streamed.flatMap(({ parts }) => parts)).toContainEqual(lookup);
+
+  const { page } = await storedToolParts(t, threadId);
+  expect(toUIMessages(page).flatMap(({ parts }) => parts)).toContainEqual(
+    lookup,
+  );
+  const ui = await t.query(api.toolJson.list, { threadId, paginationOpts });
+  expect(
+    ui.page.map(decodeUIMessageToolJson).flatMap(({ parts }) => parts),
+  ).toContainEqual(lookup);
+});
+
+test("saves a listed UI message whose tool metadata has a $ref key", async () => {
+  const t = createTest();
+  const threadId = await t.run((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  await t.action(api.toolJson.metadata, { threadId });
+  const ui = await t.query(api.toolJson.list, { threadId, paginationOpts });
+  const docs = await fromUIMessages(ui.page, { threadId });
+  expect(docs.map(({ message }) => message?.content).flat()).toContainEqual(
+    expect.objectContaining({ type: "tool-call", toolMetadata }),
+  );
+
+  const savedThreadId = await t.run(async (ctx) => {
+    const savedThreadId = await createThread(ctx, components.agent, {});
+    await saveMessages(ctx, components.agent, {
+      threadId: savedThreadId,
+      messages: docs.map(({ message }) => message!),
+    });
+    return savedThreadId;
+  });
+  const { page } = await storedToolParts(t, savedThreadId);
+  expect(toUIMessages(page).flatMap(({ parts }) => parts)).toContainEqual(
+    expect.objectContaining({ type: "dynamic-tool", toolMetadata }),
   );
 });
