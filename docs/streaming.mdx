@@ -448,10 +448,6 @@ async function stream(ctx: ActionCtx, threadId: string, order: number) {
     model: convexGateway("openai/gpt-5-mini"),
     prompt: "Tell me a joke",
     abortSignal: streamer.abortController.signal,
-    onError: (error) => {
-      console.error(error);
-      streamer.fail(errorToString(error.error));
-    },
   });
 
   // We could await here if we wanted to wait for the stream to finish,
@@ -469,6 +465,11 @@ async function stream(ctx: ActionCtx, threadId: string, order: number) {
   };
 }
 ```
+
+When the stream has an error part, `consumeStream` saves every part it reads,
+then ends the stream as aborted. Don't call `streamer.fail` from `onError`: the
+AI SDK calls `onError` before the parts ahead of the error reach
+`consumeStream`, and failing the stream there drops them.
 
 To fetch the deltas for the client, you can use the `syncStreams` function, as
 you would with normal Agent streaming. If you don't want to fetch the
