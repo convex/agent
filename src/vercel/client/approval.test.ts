@@ -512,6 +512,35 @@ const submitDenialForDenialAgent = app.mutation({
   },
 });
 
+const testApproveFlowWithZeroRecent = app.action({
+  args: {},
+  handler: async (ctx): Promise<{ secondText: string }> => {
+    const { thread } = await approvalAgent.createThread(ctx, { userId: "u1" });
+    await approvalAgent.saveMessage(ctx, {
+      threadId: thread.threadId,
+      userId: "u1",
+      message: { role: "user", content: "Earlier unrelated turn" },
+    });
+
+    const result1 = await thread.generateText({
+      prompt: "Delete test.txt",
+    });
+    const approvalId = getApprovalIdFromSavedMessages(result1.savedMessages);
+
+    const { messageId } = await ctx.runMutation(
+      api.approval.submitApprovalForApprovalAgent,
+      { threadId: thread.threadId, approvalId },
+    );
+
+    const result2 = await thread.generateText(
+      { promptMessageId: messageId },
+      { contextOptions: { recentMessages: 0 } },
+    );
+
+    return { secondText: result2.text };
+  },
+});
+
 const { api, createTest } = app.defineModules({
   approval: {
     testApproveFlow,
@@ -519,6 +548,7 @@ const { api, createTest } = app.defineModules({
     testApproveFlowWithInterveningMessage,
     testMultiToolApproveFlow,
     testTransformApproveFlow,
+    testApproveFlowWithZeroRecent,
     submitApprovalForTransformAgent,
     submitApprovalForMultiToolAgent,
     submitApprovalForApprovalAgent,
@@ -626,5 +656,14 @@ describe("Tool Approval Workflow", () => {
       },
     ]);
     expect(result.secondText).toBe("Wired.");
+  });
+
+  test("approve continuation succeeds when contextOptions.recentMessages is 0", async () => {
+    const t = createTest();
+    const result = await t.action(
+      api.approval.testApproveFlowWithZeroRecent,
+      {},
+    );
+    expect(result.secondText).toBe("Done! I deleted test.txt.");
   });
 });

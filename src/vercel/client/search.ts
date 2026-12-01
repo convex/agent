@@ -669,11 +669,14 @@ export async function fetchContextWithPrompt(
     },
   );
 
-  const promptMessageIndex = args.promptMessageId
-    ? recentMessages.findIndex((m) => m._id === args.promptMessageId)
+  let effectiveRecentMessages = recentMessages;
+  let promptMessageIndex = args.promptMessageId
+    ? effectiveRecentMessages.findIndex((m) => m._id === args.promptMessageId)
     : -1;
   let promptMessage =
-    promptMessageIndex !== -1 ? recentMessages[promptMessageIndex] : undefined;
+    promptMessageIndex !== -1
+      ? effectiveRecentMessages[promptMessageIndex]
+      : undefined;
   if (
     !promptMessage &&
     args.promptMessageId &&
@@ -682,22 +685,66 @@ export async function fetchContextWithPrompt(
     const [fetched] = await ctx.runQuery(component.messages.getMessagesByIds, {
       messageIds: [args.promptMessageId],
     });
-    if (
+    const matchesScope =
       fetched &&
       fetched.status === "success" &&
-      (!threadId || fetched.threadId === threadId) &&
-      !(args.contextOptions.excludeToolMessages && fetched.tool)
-    ) {
-      promptMessage = fetched;
+      (threadId ? fetched.threadId === threadId : Boolean(userId)) &&
+      (!userId || fetched.userId === userId);
+    if (matchesScope) {
+      if (fetched.message?.role === "tool" || fetched.stepOrder > 0) {
+        // Load the complete order being continued so tool calls / approval
+        // requests in the same order are available (e.g. approvalContinuation),
+        // without loading earlier orders.
+        const orderThreadId = threadId ?? fetched.threadId;
+        const page: MessageDoc[] = [];
+        const pageSize = Math.min(
+          Math.max(fetched.stepOrder + 1, 1),
+          MAX_ORDER_COMPLETION_MESSAGES,
+        );
+        const fetchOrderPage = (pageCursor: string | null) =>
+          ctx.runQuery(component.messages.listMessagesByThreadId, {
+            threadId: orderThreadId,
+            excludeToolMessages: args.contextOptions?.excludeToolMessages,
+            paginationOpts: { numItems: pageSize, cursor: pageCursor },
+            upToAndIncludingMessageId: args.promptMessageId,
+            order: "desc",
+            statuses: ["success"],
+          });
+        let cursor: string | null = null;
+        let isDone = false;
+        while (!isDone) {
+          const batch = await fetchOrderPage(cursor);
+          const sameOrder = batch.page.filter((m) => m.order === fetched.order);
+          page.push(...sameOrder);
+          isDone =
+            batch.isDone ||
+            !batch.continueCursor ||
+            sameOrder.length < batch.page.length ||
+            page.at(-1)?.stepOrder === 0;
+          cursor = batch.continueCursor;
+        }
+        effectiveRecentMessages = filterOutOrphanedToolMessages(sorted(page));
+        promptMessageIndex = effectiveRecentMessages.findIndex(
+          (m) => m._id === args.promptMessageId,
+        );
+        promptMessage =
+          promptMessageIndex !== -1
+            ? effectiveRecentMessages[promptMessageIndex]
+            : undefined;
+      } else {
+        promptMessage = fetched;
+      }
     }
   }
-  let prePromptDocs = recentMessages;
+  let prePromptDocs = effectiveRecentMessages;
   const messages = args.messages ?? [];
   let existingResponseDocs: MessageDoc[] = [];
   if (promptMessage) {
     if (promptMessageIndex !== -1) {
-      prePromptDocs = recentMessages.slice(0, promptMessageIndex);
-      existingResponseDocs = recentMessages.slice(promptMessageIndex + 1);
+      prePromptDocs = effectiveRecentMessages.slice(0, promptMessageIndex);
+      existingResponseDocs = effectiveRecentMessages.slice(
+        promptMessageIndex + 1,
+      );
     }
     if (promptArray.length === 0) {
       // If they didn't override the prompt, use the existing prompt message.
@@ -722,12 +769,16 @@ export async function fetchContextWithPrompt(
     }
   }
 
-  const searchDocs = promptMessage
-    ? searchMessages.filter((m) => m._id !== promptMessage._id)
+  const excludedSearchIds = new Set(effectiveRecentMessages.map((m) => m._id));
+  if (promptMessage) {
+    excludedSearchIds.add(promptMessage._id);
+  }
+  const searchDocs = excludedSearchIds.size
+    ? searchMessages.filter((m) => !excludedSearchIds.has(m._id))
     : searchMessages;
   const continuation =
     args.prompt === undefined
-      ? approvalContinuation(promptMessage, searchDocs, recentMessages)
+      ? approvalContinuation(promptMessage, searchDocs, effectiveRecentMessages)
       : undefined;
   const search = docsToModelMessages(searchDocs);
   const recent = docsToModelMessages(prePromptDocs);

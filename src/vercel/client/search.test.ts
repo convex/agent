@@ -1252,21 +1252,18 @@ describe("search.ts", () => {
         },
       });
 
-      expect(result.messages.at(-1)).toEqual({
-        role: "user",
-        content: "What was the mango keyword?",
-      });
-      const promptOccurrences = result.messages.filter(
-        (m) => m.content === "What was the mango keyword?",
-      );
-      expect(promptOccurrences).toHaveLength(1);
+      expect(result.messages.map((m) => m.content)).toEqual([
+        "Remember the secret keyword mango",
+        "What was the mango keyword?",
+      ]);
       expect(result.order).toBe(promptDoc.order);
       expect(result.stepOrder).toBe(promptDoc.stepOrder);
     });
 
-    it("ignores pending or cross-thread promptMessageId when recentMessages is 0", async () => {
+    it("ignores pending, cross-thread, or cross-user promptMessageId when recentMessages is 0", async () => {
       const threadId = await createTestThread("user559-guard");
       const otherThreadId = await createTestThread("user559-guard");
+      const otherUserThreadId = await createTestThread("user559-other");
       const { messages: pendingSaved } = await t.run((mutCtx) =>
         saveMessages(mutCtx, components.agent, {
           threadId,
@@ -1275,11 +1272,27 @@ describe("search.ts", () => {
           metadata: [{ status: "pending" }],
         }),
       );
+      const { messages: ownSaved } = await t.run((mutCtx) =>
+        saveMessages(mutCtx, components.agent, {
+          threadId,
+          userId: "user559-guard",
+          messages: [{ role: "user", content: "Own thread prompt" }],
+          metadata: [{}],
+        }),
+      );
       const { messages: otherSaved } = await t.run((mutCtx) =>
         saveMessages(mutCtx, components.agent, {
           threadId: otherThreadId,
           userId: "user559-guard",
           messages: [{ role: "user", content: "Other thread prompt" }],
+          metadata: [{}],
+        }),
+      );
+      const { messages: otherUserSaved } = await t.run((mutCtx) =>
+        saveMessages(mutCtx, components.agent, {
+          threadId: otherUserThreadId,
+          userId: "user559-other",
+          messages: [{ role: "user", content: "Other user secret prompt" }],
           metadata: [{}],
         }),
       );
@@ -1315,6 +1328,40 @@ describe("search.ts", () => {
       );
       expect(crossThreadResult.messages).toEqual([]);
       expect(crossThreadResult.order).toBeUndefined();
+
+      // User-only lookup (threadId omitted) must enforce userId boundary.
+      const crossUserResult = await fetchContextWithPrompt(
+        ctx,
+        components.agent,
+        {
+          ...baseArgs,
+          userId: "user559-guard",
+          threadId: undefined,
+          prompt: undefined,
+          messages: undefined,
+          promptMessageId: otherUserSaved[0]._id,
+          contextOptions: { recentMessages: 0 },
+        },
+      );
+      expect(crossUserResult.messages).toEqual([]);
+      expect(crossUserResult.order).toBeUndefined();
+
+      const sameUserThreadlessResult = await fetchContextWithPrompt(
+        ctx,
+        components.agent,
+        {
+          ...baseArgs,
+          userId: "user559-guard",
+          threadId: undefined,
+          prompt: undefined,
+          messages: undefined,
+          promptMessageId: ownSaved[0]._id,
+          contextOptions: { recentMessages: 0 },
+        },
+      );
+      expect(sameUserThreadlessResult.messages).toEqual([
+        { role: "user", content: "Own thread prompt" },
+      ]);
     });
   });
 
