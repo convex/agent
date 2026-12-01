@@ -741,6 +741,8 @@ describe("threads", () => {
       threadId,
       messages: [{ message: { role: "user", content: "hi" } }],
     });
+    const before = await t.run((ctx) => ctx.db.query("threadOrders").collect());
+    expect(before.map((row) => row.threadId)).toEqual([threadId]);
     await remove(t, threadId);
     const counters = await t.run((ctx) =>
       ctx.db.query("threadOrders").collect(),
