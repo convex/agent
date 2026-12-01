@@ -18,6 +18,7 @@ import {
 } from "./_generated/server.js";
 import {
   deleteMessage,
+  deleteThreadOrder,
   reportSavedMessages,
   vOnSaveMessages,
 } from "./messages.js";
@@ -261,6 +262,7 @@ export async function deleteThreadStep(
       };
   if (streams.isDone && (await ctx.db.get("threads", args.threadId))) {
     await ctx.db.delete("threads", args.threadId);
+    await deleteThreadOrder(ctx, args.threadId);
   }
   return {
     isDone: streams.isDone,

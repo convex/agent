@@ -382,6 +382,7 @@ async function addMessagesHandler(
     );
   }
   let order, stepOrder;
+  const orders = orderAllocator(ctx, threadId);
   let pendingMessage: Doc<"messages"> | null = null;
   let fail = false;
   let error: string | undefined;
@@ -389,8 +390,7 @@ async function addMessagesHandler(
   const explicitOrder =
     typeof requestedOrder === "number" ? requestedOrder : undefined;
   if (startsAtNextOrder) {
-    const maxMessage = await getMaxMessage(ctx, threadId);
-    order = incrementMessagePosition(maxMessage?.order ?? -1, "order");
+    order = await orders.next();
     stepOrder = -1;
   } else if (explicitOrder !== undefined) {
     order = explicitOrder;
@@ -425,6 +425,10 @@ async function addMessagesHandler(
     stepOrder =
       (await getMaxMessage(ctx, threadId, order))?.stepOrder ??
       pendingMessage.stepOrder;
+  } else if (messages[0]?.message.role === "user") {
+    // The loop starts a new turn with it.
+    order = -1;
+    stepOrder = -1;
   } else {
     const maxMessage = await getMaxMessage(ctx, threadId);
     order = maxMessage?.order ?? -1;
@@ -515,20 +519,7 @@ async function addMessagesHandler(
     if ((startsAtNextOrder || explicitOrder !== undefined) && i === 0) {
       stepOrder = incrementMessagePosition(stepOrder, "stepOrder");
     } else if (message.message.role === "user") {
-      if (
-        (explicitOrder !== undefined && order === explicitOrder) ||
-        (promptMessage && promptMessage.order === order) ||
-        (!promptMessageId && pendingMessage?.order === order)
-      ) {
-        // Avoid colliding with a later order when saving from an older one.
-        const maxMessage = await getMaxMessage(ctx, threadId);
-        order = incrementMessagePosition(
-          Math.max(maxMessage?.order ?? order, order),
-          "order",
-        );
-      } else {
-        order = incrementMessagePosition(order, "order");
-      }
+      order = await orders.next();
       stepOrder = 0;
     } else {
       if (order < 0) {
@@ -549,6 +540,7 @@ async function addMessagesHandler(
     toReturn.push(inserted);
     saved.push({ kind: "insert", doc: inserted });
   }
+  await orders.save();
   // Atomically finish the stream if requested, preventing UI flickering
   // from separate mutations for message save and stream finish (issue #181).
   if (finishStreamId) {
@@ -605,6 +597,76 @@ export async function pendingAt(
     ),
   );
   return rows.flat();
+}
+
+/**
+ * Hands out orders above every message in the thread. The thread's counter
+ * holds the last order handed out, but explicit orders, copied messages and
+ * older versions of this component write orders without it, so each (status,
+ * tool) range of the index is also read above the counter. Those ranges are
+ * empty on the common path, so a new turn reads none of the rows that turns
+ * already under way are saving, and doesn't conflict with their saves.
+ */
+function orderAllocator(ctx: MutationCtx, threadId: Id<"threads">) {
+  let counter: { doc: Doc<"threadOrders"> | null; last: number } | undefined;
+  return {
+    async next() {
+      if (!counter) {
+        const doc = await getThreadOrder(ctx, threadId);
+        const last = doc?.order ?? -1;
+        const above = await Promise.all(
+          [true, false].flatMap((tool) =>
+            messageStatuses.map((status) =>
+              ctx.db
+                .query("messages")
+                .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+                  q
+                    .eq("threadId", threadId)
+                    .eq("status", status)
+                    .eq("tool", tool)
+                    .gt("order", last),
+                )
+                .order("desc")
+                .first(),
+            ),
+          ),
+        );
+        counter = {
+          doc,
+          last: Math.max(last, ...above.map((m) => m?.order ?? -1)),
+        };
+      }
+      counter.last = incrementMessagePosition(counter.last, "order");
+      return counter.last;
+    },
+    async save() {
+      if (!counter) return;
+      if (counter.doc) {
+        await ctx.db.patch("threadOrders", counter.doc._id, {
+          order: counter.last,
+        });
+      } else {
+        await ctx.db.insert("threadOrders", { threadId, order: counter.last });
+      }
+    },
+  };
+}
+
+function getThreadOrder(ctx: QueryCtx, threadId: Id<"threads">) {
+  return ctx.db
+    .query("threadOrders")
+    .withIndex("threadId", (q) => q.eq("threadId", threadId))
+    .unique();
+}
+
+export async function deleteThreadOrder(
+  ctx: MutationCtx,
+  threadId: Id<"threads">,
+) {
+  const counter = await getThreadOrder(ctx, threadId);
+  if (counter) {
+    await ctx.db.delete("threadOrders", counter._id);
+  }
 }
 
 // exported for tests
