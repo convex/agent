@@ -203,3 +203,6 @@ const messages = await listUIMessages(ctx, components.agent, {
   paginationOpts: { cursor: null, numItems: 10 },
 });
 ```
+
+A page can hold fewer than `numItems` when its messages are large; follow
+`continueCursor` for the rest.

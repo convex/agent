@@ -1099,10 +1099,11 @@ export const cloneThread = action({
   },
 });
 
-// A listed message carries its text twice, in its content and as `text`, so a
-// page returns up to twice what it reads. This plus the message that crosses
-// it (up to the 1 MiB document limit), doubled, stays under the 16 MiB return
-// limit, which binds before the 16 MiB read limit.
+// A listed message carries its text twice (its content and `text`) and its
+// reasoning three times (its content, `reasoning` and `reasoningDetails`), so a
+// page returns up to three times what it reads. This plus the message that
+// crosses it (up to the 1 MiB document limit), tripled, stays under the 16 MiB
+// return limit, which binds before the 16 MiB read limit.
 const MAX_PAGE_BYTES = 4 * 1024 * 1024;
 
 export const listMessagesByThreadIdArgs = {
