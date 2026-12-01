@@ -672,14 +672,33 @@ export async function fetchContextWithPrompt(
   const promptMessageIndex = args.promptMessageId
     ? recentMessages.findIndex((m) => m._id === args.promptMessageId)
     : -1;
-  const promptMessage =
+  let promptMessage =
     promptMessageIndex !== -1 ? recentMessages[promptMessageIndex] : undefined;
+  if (
+    !promptMessage &&
+    args.promptMessageId &&
+    args.contextOptions?.recentMessages === 0
+  ) {
+    const [fetched] = await ctx.runQuery(component.messages.getMessagesByIds, {
+      messageIds: [args.promptMessageId],
+    });
+    if (
+      fetched &&
+      fetched.status === "success" &&
+      (!threadId || fetched.threadId === threadId) &&
+      !(args.contextOptions.excludeToolMessages && fetched.tool)
+    ) {
+      promptMessage = fetched;
+    }
+  }
   let prePromptDocs = recentMessages;
   const messages = args.messages ?? [];
   let existingResponseDocs: MessageDoc[] = [];
   if (promptMessage) {
-    prePromptDocs = recentMessages.slice(0, promptMessageIndex);
-    existingResponseDocs = recentMessages.slice(promptMessageIndex + 1);
+    if (promptMessageIndex !== -1) {
+      prePromptDocs = recentMessages.slice(0, promptMessageIndex);
+      existingResponseDocs = recentMessages.slice(promptMessageIndex + 1);
+    }
     if (promptArray.length === 0) {
       // If they didn't override the prompt, use the existing prompt message.
       if (promptMessage.message) {
@@ -703,11 +722,14 @@ export async function fetchContextWithPrompt(
     }
   }
 
+  const searchDocs = promptMessage
+    ? searchMessages.filter((m) => m._id !== promptMessage._id)
+    : searchMessages;
   const continuation =
     args.prompt === undefined
-      ? approvalContinuation(promptMessage, searchMessages, recentMessages)
+      ? approvalContinuation(promptMessage, searchDocs, recentMessages)
       : undefined;
-  const search = docsToModelMessages(searchMessages);
+  const search = docsToModelMessages(searchDocs);
   const recent = docsToModelMessages(prePromptDocs);
   const inputMessages = messages.map(toModelMessage);
   const inputPrompt = promptArray.map(toModelMessage);

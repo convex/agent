@@ -241,6 +241,22 @@ const fetchContextAction = app.action({
   },
 });
 
+const generateWithPromptMessageIdZeroRecent = app.action({
+  args: {
+    threadId: v.string(),
+    promptMessageId: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const result = await agent.generateText(
+      ctx,
+      { threadId: args.threadId },
+      { promptMessageId: args.promptMessageId },
+      { contextOptions: { recentMessages: 0 } },
+    );
+    return { text: result.text };
+  },
+});
+
 const { api, internal, createTest } = app.defineModules({
   index: {
     captureRawBodies,
@@ -257,6 +273,7 @@ const { api, internal, createTest } = app.defineModules({
     generateTextWithThread,
     generateObjectWithThread,
     fetchContextAction,
+    generateWithPromptMessageIdZeroRecent,
   },
 });
 
@@ -604,5 +621,41 @@ describe("Agent context and search options", () => {
       contextOptions: { recentMessages: 1 },
     });
     expect(context.length).toBeGreaterThan(0);
+  });
+
+  test("generateText sends promptMessageId when contextOptions.recentMessages is 0 (#559)", async () => {
+    const t = createTest();
+    const threadId = await t.run(async (ctx) =>
+      createThread(ctx, components.agent, { userId: "11" }),
+    );
+    await t.run(async (ctx) =>
+      agent.saveMessage(ctx, {
+        threadId,
+        userId: "11",
+        message: { role: "user", content: "Earlier history" },
+      }),
+    );
+    const { messageId: promptMessageId } = await t.run(async (ctx) =>
+      agent.saveMessage(ctx, {
+        threadId,
+        userId: "11",
+        message: { role: "user", content: "Only send this prompt" },
+      }),
+    );
+
+    const callsBefore = agentModel.doGenerateCalls.length;
+    const result = await t.action(
+      api.index.generateWithPromptMessageIdZeroRecent,
+      { threadId, promptMessageId },
+    );
+
+    expect(result.text).toBe(TEST_TEXT);
+    expect(agentModel.doGenerateCalls).toHaveLength(callsBefore + 1);
+    const sentPrompt = agentModel.doGenerateCalls.at(-1)!.prompt;
+    const userMessages = sentPrompt.filter((m) => m.role === "user");
+    expect(userMessages).toHaveLength(1);
+    expect(userMessages[0].content).toEqual([
+      { type: "text", text: "Only send this prompt" },
+    ]);
   });
 });

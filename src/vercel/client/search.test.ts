@@ -1185,6 +1185,137 @@ describe("search.ts", () => {
 
       expect(result.messages).toEqual([]);
     });
+
+    it("includes promptMessageId when contextOptions.recentMessages is 0 (#559)", async () => {
+      const threadId = await createTestThread("user559");
+      const { messages: saved } = await t.run((mutCtx) =>
+        saveMessages(mutCtx, components.agent, {
+          threadId,
+          userId: "user559",
+          messages: [
+            { role: "user", content: "Earlier question" },
+            { role: "assistant", content: "Earlier answer" },
+            { role: "user", content: "Current prompt" },
+          ],
+          metadata: [{}, {}, {}],
+        }),
+      );
+      const promptDoc = saved[2];
+
+      const result = await fetchContextWithPrompt(ctx, components.agent, {
+        ...baseArgs,
+        userId: "user559",
+        threadId,
+        prompt: undefined,
+        messages: undefined,
+        promptMessageId: promptDoc._id,
+        contextOptions: { recentMessages: 0 },
+      });
+
+      expect(result.messages).toEqual([
+        { role: "user", content: "Current prompt" },
+      ]);
+      expect(result.order).toBe(promptDoc.order);
+      expect(result.stepOrder).toBe(promptDoc.stepOrder);
+    });
+
+    it("combines searchMessages with promptMessageId without duplicating it when recentMessages is 0 (#559)", async () => {
+      const threadId = await createTestThread("user559-search");
+      const { messages: saved } = await t.run((mutCtx) =>
+        saveMessages(mutCtx, components.agent, {
+          threadId,
+          userId: "user559-search",
+          messages: [
+            { role: "user", content: "Remember the secret keyword mango" },
+            { role: "assistant", content: "Got it, stored." },
+            { role: "user", content: "What was the mango keyword?" },
+          ],
+          metadata: [{}, {}, {}],
+        }),
+      );
+      const promptDoc = saved[2];
+
+      const result = await fetchContextWithPrompt(ctx, components.agent, {
+        ...baseArgs,
+        userId: "user559-search",
+        threadId,
+        prompt: undefined,
+        messages: undefined,
+        promptMessageId: promptDoc._id,
+        contextOptions: {
+          recentMessages: 0,
+          searchOptions: {
+            textSearch: true,
+            limit: 5,
+            messageRange: { before: 0, after: 2 },
+          },
+        },
+      });
+
+      expect(result.messages.at(-1)).toEqual({
+        role: "user",
+        content: "What was the mango keyword?",
+      });
+      const promptOccurrences = result.messages.filter(
+        (m) => m.content === "What was the mango keyword?",
+      );
+      expect(promptOccurrences).toHaveLength(1);
+      expect(result.order).toBe(promptDoc.order);
+      expect(result.stepOrder).toBe(promptDoc.stepOrder);
+    });
+
+    it("ignores pending or cross-thread promptMessageId when recentMessages is 0", async () => {
+      const threadId = await createTestThread("user559-guard");
+      const otherThreadId = await createTestThread("user559-guard");
+      const { messages: pendingSaved } = await t.run((mutCtx) =>
+        saveMessages(mutCtx, components.agent, {
+          threadId,
+          userId: "user559-guard",
+          messages: [{ role: "user", content: "Pending prompt" }],
+          metadata: [{ status: "pending" }],
+        }),
+      );
+      const { messages: otherSaved } = await t.run((mutCtx) =>
+        saveMessages(mutCtx, components.agent, {
+          threadId: otherThreadId,
+          userId: "user559-guard",
+          messages: [{ role: "user", content: "Other thread prompt" }],
+          metadata: [{}],
+        }),
+      );
+
+      const pendingResult = await fetchContextWithPrompt(
+        ctx,
+        components.agent,
+        {
+          ...baseArgs,
+          userId: "user559-guard",
+          threadId,
+          prompt: undefined,
+          messages: undefined,
+          promptMessageId: pendingSaved[0]._id,
+          contextOptions: { recentMessages: 0 },
+        },
+      );
+      expect(pendingResult.messages).toEqual([]);
+      expect(pendingResult.order).toBeUndefined();
+
+      const crossThreadResult = await fetchContextWithPrompt(
+        ctx,
+        components.agent,
+        {
+          ...baseArgs,
+          userId: "user559-guard",
+          threadId,
+          prompt: undefined,
+          messages: undefined,
+          promptMessageId: otherSaved[0]._id,
+          contextOptions: { recentMessages: 0 },
+        },
+      );
+      expect(crossThreadResult.messages).toEqual([]);
+      expect(crossThreadResult.order).toBeUndefined();
+    });
   });
 
   describe("fetchContextWithPrompt - contextHandler Tests", () => {
