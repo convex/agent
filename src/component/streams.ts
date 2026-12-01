@@ -1,4 +1,4 @@
-import { omit, pick } from "convex-helpers";
+import { assert, omit, pick } from "convex-helpers";
 import { v } from "convex/values";
 import {
   type MessageWithMetadataInternal,
@@ -259,6 +259,10 @@ export const create = mutation({
   ]),
   returns: v.id("streamingMessages"),
   handler: async (ctx, args) => {
+    // A deletion aborts the live streams it reads as it deletes the thread
+    // row, so reading the row here keeps a racing stream from slipping in after.
+    const thread = await ctx.db.get("threads", args.threadId);
+    assert(thread, `Thread ${args.threadId} not found`);
     const state = { kind: "streaming" as const, lastHeartbeat: Date.now() };
     // TODO: enforce order/stepOrder uniqueness?
     const streamId = await ctx.db.insert("streamingMessages", {
@@ -614,6 +618,7 @@ export async function deleteStreamsPageForThreadId(
   const allStreamMessages =
     schema.tables.streamingMessages.validator.fields.state.members
       .flatMap((state) => state.fields.kind.value)
+      .filter((stateKind) => stateKind !== "streaming")
       .map((stateKind) =>
         stream(ctx.db, schema)
           .query("streamingMessages")
@@ -630,6 +635,22 @@ export async function deleteStreamsPageForThreadId(
     "stepOrder",
   ]).first();
   if (!streamMessage) {
+    // A live stream's writer conflicts with any read of its deltas, so it is
+    // aborted and left to its own cleanup, last so that no later page in this
+    // transaction reads them. All of them at once, since a later step would
+    // find the ones aborted here and read their deltas.
+    const live = await ctx.db
+      .query("streamingMessages")
+      .withIndex("threadId_state_order_stepOrder", (q) =>
+        q.eq("threadId", args.threadId).eq("state.kind", "streaming"),
+      )
+      .collect();
+    for (const liveStream of live) {
+      await settleStream(ctx, liveStream, {
+        kind: "aborted",
+        reason: "Thread deleted",
+      });
+    }
     return { isDone: true, streamOrder: undefined, deltaCursor: undefined };
   }
   const result = await deletePageForStreamId(ctx, {

@@ -7,7 +7,7 @@ import {
   vPaginationResult,
   vThreadDoc,
 } from "../validators.js";
-import { api, internal } from "./_generated/api.js";
+import { internal } from "./_generated/api.js";
 import type { Doc } from "./_generated/dataModel.js";
 import {
   action,
@@ -148,30 +148,20 @@ export const deleteAllForThreadIdSync = action({
     onSaveMessages: vOnSaveMessages,
   },
   handler: async (ctx, args) => {
-    let cursor: string | undefined = undefined;
+    let next: DeleteThreadArgs = args;
     while (true) {
-      const result: DeleteThreadReturns = await ctx.runMutation(
-        internal.threads._deletePageForThreadId,
-        {
-          threadId: args.threadId,
-          cursor,
-          limit: args.limit,
-          onSaveMessages: args.onSaveMessages,
-        },
+      const result: DeleteThreadStep = await ctx.runMutation(
+        internal.threads._deleteThreadStep,
+        next,
       );
-      if (result.isDone) {
-        break;
-      }
-      cursor = result.cursor;
+      if (result.isDone) break;
+      next = result.next;
     }
-    await ctx.runAction(api.streams.deleteAllStreamsForThreadIdSync, {
-      threadId: args.threadId,
-    });
   },
   returns: v.null(),
 });
 
-const deleteThreadArgs = {
+export const deleteThreadArgs = {
   threadId: v.id("threads"),
   cursor: v.optional(v.string()),
   messagesDone: v.optional(v.boolean()),
@@ -183,14 +173,18 @@ const deleteThreadArgs = {
 };
 type DeleteThreadArgs = ObjectType<typeof deleteThreadArgs>;
 const deleteThreadReturns = {
-  cursor: v.string(),
+  cursor: v.optional(v.string()),
   isDone: v.boolean(),
 };
 type DeleteThreadReturns = ObjectType<typeof deleteThreadReturns>;
 
+// Called by deleteAllForThreadIdSync actions started before it ran whole steps.
 export const _deletePageForThreadId = internalMutation({
   args: deleteThreadArgs,
-  handler: deletePageForThreadIdHandler,
+  handler: async (ctx, args): Promise<DeleteThreadReturns> => {
+    const { isDone, next } = await deleteThreadStep(ctx, args);
+    return { isDone, cursor: next.cursor };
+  },
   returns: deleteThreadReturns,
 });
 
@@ -250,39 +244,32 @@ async function deleteAllForThreadIdBatch(
   return { isDone: result.isDone };
 }
 
-async function deleteThreadStep(
+export async function deleteThreadStep(
   ctx: MutationCtx,
   args: DeleteThreadArgs,
 ): Promise<DeleteThreadStep> {
-  let messagesResult = {
-    isDone: args.messagesDone ?? false,
-    cursor: args.cursor,
-  };
-  if (!args.messagesDone) {
-    messagesResult = await deletePageForThreadIdHandler(ctx, args);
-  }
-  let streamResult = {
-    isDone: args.streamsDone ?? false,
-    streamOrder: args.streamOrder,
-    deltaCursor: args.deltaCursor,
-  };
-  if (!args.streamsDone) {
-    streamResult = await deleteStreamsPageForThreadId(ctx, {
-      threadId: args.threadId,
-      streamOrder: args.streamOrder,
-      deltaCursor: args.deltaCursor,
-    });
+  // Streams come after messages, since a live one is aborted only in the
+  // transaction that deletes the thread row: no later step reads its deltas,
+  // and a stream started during the deletion is still found.
+  const messages = await deletePageForThreadIdHandler(ctx, args);
+  const streams = messages.isDone
+    ? await deleteStreamsPageForThreadId(ctx, args)
+    : {
+        isDone: false,
+        streamOrder: args.streamOrder,
+        deltaCursor: args.deltaCursor,
+      };
+  if (streams.isDone && (await ctx.db.get("threads", args.threadId))) {
+    await ctx.db.delete("threads", args.threadId);
   }
   return {
-    isDone: messagesResult.isDone && streamResult.isDone,
+    isDone: streams.isDone,
     next: {
       threadId: args.threadId,
       limit: args.limit,
-      cursor: messagesResult.cursor,
-      messagesDone: messagesResult.isDone,
-      streamsDone: streamResult.isDone,
-      streamOrder: streamResult.streamOrder,
-      deltaCursor: streamResult.deltaCursor,
+      cursor: messages.cursor,
+      streamOrder: streams.streamOrder,
+      deltaCursor: streams.deltaCursor,
       onSaveMessages: args.onSaveMessages,
     },
   };
@@ -308,9 +295,17 @@ async function deletePageForThreadIdHandler(
     messages.page.map((doc) => ({ kind: "delete", doc })),
   );
   if (messages.isDone) {
-    const thread = await ctx.db.get("threads", args.threadId);
-    if (thread) {
-      await ctx.db.delete("threads", args.threadId);
+    // A message saved behind the cursor after its page was deleted is only
+    // found by reading the whole thread, which also makes a save racing
+    // this delete conflict with it.
+    const remaining = await ctx.db
+      .query("messages")
+      .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+        q.eq("threadId", args.threadId),
+      )
+      .first();
+    if (remaining) {
+      return { cursor: undefined, isDone: false };
     }
   }
   return {
