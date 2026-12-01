@@ -32,8 +32,60 @@ const callTool = (toolName: string) =>
     ],
   });
 
+// The schema drops the `$ref` key and rewrites `note`, so the approval keeps
+// the model's input beside the call's.
+const approvalAgent = new Agent(components.agent, {
+  name: "approval-tool-json",
+  languageModel: mockModel({
+    contentSteps: [
+      [
+        {
+          type: "tool-call",
+          toolCallId: "call",
+          toolName: "note",
+          input: JSON.stringify({ ...schema, note: "rent" }),
+        },
+      ],
+      [{ type: "text", text: "Noted." }],
+    ],
+  }),
+  tools: {
+    note: createTool({
+      inputSchema: z.object({ note: z.string().transform((s) => `${s}!`) }),
+      needsApproval: true,
+      execute: async (_ctx, input) => input.note,
+    }),
+  },
+});
+
 const { createTest, api } = app.defineModules({
   toolJson: {
+    approvalRequest: app.action({
+      args: { threadId: v.string() },
+      handler: async (ctx, { threadId }) => {
+        const result = await approvalAgent.streamText(
+          ctx,
+          { threadId },
+          { prompt: "Note the rent" },
+          { saveStreamDeltas: true },
+        );
+        await result.consumeStream();
+      },
+    }),
+    approve: app.mutation({
+      args: { threadId: v.string(), approvalId: v.string() },
+      handler: (ctx, args) => approvalAgent.approveToolCall(ctx, args),
+    }),
+    continueApproved: app.action({
+      args: { threadId: v.string(), promptMessageId: v.string() },
+      handler: async (ctx, { threadId, promptMessageId }) => {
+        await approvalAgent.generateText(
+          ctx,
+          { threadId },
+          { promptMessageId },
+        );
+      },
+    }),
     list: app.query({
       args: { threadId: v.string(), paginationOpts: paginationOptsValidator },
       handler: (ctx, args) => listUIMessages(ctx, components.agent, args),
@@ -222,5 +274,60 @@ test("reads a row saved before encoding as it is", async () => {
       expect.objectContaining({ type: "tool-call", input: text }),
       expect.objectContaining({ output: { type: "json", value: text } }),
     ]),
+  );
+});
+
+test("approves a call whose model input has a $ref key", async () => {
+  const t = createTest();
+  const threadId = await t.run((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  await t.action(api.toolJson.approvalRequest, { threadId });
+  const inputSchemaInput = { ...schema, note: "rent" };
+
+  const streams = await t.query(components.agent.streams.list, {
+    threadId,
+    statuses: ["finished"],
+  });
+  const deltas = await t.query(components.agent.streams.listDeltas, {
+    threadId,
+    cursors: streams.map(({ streamId }) => ({ streamId, cursor: 0 })),
+  });
+  const streamed = await deriveUIMessagesFromDeltas(threadId, streams, deltas);
+  const approval = expect.objectContaining({ inputSchemaInput });
+  expect(streamed.flatMap(({ parts }) => parts)).toContainEqual(
+    expect.objectContaining({ type: "tool-note", approval }),
+  );
+  const { page, parts: requested } = await storedToolParts(t, threadId);
+  expect(toUIMessages(page).flatMap(({ parts }) => parts)).toContainEqual(
+    expect.objectContaining({ type: "tool-note", approval }),
+  );
+  const ui = await t.query(api.toolJson.list, { threadId, paginationOpts });
+  expect(ui.page.flatMap(({ parts }) => parts)).toContainEqual(
+    expect.objectContaining({
+      approval: expect.objectContaining({
+        inputSchemaInput: JSON.stringify(inputSchemaInput),
+        toolJson: { inputSchemaInput: true },
+      }),
+    }),
+  );
+
+  const { approvalId } = requested.find(
+    (part) => (part as { type: string }).type === "tool-approval-request",
+  ) as { approvalId: string };
+  const { messageId } = await t.mutation(api.toolJson.approve, {
+    threadId,
+    approvalId,
+  });
+  await t.action(api.toolJson.continueApproved, {
+    threadId,
+    promptMessageId: messageId,
+  });
+  const { parts } = await storedToolParts(t, threadId);
+  expect(parts).toContainEqual(
+    expect.objectContaining({
+      type: "tool-result",
+      output: { type: "text", value: "rent!" },
+    }),
   );
 });

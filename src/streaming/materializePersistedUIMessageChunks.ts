@@ -7,7 +7,7 @@ import {
   type StreamMessage,
 } from "../validators.js";
 import { validate } from "convex-helpers/validators";
-import { encodeToolJsonFields } from "./toolJson.js";
+import { encodeToolJsonFields, storeApprovalInput } from "./toolJson.js";
 import {
   collectContiguousStreamParts,
   createPersistedUIMessageChunkState,
@@ -203,6 +203,13 @@ export function projectPersistedUIMessageChunkParts(
               : {}),
             ...(part.approval.signature
               ? { signature: part.approval.signature }
+              : {}),
+            ...(part.approval.inputSchemaInput !== undefined
+              ? {
+                  providerOptions: storeApprovalInput(
+                    part.approval.inputSchemaInput,
+                  ),
+                }
               : {}),
           });
         }
