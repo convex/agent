@@ -220,11 +220,13 @@ export const listDeltas = query({
     let bytesRemaining = MAX_DELTA_BYTES_PER_REQUEST;
     const deltas: StreamDelta[] = [];
     for (const cursor of args.cursors) {
-      const stream = await getInThread(
+      const stream = await getInScope(
         ctx,
         "streamingMessages",
         cursor.streamId,
-        args.threadId,
+        {
+          threadId: args.threadId,
+        },
       );
       // Clients can retain cursors after a stream has been cleaned up.
       if (!stream) continue;
@@ -390,19 +392,30 @@ export async function abortById(
 }
 
 /**
- * Reads a thread's message or stream. Another thread's reads as missing, before
- * anything else of it is read, so a caller learns nothing about other threads.
+ * A thread, a user's messages and streams as user search finds them (by their
+ * own userId), or both: one in either is in scope.
  */
-export async function getInThread<
+export type Scope =
+  | { threadId: Id<"threads">; userId?: string }
+  | { threadId?: Id<"threads">; userId: string };
+
+/**
+ * Reads a message or stream in a scope. One outside it reads as missing, before
+ * anything else of it is read, so a caller learns nothing outside its scope.
+ */
+export async function getInScope<
   TableName extends "messages" | "streamingMessages",
 >(
   ctx: QueryCtx,
   table: TableName,
   id: Id<TableName>,
-  threadId: Id<"threads">,
+  scope: Scope,
 ): Promise<Doc<TableName> | null> {
   const doc = await ctx.db.get(table, id);
-  return doc?.threadId === threadId ? doc : null;
+  const inScope =
+    (!!scope.threadId && doc?.threadId === scope.threadId) ||
+    (!!scope.userId && doc?.userId === scope.userId);
+  return inScope ? doc : null;
 }
 
 export async function getStream(
