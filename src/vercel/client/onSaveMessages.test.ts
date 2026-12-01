@@ -474,8 +474,8 @@ test("a failed reply is reported at its final status", async () => {
       await t.mutation(api.hook.saveAtDeletedPrompt, { threadId: abandoned }),
     ).toBe(0);
     const late = await state(abandoned);
-    expect(late.messages[0].status).toBe("failed");
-    expect(late.reports).toEqual([[as("update", late.messages[0])]]);
+    expect(late.messages[0].status).toBe("pending");
+    expect(late.reports).toEqual([]);
   } finally {
     error.mockRestore();
   }

@@ -342,16 +342,23 @@ async function addMessagesHandler(
   const saved: SavedMessage[] = [];
   if (failPendingSteps) {
     assert(args.threadId, "threadId is required to fail pending steps");
-    const pendingMessages = await ctx.db
-      .query("messages")
-      .withIndex("threadId_status_tool_order_stepOrder", (q) =>
-        q.eq("threadId", threadId).eq("status", "pending"),
-      )
-      .order("desc")
-      .take(100);
-    const restarted = pendingMessages
-      .filter((m) => !promptMessage || m.order === promptMessage.order)
-      .filter((m) => !pendingMessageId || m._id !== pendingMessageId);
+    // Only the prompt's turn: a read of the thread's pending messages would
+    // conflict with every other turn's pending save. A missing prompt has no
+    // turn to fail.
+    const pendingMessages = promptMessageId
+      ? promptMessage
+        ? await pendingAt(ctx, { threadId, order: promptMessage.order })
+        : []
+      : await ctx.db
+          .query("messages")
+          .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+            q.eq("threadId", threadId).eq("status", "pending"),
+          )
+          .order("desc")
+          .take(100);
+    const restarted = pendingMessages.filter(
+      (m) => !pendingMessageId || m._id !== pendingMessageId,
+    );
     const patch = {
       status: "failed" as const,
       error: "Restarting",
@@ -559,6 +566,28 @@ async function addMessagesHandler(
   }
   await reportSavedMessages(ctx, onSaveMessages, saved);
   return { messages: toReturn.map(publicMessage) };
+}
+
+/** The pending messages at an order: few, as each generation has one. */
+export async function pendingAt(
+  ctx: MutationCtx,
+  at: { threadId: Id<"threads">; order: number },
+) {
+  const rows = await Promise.all(
+    [false, true].map((tool) =>
+      ctx.db
+        .query("messages")
+        .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+          q
+            .eq("threadId", at.threadId)
+            .eq("status", "pending")
+            .eq("tool", tool)
+            .eq("order", at.order),
+        )
+        .collect(),
+    ),
+  );
+  return rows.flat();
 }
 
 // exported for tests
