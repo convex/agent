@@ -343,6 +343,7 @@ async function scenario({
       await t.run((ctx) =>
         agent.saveMessages(ctx, {
           threadId,
+          order: start,
           messages: Array.from(
             { length: Math.min(batchSize, olderMessages - start) },
             (_, offset) => ({
@@ -356,7 +357,7 @@ async function scenario({
     }
   }
   const save = (
-    args: { promptMessageId?: string } & (
+    args: { promptMessageId?: string; order?: number } & (
       | { prompt: string; message?: undefined }
       | { prompt?: undefined; message: Message }
     ),
@@ -364,8 +365,11 @@ async function scenario({
     t.run((ctx) =>
       agent.saveMessage(ctx, { ...args, threadId, skipEmbeddings: true }),
     );
+  // Explicit orders keep each seed save to one write: a new order also
+  // writes the thread's order counter.
   const { messageId: promptMessageId } = await save({
     prompt: "Run the tools",
+    order: olderMessages,
   });
   const { messageId: requestMessageId } = await save({
     promptMessageId,
