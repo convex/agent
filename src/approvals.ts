@@ -1,5 +1,11 @@
 import type { Infer } from "convex/values";
 import type { Message, MessageDoc, vToolResultOutput } from "./validators.js";
+import {
+  resultDetails,
+  savedToolDetails,
+  withToolDetails,
+  type ToolDetails,
+} from "./streaming/toolDetails.js";
 
 export type ToolCallApprovalDecision = {
   approvalId: string;
@@ -52,6 +58,7 @@ export async function planToolCallResponses(
     requestMessageId = doc._id;
   };
   const providerExecuted = new Set<string>();
+  const callDetails = new Map<string, ToolDetails>();
   const answeredApprovals = new Set<string>();
   const answeredCalls = new Set<string>();
   const continuedOrders = new Set<number>();
@@ -132,6 +139,7 @@ export async function planToolCallResponses(
           );
         }
         claim(doc);
+        callDetails.set(part.toolCallId, resultDetails(savedToolDetails(part)));
         pendingCalls.delete(part.toolCallId);
       }
     }
@@ -164,12 +172,12 @@ export async function planToolCallResponses(
             ? { providerExecuted: true }
             : {}),
         })),
-        ...outputs.map(({ toolCallId, toolName, output }) => ({
-          type: "tool-result" as const,
-          toolCallId,
-          toolName,
-          output,
-        })),
+        ...outputs.map(({ toolCallId, toolName, output }) =>
+          withToolDetails(
+            { type: "tool-result" as const, toolCallId, toolName, output },
+            callDetails.get(toolCallId) ?? {},
+          ),
+        ),
       ],
     },
   };

@@ -14,7 +14,25 @@ const MAX_DEPTH = 10;
 // A stored message keeps the flag in its part's providerOptions, which every
 // version's schema accepts, so a rollback can still deploy over these rows.
 // UI parts and stream chunks aren't schema checked and keep it in `toolJson`.
-const NAMESPACE = "convexAgent";
+export const NAMESPACE = "convexAgent";
+
+/**
+ * A message's provider metadata taken from one of its parts. The namespace
+ * belongs to that part, and a message's metadata reaches every part that has
+ * none of its own.
+ */
+export function messageProviderMetadata(
+  parts: readonly object[],
+): ProviderOptions | undefined {
+  for (const part of parts) {
+    const options = (part as { providerOptions?: ProviderOptions })
+      .providerOptions;
+    if (!options) continue;
+    const { [NAMESPACE]: _, ...rest } = options;
+    if (Object.keys(rest).length) return rest;
+  }
+  return undefined;
+}
 
 /**
  * Send tool values as they are, and only if Convex refuses them, again with
@@ -69,7 +87,7 @@ export function encodeToolJsonInMessages<M extends { message?: object }>(
 
 function encodeStoredPart(part: Part): Part {
   if (part.type === "tool-call") {
-    const call = encodeToolJsonFields(part, ["input"], "providerOptions");
+    const call = encodeStoredToolCall(part);
     return call === part ? part : { ...call, args: call.input };
   }
   const output = part.output as Part | undefined;
@@ -78,6 +96,27 @@ function encodeStoredPart(part: Part): Part {
     return encoded === output ? part : { ...part, output: encoded };
   }
   return part;
+}
+
+/**
+ * A saved call's own `toolMetadata` keeps the type every version's schema
+ * accepts, so metadata Convex refuses moves to its providerOptions as JSON text.
+ */
+export function encodeStoredToolCall<T extends object>(part: T): T {
+  const call = encodeToolJsonFields(part, ["input"], "providerOptions") as Part;
+  if (fitsConvex(call.toolMetadata, 0)) return call as T;
+  const { toolMetadata, ...rest } = call;
+  const options = (call.providerOptions ?? {}) as ProviderOptions;
+  return {
+    ...rest,
+    providerOptions: {
+      ...options,
+      [NAMESPACE]: {
+        ...options[NAMESPACE],
+        toolMetadata: JSON.stringify(toolMetadata),
+      },
+    },
+  } as T;
 }
 
 export function encodeToolJsonFields<T extends object>(
@@ -101,7 +140,10 @@ export function encodeToolJsonFields<T extends object>(
     encoded.toolJson = flags;
   } else {
     const options = (encoded.providerOptions ?? {}) as ProviderOptions;
-    encoded.providerOptions = { ...options, [NAMESPACE]: { toolJson: flags } };
+    encoded.providerOptions = {
+      ...options,
+      [NAMESPACE]: { ...options[NAMESPACE], toolJson: flags },
+    };
   }
   return encoded as T;
 }
@@ -112,6 +154,7 @@ export function hasToolJson(part: object): boolean {
   return !!(
     stored?.toolJson ??
     stored?.inputSchemaInput ??
+    stored?.toolMetadata ??
     (part as Part).toolJson
   );
 }
@@ -176,13 +219,16 @@ export function loadApprovalInput(
 
 export function toolChunkJsonFields(
   type: string,
-): ("input" | "output" | "inputSchemaInput")[] {
+): ("input" | "output" | "toolMetadata" | "inputSchemaInput")[] {
   switch (type) {
+    case "tool-input-start":
+    case "tool-output-error":
+      return ["toolMetadata"];
     case "tool-input-available":
     case "tool-input-error":
-      return ["input"];
+      return ["input", "toolMetadata"];
     case "tool-output-available":
-      return ["output"];
+      return ["output", "toolMetadata"];
     case "tool-approval-request":
       return ["inputSchemaInput"];
     default:

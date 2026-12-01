@@ -14,7 +14,7 @@ import {
   serializeResponseMessages,
   serializeObjectResult,
 } from "../mapping.js";
-import { embedMessages, fetchContextWithPrompt } from "./search.js";
+import { embedMessages, fetchPromptContext } from "./search.js";
 import type {
   ActionCtx,
   AgentCallSettings,
@@ -224,7 +224,7 @@ export async function startGeneration<
   const onSaveMessages =
     opts.onSaveMessages && (await createFunctionHandle(opts.onSaveMessages));
 
-  const context = await fetchContextWithPrompt(ctx, component, {
+  const { savedCalls, ...context } = await fetchPromptContext(ctx, component, {
     ...opts,
     userId,
     threadId,
@@ -442,6 +442,7 @@ export async function startGeneration<
           toSave.step,
           activeModel,
           responseMessagesToSave,
+          { tools, savedCalls },
         );
       }
       if (error !== undefined) {
