@@ -74,7 +74,7 @@ async function scheduledRuns(t: ReturnType<typeof initConvexTest>) {
 }
 
 describe("streams", () => {
-  test("listDeltas rejects streams belonging to another thread", async () => {
+  test("listDeltas returns nothing from another thread's stream", async () => {
     const t = initConvexTest();
     const { streamId } = await seedStream(t);
     const otherThread = await t.mutation(api.threads.createThread, {});
@@ -90,7 +90,26 @@ describe("streams", () => {
         threadId: otherThread._id as Id<"threads">,
         cursors: [{ streamId, cursor: 0 }],
       }),
-    ).rejects.toThrow("Stream does not belong to the given thread");
+    ).resolves.toEqual([]);
+  });
+
+  test("listDeltas never reads another thread's stream's deltas", async () => {
+    const t = convexTest({
+      schema,
+      modules,
+      transactionLimits: { bytesRead: 256 * 1024 },
+    });
+    const { streamId } = await seedStream(t);
+    const otherThread = await t.mutation(api.threads.createThread, {});
+    // Its deltas alone are past the read limit.
+    await insertDeltas(t, streamId, 0, 10, 40_000);
+
+    await expect(
+      t.query(api.streams.listDeltas, {
+        threadId: otherThread._id as Id<"threads">,
+        cursors: [{ streamId, cursor: 0 }],
+      }),
+    ).resolves.toEqual([]);
   });
 
   test("listDeltas skips deleted streams even if deltas remain", async () => {
