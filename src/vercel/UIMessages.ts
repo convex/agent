@@ -39,6 +39,7 @@ import { omit, pick } from "convex-helpers";
 import {
   decodeToolJsonFields,
   encodeToolJsonFields,
+  loadApprovalInput,
 } from "../streaming/toolJson.js";
 
 export type UIStatus = "streaming" | MessageStatus;
@@ -77,11 +78,18 @@ function mapUIToolJson<M extends UIMessageWithParts>(
   message: M,
   transform: <T extends object>(part: T, keys: readonly string[]) => T,
 ): M {
-  const parts = message.parts.map((part) =>
-    part.type.startsWith("tool-") || part.type === "dynamic-tool"
-      ? transform(part, ["input", "rawInput", "output"])
-      : part,
-  );
+  const parts = message.parts.map((part) => {
+    if (!part.type.startsWith("tool-") && part.type !== "dynamic-tool") {
+      return part;
+    }
+    const mapped = transform(part, ["input", "rawInput", "output"]);
+    const approval = (mapped as { approval?: object }).approval;
+    const mappedApproval =
+      approval && transform(approval, ["inputSchemaInput"]);
+    return mappedApproval === approval
+      ? mapped
+      : { ...mapped, approval: mappedApproval };
+  });
   return parts.some((part, i) => part !== message.parts[i])
     ? { ...message, parts }
     : message;
@@ -463,6 +471,7 @@ function createAssistantUIMessage<
         toolCallId: string;
         isAutomatic?: boolean;
         signature?: string;
+        inputSchemaInput?: unknown;
       }
     | {
         type: "tool-approval-response";
@@ -484,11 +493,13 @@ function createAssistantUIMessage<
     const rawContent = message.message?.content;
     if (Array.isArray(rawContent)) {
       for (const part of rawContent) {
-        if (
-          part.type === "tool-approval-request" ||
-          part.type === "tool-approval-response"
-        ) {
-          approvalParts.push(part as ApprovalPart);
+        if (part.type === "tool-approval-request") {
+          approvalParts.push({
+            ...part,
+            ...loadApprovalInput(part.providerOptions),
+          });
+        } else if (part.type === "tool-approval-response") {
+          approvalParts.push(part);
         }
         // Check for execution-denied in tool-result outputs
         if (
@@ -725,6 +736,7 @@ function createAssistantUIMessage<
             approvalId: string;
             isAutomatic?: boolean;
             signature?: string;
+            inputSchemaInput?: unknown;
           };
           const toolCallPart = allParts.find(
             (part) =>
@@ -740,6 +752,9 @@ function createAssistantUIMessage<
                 : {}),
               ...(typedPart.signature !== undefined
                 ? { signature: typedPart.signature }
+                : {}),
+              ...(typedPart.inputSchemaInput !== undefined
+                ? { inputSchemaInput: typedPart.inputSchemaInput }
                 : {}),
             };
           } else {
@@ -840,6 +855,9 @@ function createAssistantUIMessage<
             : {}),
           ...(approvalPart.signature !== undefined
             ? { signature: approvalPart.signature }
+            : {}),
+          ...(approvalPart.inputSchemaInput !== undefined
+            ? { inputSchemaInput: approvalPart.inputSchemaInput }
             : {}),
         };
         if (!finalStates.has(toolCallPart.state)) {

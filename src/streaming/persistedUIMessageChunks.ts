@@ -101,6 +101,7 @@ export type PersistedToolPart = {
     reason?: string;
     isAutomatic?: boolean;
     signature?: string;
+    inputSchemaInput?: unknown;
   };
 };
 
@@ -400,6 +401,7 @@ export function reducePersistedUIMessageChunks(
           id: stringField(chunk, "approvalId"),
           isAutomatic: optionalBoolean(chunk.isAutomatic),
           signature: optionalString(chunk.signature),
+          inputSchemaInput: chunk.inputSchemaInput,
         };
         break;
       }

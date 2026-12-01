@@ -108,7 +108,12 @@ export function encodeToolJsonFields<T extends object>(
 
 export function hasToolJson(part: object): boolean {
   const options = (part as Part).providerOptions as ProviderOptions | undefined;
-  return !!(options?.[NAMESPACE]?.toolJson ?? (part as Part).toolJson);
+  const stored = options?.[NAMESPACE];
+  return !!(
+    stored?.toolJson ??
+    stored?.inputSchemaInput ??
+    (part as Part).toolJson
+  );
 }
 
 export function decodeToolJsonFields<T extends object>(
@@ -136,13 +141,50 @@ export function decodeToolJsonFields<T extends object>(
   return decoded as T;
 }
 
-export function toolChunkJsonFields(type: string): ("input" | "output")[] {
+/**
+ * A stored approval request keeps the AI SDK's `inputSchemaInput`, the call's
+ * input before its schema ran, as JSON text in its providerOptions: every
+ * version's schema accepts it there, and text always fits Convex.
+ */
+export function storeApprovalInput(
+  inputSchemaInput: unknown,
+  providerOptions?: ProviderOptions,
+): ProviderOptions | undefined {
+  if (inputSchemaInput === undefined) return providerOptions;
+  return {
+    ...providerOptions,
+    [NAMESPACE]: {
+      ...providerOptions?.[NAMESPACE],
+      inputSchemaInput: JSON.stringify(inputSchemaInput),
+    },
+  };
+}
+
+export function loadApprovalInput(
+  providerOptions: ProviderOptions | undefined,
+): { inputSchemaInput?: unknown; providerOptions?: ProviderOptions } {
+  const text = providerOptions?.[NAMESPACE]?.inputSchemaInput;
+  if (typeof text !== "string") {
+    return providerOptions ? { providerOptions } : {};
+  }
+  const { [NAMESPACE]: _, ...rest } = providerOptions!;
+  return {
+    inputSchemaInput: JSON.parse(text),
+    ...(Object.keys(rest).length ? { providerOptions: rest } : {}),
+  };
+}
+
+export function toolChunkJsonFields(
+  type: string,
+): ("input" | "output" | "inputSchemaInput")[] {
   switch (type) {
     case "tool-input-available":
     case "tool-input-error":
       return ["input"];
     case "tool-output-available":
       return ["output"];
+    case "tool-approval-request":
+      return ["inputSchemaInput"];
     default:
       return [];
   }

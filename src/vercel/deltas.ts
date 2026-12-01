@@ -436,6 +436,9 @@ export function applyUIMessageChunksIncremental<
               ...(part.signature === undefined
                 ? {}
                 : { signature: part.signature }),
+              ...(part.inputSchemaInput === undefined
+                ? {}
+                : { inputSchemaInput: part.inputSchemaInput }),
             },
           });
         }

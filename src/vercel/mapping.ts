@@ -48,7 +48,11 @@ import type { MutationCtx } from "./client/types.js";
 import { MAX_FILE_SIZE, storeFile } from "./client/files.js";
 import { materializeCanonicalToolResultContentFiles } from "./fileMaterialization.js";
 import type { Infer } from "convex/values";
-import { decodeToolJsonFields } from "../streaming/toolJson.js";
+import {
+  decodeToolJsonFields,
+  loadApprovalInput,
+  storeApprovalInput,
+} from "../streaming/toolJson.js";
 import {
   convertUint8ArrayToBase64,
   type FileData,
@@ -56,6 +60,7 @@ import {
   type ProviderReference,
   type ReasoningFilePart,
   type ReasoningPart,
+  type ToolApprovalRequest,
   type ToolResultOutput,
 } from "@ai-sdk/provider-utils";
 import { parse, validate } from "convex-helpers/validators";
@@ -653,14 +658,7 @@ export async function serializeContent(
           return part satisfies Infer<typeof vSourcePart>;
         }
         case "tool-approval-request": {
-          return {
-            type: part.type,
-            approvalId: part.approvalId,
-            toolCallId: part.toolCallId,
-            isAutomatic: "isAutomatic" in part ? part.isAutomatic : undefined,
-            signature: "signature" in part ? part.signature : undefined,
-            ...metadata,
-          } satisfies Infer<typeof vToolApprovalRequest>;
+          return serializeApprovalRequest(part, metadata);
         }
         case "tool-approval-response": {
           return {
@@ -760,14 +758,7 @@ export function fromModelMessageContent(content: Content): Message["content"] {
             ...metadata,
           } satisfies Infer<typeof vCustomContentPart>;
         case "tool-approval-request":
-          return {
-            type: part.type,
-            approvalId: part.approvalId,
-            toolCallId: part.toolCallId,
-            isAutomatic: "isAutomatic" in part ? part.isAutomatic : undefined,
-            signature: "signature" in part ? part.signature : undefined,
-            ...metadata,
-          } satisfies Infer<typeof vToolApprovalRequest>;
+          return serializeApprovalRequest(part, metadata);
         case "tool-approval-response":
           return {
             type: part.type,
@@ -879,15 +870,28 @@ export function toModelMessageContent(
           } satisfies ReasoningPart;
         case "source":
           return part satisfies SourcePart;
-        case "tool-approval-request":
+        case "tool-approval-request": {
+          const { inputSchemaInput, providerOptions } =
+            "inputSchemaInput" in part
+              ? {
+                  inputSchemaInput: part.inputSchemaInput,
+                  providerOptions: metadata.providerOptions,
+                }
+              : loadApprovalInput(metadata.providerOptions);
           return {
             type: part.type,
             approvalId: part.approvalId,
             toolCallId: part.toolCallId,
             isAutomatic: "isAutomatic" in part ? part.isAutomatic : undefined,
             signature: "signature" in part ? part.signature : undefined,
-            ...metadata,
-          } satisfies Infer<typeof vToolApprovalRequest>;
+            ...(metadata.providerMetadata
+              ? { providerMetadata: metadata.providerMetadata }
+              : {}),
+            ...(providerOptions ? { providerOptions } : {}),
+            ...(inputSchemaInput !== undefined ? { inputSchemaInput } : {}),
+          } satisfies Infer<typeof vToolApprovalRequest> &
+            Pick<ToolApprovalRequest, "inputSchemaInput">;
+        }
         case "tool-approval-response":
           return {
             type: part.type,
@@ -919,6 +923,28 @@ export function normalizeToolOutput(
   return {
     type: "json",
     value: result ?? null,
+  };
+}
+
+function serializeApprovalRequest(
+  part: ToolApprovalRequest | Infer<typeof vToolApprovalRequest>,
+  metadata: {
+    providerOptions?: ProviderOptions;
+    providerMetadata?: ProviderMetadata;
+  },
+): Infer<typeof vToolApprovalRequest> {
+  const providerOptions = storeApprovalInput(
+    "inputSchemaInput" in part ? part.inputSchemaInput : undefined,
+    metadata.providerOptions,
+  );
+  return {
+    type: part.type,
+    approvalId: part.approvalId,
+    toolCallId: part.toolCallId,
+    isAutomatic: "isAutomatic" in part ? part.isAutomatic : undefined,
+    signature: "signature" in part ? part.signature : undefined,
+    ...metadata,
+    ...(providerOptions ? { providerOptions } : {}),
   };
 }
 
