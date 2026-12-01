@@ -2602,3 +2602,189 @@ describe("listing a thread's messages", () => {
     });
   });
 });
+
+describe("context reads treat another thread's message like a missing one", () => {
+  const vector = Array.from({ length: 128 }, (_, i) => (i === 0 ? 1 : 0));
+  async function setup() {
+    const t = initConvexTest();
+    const userId = "u";
+    const newThread = async () =>
+      (await t.mutation(api.threads.createThread, { userId }))
+        ._id as Id<"threads">;
+    const add = async (threadId: Id<"threads">, content: string) =>
+      (
+        await t.mutation(api.messages.addMessages, {
+          threadId,
+          userId,
+          messages: [{ message: { role: "user", content } }],
+          embeddings: { model: "m", dimension: 128, vectors: [vector] },
+        })
+      ).messages[0]._id as Id<"messages">;
+    const threadId = await newThread();
+    const otherThreadId = await newThread();
+    const own = await add(threadId, "apples one");
+    await add(threadId, "apples two");
+    const foreign = await add(otherThreadId, "apples secret");
+    await add(otherThreadId, "apples later");
+    const missing = await add(threadId, "gone");
+    await t.mutation(api.messages.deleteByIds, { messageIds: [missing] });
+    const strangerThread = await t.mutation(api.threads.createThread, {
+      userId: "stranger",
+    });
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId: strangerThread._id as Id<"threads">,
+      messages: [{ message: { role: "user", content: "apples stranger" } }],
+      embeddings: { model: "m", dimension: 128, vectors: [vector] },
+    });
+    const stranger = messages[0]._id as Id<"messages">;
+    return { t, userId, threadId, newThread, own, foreign, stranger, missing };
+  }
+  const outcome = <T>(result: Promise<T>) =>
+    result.catch((e: Error) => `throws: ${e.message}`);
+
+  test("listMessagesByThreadId and cloneThread", async () => {
+    const { t, threadId, newThread, foreign, missing } = await setup();
+    const list = (upToAndIncludingMessageId: Id<"messages">) =>
+      outcome(
+        t.query(api.messages.listMessagesByThreadId, {
+          threadId,
+          order: "asc",
+          upToAndIncludingMessageId,
+        }),
+      );
+    const clone = async (upToAndIncludingMessageId: Id<"messages">) =>
+      outcome(
+        t.action(api.messages.cloneThread, {
+          sourceThreadId: threadId,
+          targetThreadId: await newThread(),
+          upToAndIncludingMessageId,
+        }),
+      );
+
+    expect(await list(foreign)).toEqual(await list(missing));
+    expect(await clone(foreign)).toEqual(await clone(missing));
+  });
+
+  test("textSearch", async () => {
+    const { t, threadId, foreign, missing } = await setup();
+    const search = (targetMessageId: Id<"messages">, text?: string) =>
+      outcome(
+        t.query(api.messages.textSearch, {
+          threadId,
+          targetMessageId,
+          text,
+          limit: 10,
+        }),
+      );
+
+    expect(await search(foreign)).toEqual(await search(missing));
+    expect(await search(foreign, "apples")).toEqual(
+      await search(missing, "apples"),
+    );
+  });
+
+  test("searchMessages", async () => {
+    const { t, userId, threadId, foreign, stranger, missing } = await setup();
+    const byTarget = (targetMessageId: Id<"messages">) =>
+      outcome(
+        t.action(api.messages.searchMessages, {
+          threadId,
+          targetMessageId,
+          vectorSearch: true,
+          limit: 10,
+        }),
+      );
+    const acrossThreads = (targetMessageId: Id<"messages">) =>
+      outcome(
+        t.action(api.messages.searchMessages, {
+          threadId,
+          searchAllMessagesForUserId: userId,
+          targetMessageId,
+          embedding: vector,
+          embeddingModel: "m",
+          vectorSearch: true,
+          limit: 10,
+          messageRange: { before: 0, after: 0 },
+        }),
+      );
+
+    expect(await byTarget(foreign)).toEqual(await byTarget(missing));
+    expect(await acrossThreads(stranger)).toEqual(await acrossThreads(missing));
+  });
+
+  test("textSearch and searchMessages across a user's threads", async () => {
+    const { t, userId, stranger, missing } = await setup();
+    const textSearch = (targetMessageId: Id<"messages">) =>
+      outcome(
+        t.query(api.messages.textSearch, {
+          searchAllMessagesForUserId: userId,
+          targetMessageId,
+          limit: 10,
+        }),
+      );
+    const vectorSearch = (targetMessageId: Id<"messages">) =>
+      outcome(
+        t.action(api.messages.searchMessages, {
+          searchAllMessagesForUserId: userId,
+          targetMessageId,
+          vectorSearch: true,
+          limit: 10,
+        }),
+      );
+
+    expect(await textSearch(stranger)).toEqual(await textSearch(missing));
+    expect(await vectorSearch(stranger)).toEqual(await vectorSearch(missing));
+  });
+
+  test("searchMessages across a user's threads, bounded by another user's message", async () => {
+    const { t, userId, missing } = await setup();
+    const sharedThreadId = (
+      await t.mutation(api.threads.createThread, { userId: "stranger" })
+    )._id as Id<"threads">;
+    const add = async (userId: string, content: string) =>
+      (
+        await t.mutation(api.messages.addMessages, {
+          threadId: sharedThreadId,
+          userId,
+          messages: [{ message: { role: "user", content } }],
+          embeddings: { model: "m", dimension: 128, vectors: [vector] },
+        })
+      ).messages[0]._id as Id<"messages">;
+    const stranger = await add("stranger", "apples stranger");
+    await add(userId, "apples after the stranger");
+    const search = (targetMessageId: Id<"messages">) =>
+      outcome(
+        t.action(api.messages.searchMessages, {
+          searchAllMessagesForUserId: userId,
+          targetMessageId,
+          embedding: vector,
+          embeddingModel: "m",
+          vectorSearch: true,
+          limit: 10,
+          messageRange: { before: 0, after: 0 },
+        }),
+      );
+
+    expect(await search(stranger)).toEqual(await search(missing));
+  });
+
+  test("getMessageSearchFields and getMessagesByIds", async () => {
+    const { t, threadId, own, foreign, missing } = await setup();
+    const fields = (messageId: Id<"messages">) =>
+      outcome(
+        t.query(api.messages.getMessageSearchFields, { messageId, threadId }),
+      );
+    const byIds = (messageId: Id<"messages">) =>
+      outcome(
+        t.query(api.messages.getMessagesByIds, {
+          messageIds: [messageId],
+          threadId,
+        }),
+      );
+
+    expect(await fields(own)).toMatchObject({ text: "apples one" });
+    expect(await fields(foreign)).toEqual(await fields(missing));
+    expect(await byIds(own)).toMatchObject([{ _id: own }]);
+    expect(await byIds(foreign)).toEqual(await byIds(missing));
+  });
+});

@@ -6,7 +6,7 @@ import { getFunctionAddress } from "convex/server";
 import { resolveUsageModel } from "./start.js";
 import { Agent, createThread, createTool } from "../index.js";
 import { components, initConvexTest } from "./setup.test.js";
-import { mockModel } from "./mockModel.js";
+import { mockModel, type MockLanguageModel } from "./mockModel.js";
 import type { ActionCtx, Config } from "./types.js";
 
 describe("resolveUsageModel", () => {
@@ -390,4 +390,126 @@ test("the agent's prepareStep gets the ctx its tools get, and a call's prepareSt
     }));
   });
   expect(seen).toEqual([...turns, { call: 0 }]);
+});
+
+test("generateText treats a prompt from another thread like a missing one", async () => {
+  const model = mockModel({
+    content: [{ type: "text", text: "ok" }],
+  }) as MockLanguageModel;
+  const agent = new Agent(components.agent, {
+    name: "foreign-prompt",
+    languageModel: model,
+    contextOptions: {
+      recentMessages: 0,
+      searchOptions: { textSearch: true, limit: 5 },
+    },
+  });
+  const t = initConvexTest();
+  const { threadId, foreign, missing } = await t.action(async (ctx) => {
+    const { threadId } = await agent.createThread(ctx);
+    await agent.saveMessage(ctx, { threadId, prompt: "zebra stripes" });
+    const { threadId: otherThreadId } = await agent.createThread(ctx);
+    const { messageId: foreign } = await agent.saveMessage(ctx, {
+      threadId: otherThreadId,
+      prompt: "zebra secret",
+    });
+    const { messageId: missing } = await agent.saveMessage(ctx, {
+      threadId,
+      prompt: "gone",
+    });
+    await agent.deleteMessage(ctx, { messageId: missing });
+    return { threadId, foreign, missing };
+  });
+  const searched: unknown[] = [];
+  const generate = (promptMessageId: string) =>
+    t
+      .action(async (ctx) => {
+        const { text } = await agent.generateText(
+          {
+            ...ctx,
+            runAction: (async (ref: never, args: never) => {
+              searched.push(args);
+              return ctx.runAction(ref, args);
+            }) as typeof ctx.runAction,
+          },
+          { threadId },
+          { promptMessageId },
+        );
+        return text;
+      })
+      .catch((e: Error) => `throws: ${e.message}`);
+
+  const outcome = await generate(foreign);
+  expect(JSON.stringify(searched)).not.toContain("secret");
+  expect(JSON.stringify(model.doGenerateCalls)).not.toContain("secret");
+  expect(outcome).toEqual(await generate(missing));
+});
+
+test("a user-wide search treats another user's prompt like a missing one", async () => {
+  const vectorFor = (text: string) =>
+    Array.from({ length: 128 }, (_, i) =>
+      i === (text.includes("secret") ? 1 : 0) ? 1 : 0,
+    );
+  const model = mockModel({
+    content: [{ type: "text", text: "ok" }],
+  }) as MockLanguageModel;
+  const agent = new Agent(components.agent, {
+    name: "foreign-user-prompt",
+    languageModel: model,
+    embeddingModel: new MockEmbeddingModelV4({
+      modelId: "test-embedding",
+      doEmbed: async ({ values }) => ({
+        embeddings: values.map(vectorFor),
+        warnings: [],
+      }),
+    }),
+    contextOptions: {
+      searchOtherThreads: true,
+      searchOptions: { textSearch: true, vectorSearch: true, limit: 5 },
+    },
+  });
+  const t = initConvexTest();
+  const { foreign, missing } = await t.action(async (ctx) => {
+    const { threadId } = await agent.createThread(ctx, { userId: "u" });
+    await agent.saveMessage(ctx, { threadId, prompt: "zebra stripes" });
+    const { threadId: strangerThreadId } = await agent.createThread(ctx, {
+      userId: "stranger",
+    });
+    const { messageId: foreign } = await agent.saveMessage(ctx, {
+      threadId: strangerThreadId,
+      prompt: "zebra secret",
+    });
+    const { messageId: missing } = await agent.saveMessage(ctx, {
+      threadId,
+      prompt: "gone",
+    });
+    await agent.deleteMessage(ctx, { messageId: missing });
+    return { foreign, missing };
+  });
+  const searched: { text?: string; embedding?: number[] }[] = [];
+  const generate = (promptMessageId: string) =>
+    t
+      .action(async (ctx) => {
+        const { text } = await agent.generateText(
+          {
+            ...ctx,
+            runAction: (async (ref: never, args: never) => {
+              searched.push(args);
+              return ctx.runAction(ref, args);
+            }) as typeof ctx.runAction,
+          },
+          { userId: "u" },
+          { promptMessageId },
+        );
+        return text;
+      })
+      .catch((e: Error) => `throws: ${e.message}`);
+
+  const outcome = await generate(foreign);
+  expect(searched.map((args) => args.text)).not.toContain("zebra secret");
+  expect(searched.map((args) => args.embedding)).not.toContainEqual(
+    vectorFor("secret"),
+  );
+  expect(JSON.stringify(model.doGenerateCalls)).not.toContain("secret");
+  expect(outcome).toEqual(await generate(missing));
 });
