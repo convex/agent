@@ -214,15 +214,11 @@ async function markPendingMessageFailed(
   error: string,
   onSaveMessages: string | undefined,
 ) {
-  if (message.embeddingId) {
-    const { tableName } = getVectorIdInfo(ctx, message.embeddingId);
-    await ctx.db.delete(tableName, message.embeddingId);
-  }
-  const patch = { status: "failed" as const, error, embeddingId: undefined };
-  await ctx.db.patch("messages", message._id, patch);
-  await reportSavedMessages(ctx, onSaveMessages, [
-    { kind: "update", doc: { ...message, ...patch } },
-  ]);
+  await reportSavedMessages(
+    ctx,
+    onSaveMessages,
+    await failPending(ctx, [message], error),
+  );
 }
 
 export const deleteByOrder = mutation({
