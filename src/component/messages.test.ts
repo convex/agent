@@ -1907,6 +1907,53 @@ describe("deleting a message aborts generation writing to it (issue #300)", () =
     expect(streaming).toHaveLength(0);
     expect(aborted).toHaveLength(1);
   });
+
+  test.each(["deleteByIds", "deleteByOrder"] as const)(
+    "a pending message at the deleted order fails, other turns' stay pending: %s",
+    async (via) => {
+      const t = initConvexTest();
+      const thread = await t.mutation(api.threads.createThread, {
+        userId: "u",
+      });
+      const threadId = thread._id as Id<"threads">;
+      const turn = async (text: string) => {
+        const { messages } = await t.mutation(api.messages.addMessages, {
+          threadId,
+          messages: [
+            { message: { role: "user", content: text } },
+            { message: { role: "assistant", content: [] }, status: "pending" },
+          ],
+        });
+        return messages;
+      };
+      const [prompt, reply] = await turn("deleted");
+      const [, other] = await turn("in flight");
+
+      if (via === "deleteByIds") {
+        await t.mutation(api.messages.deleteByIds, {
+          messageIds: [prompt!._id as Id<"messages">],
+        });
+      } else {
+        await t.mutation(api.messages.deleteByOrder, {
+          threadId,
+          startOrder: prompt!.order,
+          endOrder: reply!.order,
+          endStepOrder: reply!.stepOrder,
+        });
+      }
+
+      const read = (id: string) =>
+        t.run(async (ctx) => {
+          const message = await ctx.db.get("messages", id as Id<"messages">);
+          return { status: message?.status, error: message?.error };
+        });
+      expect(await read(reply!._id)).toEqual({
+        status: "failed",
+        error: "Message deleted",
+      });
+      expect(await read(other!._id)).toMatchObject({ status: "pending" });
+    },
+  );
 });
 
 describe("abandoning a save whose prompt was deleted (issue #300)", () => {

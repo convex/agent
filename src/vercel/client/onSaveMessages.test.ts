@@ -215,6 +215,8 @@ const remove = app.mutation({
     threadId: v.string(),
     messageIds: v.optional(v.array(v.string())),
     range: v.optional(v.boolean()),
+    endOrder: v.optional(v.number()),
+    endStepOrder: v.optional(v.number()),
     thread: v.optional(v.boolean()),
     pageSize: v.optional(v.number()),
     hook: vHook,
@@ -229,7 +231,8 @@ const remove = app.mutation({
       await agent.deleteMessageRange(ctx, {
         threadId: args.threadId,
         startOrder: 0,
-        endOrder: 100,
+        endOrder: args.endOrder ?? 100,
+        endStepOrder: args.endStepOrder,
       });
     } else if (args.thread) {
       await agent.deleteThreadAsync(ctx, {
@@ -578,6 +581,37 @@ test("deleting a message, messages, a range or a thread is reported", async () =
     [as("delete", inThread[2])],
   ]);
 });
+
+test.each(["deleteByIds", "deleteByOrder"] as const)(
+  "deleting a prompt reports the delete, then its pending reply's failure: %s",
+  async (via) => {
+    const { t, threadId, state } = await setup();
+    await t.mutation(component.messages.addMessages, {
+      threadId,
+      messages: [
+        { message: { role: "user", content: "gone" } },
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+    });
+    const { messages: saved } = await state();
+    await t.mutation(
+      api.hook.remove,
+      via === "deleteByIds"
+        ? { threadId, messageIds: [saved[0].messageId] }
+        : {
+            threadId,
+            range: true,
+            endOrder: saved[1].order,
+            endStepOrder: saved[1].stepOrder,
+          },
+    );
+    const { messages, reports } = await state();
+    expect(messages).toEqual([{ ...saved[1], status: "failed" }]);
+    expect(reports).toEqual([
+      [as("delete", saved[0]), as("update", messages[0])],
+    ]);
+  },
+);
 
 // Each thread's report is its own scheduled function, under Convex's limit of
 // 1,000 per mutation.

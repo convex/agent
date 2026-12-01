@@ -125,13 +125,16 @@ export async function deleteMessage(
 /**
  * Deleting a message strands any generation still writing to its order, which
  * would otherwise only surface as a missing-parent failure when that generation
- * finalizes. Aborting the stream lets the in-flight run stop on its own.
+ * finalizes. Aborting the stream lets the in-flight run stop on its own. Its
+ * pending messages are failed here, as a run whose prompt is gone abandons its
+ * saves and never settles them.
  */
-async function abortStreamsForDeleted(
+async function stopGenerationsAtDeleted(
   ctx: MutationCtx,
   deleted: (Doc<"messages"> | null)[],
 ) {
   const seen = new Set<string>();
+  const failed: SavedMessage[] = [];
   for (const message of deleted) {
     if (!message) continue;
     const key = `${message.threadId}:${message.order}`;
@@ -142,7 +145,33 @@ async function abortStreamsForDeleted(
       order: message.order,
       reason: "Message deleted",
     });
+    failed.push(
+      ...(await failPending(
+        ctx,
+        await pendingAt(ctx, message),
+        "Message deleted",
+      )),
+    );
   }
+  return failed;
+}
+
+async function failPending(
+  ctx: MutationCtx,
+  messages: Doc<"messages">[],
+  error: string,
+): Promise<SavedMessage[]> {
+  const patch = { status: "failed" as const, error, embeddingId: undefined };
+  await Promise.all(
+    messages.map(async (m) => {
+      if (m.embeddingId) {
+        const { tableName } = getVectorIdInfo(ctx, m.embeddingId);
+        await ctx.db.delete(tableName, m.embeddingId);
+      }
+      await ctx.db.patch("messages", m._id, patch);
+    }),
+  );
+  return messages.map((m) => ({ kind: "update", doc: { ...m, ...patch } }));
 }
 
 export const deleteByIds = mutation({
@@ -162,13 +191,12 @@ export const deleteByIds = mutation({
         return null;
       }),
     );
-    await abortStreamsForDeleted(ctx, deleted);
+    const failed = await stopGenerationsAtDeleted(ctx, deleted);
     const found = deleted.filter((m) => m !== null);
-    await reportSavedMessages(
-      ctx,
-      args.onSaveMessages,
-      found.map((doc) => ({ kind: "delete", doc })),
-    );
+    await reportSavedMessages(ctx, args.onSaveMessages, [
+      ...found.map((doc) => ({ kind: "delete" as const, doc })),
+      ...failed,
+    ]);
     return found.map((m) => m._id);
   },
 });
@@ -186,15 +214,11 @@ async function markPendingMessageFailed(
   error: string,
   onSaveMessages: string | undefined,
 ) {
-  if (message.embeddingId) {
-    const { tableName } = getVectorIdInfo(ctx, message.embeddingId);
-    await ctx.db.delete(tableName, message.embeddingId);
-  }
-  const patch = { status: "failed" as const, error, embeddingId: undefined };
-  await ctx.db.patch("messages", message._id, patch);
-  await reportSavedMessages(ctx, onSaveMessages, [
-    { kind: "update", doc: { ...message, ...patch } },
-  ]);
+  await reportSavedMessages(
+    ctx,
+    onSaveMessages,
+    await failPending(ctx, [message], error),
+  );
 }
 
 export const deleteByOrder = mutation({
@@ -237,12 +261,11 @@ export const deleteByOrder = mutation({
       })
       .take(64);
     await Promise.all(messages.map((m) => deleteMessage(ctx, m)));
-    await abortStreamsForDeleted(ctx, messages);
-    await reportSavedMessages(
-      ctx,
-      args.onSaveMessages,
-      messages.map((doc) => ({ kind: "delete", doc })),
-    );
+    const failed = await stopGenerationsAtDeleted(ctx, messages);
+    await reportSavedMessages(ctx, args.onSaveMessages, [
+      ...messages.map((doc) => ({ kind: "delete" as const, doc })),
+      ...failed,
+    ]);
     return {
       isDone: messages.length < 64,
       lastOrder: messages.at(-1)?.order,
@@ -360,26 +383,7 @@ async function addMessagesHandler(
     const restarted = pendingMessages.filter(
       (m) => !pendingMessageId || m._id !== pendingMessageId,
     );
-    const patch = {
-      status: "failed" as const,
-      error: "Restarting",
-      embeddingId: undefined,
-    };
-    await Promise.all(
-      restarted.map(async (m) => {
-        if (m.embeddingId) {
-          const { tableName } = getVectorIdInfo(ctx, m.embeddingId);
-          await ctx.db.delete(tableName, m.embeddingId);
-        }
-        await ctx.db.patch("messages", m._id, patch);
-      }),
-    );
-    saved.push(
-      ...restarted.map((m) => ({
-        kind: "update" as const,
-        doc: { ...m, ...patch },
-      })),
-    );
+    saved.push(...(await failPending(ctx, restarted, "Restarting")));
   }
   let order, stepOrder;
   const orders = orderAllocator(ctx, threadId);
