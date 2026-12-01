@@ -14,6 +14,7 @@ import {
   mutation,
   type MutationCtx,
   query,
+  type QueryCtx,
   action,
 } from "./_generated/server.js";
 import schema from "./schema.js";
@@ -219,11 +220,14 @@ export const listDeltas = query({
     let bytesRemaining = MAX_DELTA_BYTES_PER_REQUEST;
     const deltas: StreamDelta[] = [];
     for (const cursor of args.cursors) {
-      const stream = await ctx.db.get("streamingMessages", cursor.streamId);
-      // Clients can retain cursors after a stream has been cleaned up. Another
-      // thread's stream is skipped the same way, before any of its deltas are
-      // read, so the result says nothing about it.
-      if (!stream || stream.threadId !== args.threadId) continue;
+      const stream = await getInThread(
+        ctx,
+        "streamingMessages",
+        cursor.streamId,
+        args.threadId,
+      );
+      // Clients can retain cursors after a stream has been cleaned up.
+      if (!stream) continue;
       // Uses paginator: queries may only call built-in .paginate() once per
       // transaction, and this reads one page per stream.
       const { page } = await paginator(ctx.db, schema)
@@ -383,6 +387,22 @@ export async function abortById(
     { kind: "aborted", reason: args.reason },
     args.finalDelta,
   );
+}
+
+/**
+ * Reads a thread's message or stream. Another thread's reads as missing, before
+ * anything else of it is read, so a caller learns nothing about other threads.
+ */
+export async function getInThread<
+  TableName extends "messages" | "streamingMessages",
+>(
+  ctx: QueryCtx,
+  table: TableName,
+  id: Id<TableName>,
+  threadId: Id<"threads">,
+): Promise<Doc<TableName> | null> {
+  const doc = await ctx.db.get(table, id);
+  return doc?.threadId === threadId ? doc : null;
 }
 
 export async function getStream(

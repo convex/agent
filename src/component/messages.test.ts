@@ -1599,7 +1599,7 @@ describe("filling a pending message with another message's stream (issue #543)",
     ]);
   });
 
-  test("refuses a stream from another thread", async () => {
+  test("treats a stream from another thread like a missing one", async () => {
     const t = initConvexTest();
     const threadId = (await t.mutation(api.threads.createThread, {}))
       ._id as Id<"threads">;
@@ -1615,13 +1615,29 @@ describe("filling a pending message with another message's stream (issue #543)",
         finishStreamId: other.streamId,
         messages: [{ message: { role: "assistant", content: "Mine." } }],
       }),
-    ).rejects.toThrow(
-      `Stream ${other.streamId} does not belong to message ${own.messageId}`,
-    );
+    ).rejects.toThrow(`Stream not found: ${other.streamId}`);
     expect(await states(t, [own, other])).toEqual([
       ["pending", "streaming"],
       ["pending", "streaming"],
     ]);
+  });
+
+  test("treats a pending message from another thread like a missing one", async () => {
+    const t = initConvexTest();
+    const threadId = (await t.mutation(api.threads.createThread, {}))
+      ._id as Id<"threads">;
+    const otherThreadId = (await t.mutation(api.threads.createThread, {}))
+      ._id as Id<"threads">;
+    const other = await pendingWithStream(t, otherThreadId);
+
+    await expect(
+      t.mutation(api.messages.addMessages, {
+        threadId,
+        pendingMessageId: other.messageId,
+        messages: [{ message: { role: "assistant", content: "Mine." } }],
+      }),
+    ).rejects.toThrow(`Pending msg ${other.messageId} not found`);
+    expect(await states(t, [other])).toEqual([["pending", "streaming"]]);
   });
 });
 
@@ -1966,6 +1982,30 @@ describe("abandoning a save whose prompt was deleted (issue #300)", () => {
         messages: [{ message: { role: "assistant", content: "answer" } }],
       }),
     ).rejects.toThrow("not found");
+  });
+
+  test("treats a prompt from another thread like a deleted one", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, { userId: "u" });
+    const threadId = thread._id as Id<"threads">;
+    const other = await t.mutation(api.threads.createThread, { userId: "u" });
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId: other._id as Id<"threads">,
+      messages: [{ message: { role: "user", content: "hello" } }],
+    });
+    const promptMessageId = messages[0]._id as Id<"messages">;
+    const save = (abandonIfPromptMissing?: boolean) =>
+      t.mutation(api.messages.addMessages, {
+        threadId,
+        promptMessageId,
+        abandonIfPromptMissing,
+        messages: [{ message: { role: "assistant", content: "answer" } }],
+      });
+
+    await expect(save()).rejects.toThrow(
+      `Parent message ${promptMessageId} not found`,
+    );
+    expect((await save(true)).messages).toEqual([]);
   });
 });
 
