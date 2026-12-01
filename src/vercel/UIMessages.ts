@@ -20,7 +20,13 @@ import {
   type ReasoningFilePart,
 } from "@ai-sdk/provider-utils";
 import type { Infer } from "convex/values";
-import { toModelMessage, fromModelMessage, toUIFilePart } from "./mapping.js";
+import {
+  type Content,
+  toModelMessage,
+  toModelMessageContent,
+  fromModelMessage,
+  toUIFilePart,
+} from "./mapping.js";
 import {
   deriveReasoning,
   extractText,
@@ -40,7 +46,14 @@ import {
   decodeToolJsonFields,
   encodeToolJsonFields,
   loadApprovalInput,
+  messageProviderMetadata,
 } from "../streaming/toolJson.js";
+import {
+  resultDetails,
+  withToolDetails,
+  toolPartDetails,
+  toolPartFields,
+} from "../streaming/toolDetails.js";
 
 export type UIStatus = "streaming" | MessageStatus;
 
@@ -82,7 +95,12 @@ function mapUIToolJson<M extends UIMessageWithParts>(
     if (!part.type.startsWith("tool-") && part.type !== "dynamic-tool") {
       return part;
     }
-    const mapped = transform(part, ["input", "rawInput", "output"]);
+    const mapped = transform(part, [
+      "input",
+      "rawInput",
+      "output",
+      "toolMetadata",
+    ]);
     const approval = (mapped as { approval?: object }).approval;
     const mappedApproval =
       approval && transform(approval, ["inputSchemaInput"]);
@@ -133,20 +151,43 @@ export async function fromUIMessages<METADATA = unknown>(
         _id: uiMessage.id,
         tool: false,
       } satisfies MessageDoc & { streaming: boolean; metadata?: METADATA };
-      const modelMessages = await convertToModelMessages([
-        decodeUIMessageToolJson(uiMessage),
-      ]);
+      const decoded = decodeUIMessageToolJson(uiMessage);
+      const modelMessages = await convertToModelMessages([decoded]);
       const citations = uiMessage.parts.flatMap((part) =>
         part.type === "text" ? [part.citations] : [],
       );
       const cited = citations.some((partCitations) => partCitations?.length);
       let textPartIndex = 0;
+      const toolDetails = new Map(
+        decoded.parts.flatMap((part) =>
+          part.type === "dynamic-tool" || part.type.startsWith("tool-")
+            ? [
+                [
+                  (part as { toolCallId: string }).toolCallId,
+                  toolPartDetails(part),
+                ] as const,
+              ]
+            : [],
+        ),
+      );
       return modelMessages
         .map((modelMessage, i) => {
           if (modelMessage.content.length === 0) {
             return undefined;
           }
           const message = fromModelMessage(modelMessage);
+          if (toolDetails.size && Array.isArray(message.content)) {
+            message.content = message.content.map((part) => {
+              const details =
+                "toolCallId" in part && toolDetails.get(part.toolCallId);
+              if (!details) return part;
+              return part.type === "tool-call"
+                ? withToolDetails(part, details)
+                : part.type === "tool-result"
+                  ? withToolDetails(part, resultDetails(details))
+                  : part;
+            }) as typeof message.content;
+          }
           if (cited && Array.isArray(message.content)) {
             message.content = message.content.map((part) => {
               if (part.type !== "text") {
@@ -172,21 +213,13 @@ export async function fromUIMessages<METADATA = unknown>(
               sources: fromSourceParts(uiMessage.parts),
             };
           if (Array.isArray(modelMessage.content)) {
-            // Find a content part with providerOptions (type assertion needed for SDK compatibility)
-            const partWithProviderOptions = modelMessage.content.find(
-              (c): c is typeof c & { providerOptions: unknown } =>
-                "providerOptions" in c && c.providerOptions !== undefined,
+            // convertToModelMessages changes providerMetadata to providerOptions
+            const providerOptions = messageProviderMetadata(
+              modelMessage.content,
             );
-            if (partWithProviderOptions?.providerOptions) {
-              // convertToModelMessages changes providerMetadata to providerOptions
-              const providerOptions =
-                partWithProviderOptions.providerOptions as
-                  | Record<string, Record<string, unknown>>
-                  | undefined;
-              if (providerOptions) {
-                doc.providerMetadata = providerOptions;
-                doc.providerOptions ??= providerOptions;
-              }
+            if (providerOptions) {
+              doc.providerMetadata = providerOptions;
+              doc.providerOptions ??= providerOptions;
             }
           }
           return doc;
@@ -286,10 +319,10 @@ function groupAssistantMessages<METADATA = unknown>(
   let currentOrder: number | undefined;
 
   for (const message of messages) {
-    const coreMessage = message.message && toModelMessage(message.message);
-    if (!coreMessage) continue;
+    const role = message.message?.role;
+    if (!role) continue;
 
-    if (coreMessage.role === "user" || coreMessage.role === "system") {
+    if (role === "user" || role === "system") {
       // Finish any current assistant group
       if (currentAssistantGroup.length > 0) {
         groups.push({
@@ -301,7 +334,7 @@ function groupAssistantMessages<METADATA = unknown>(
       }
       // Add singleton group
       groups.push({
-        role: coreMessage.role,
+        role,
         message,
       });
     } else {
@@ -322,7 +355,7 @@ function groupAssistantMessages<METADATA = unknown>(
       currentAssistantGroup.push(message);
 
       // End group if this is an assistant message without tool calls
-      if (coreMessage.role === "assistant" && !message.tool) {
+      if (role === "assistant" && !message.tool) {
         groups.push({
           role: "assistant",
           messages: currentAssistantGroup,
@@ -521,18 +554,20 @@ function createAssistantUIMessage<
   const allParts: UIMessage<METADATA, DATA_PARTS, TOOLS>["parts"] = [];
 
   for (const message of group) {
-    const coreMessage = message.message && toModelMessage(message.message);
-    if (!coreMessage) continue;
-
-    const content = coreMessage.content;
-    const nonStringContent =
-      content && typeof content !== "string" ? content : [];
+    if (!message.message) continue;
+    const storedContent = message.message.content;
+    // Each stored part is read with the model part it is sent as, which drops
+    // what only the UI shows.
+    const parts =
+      typeof storedContent === "string"
+        ? []
+        : storedContent.flatMap((stored) =>
+            (toModelMessageContent([stored] as Content) as ModelPart[]).map(
+              (contentPart) => ({ stored, contentPart }),
+            ),
+          );
+    const nonStringContent = parts.map(({ contentPart }) => contentPart);
     const text = extractTextFromMessageDoc(message);
-    const storedContent = message.message!.content;
-    const storedTextParts = Array.isArray(storedContent)
-      ? storedContent.filter((part) => part.type === "text")
-      : [];
-    let textPartIndex = 0;
 
     const state = message.streaming
       ? ("streaming" as const)
@@ -563,10 +598,10 @@ function createAssistantUIMessage<
     }
 
     // Add all structured content parts
-    for (const contentPart of nonStringContent) {
+    for (const { stored, contentPart } of parts) {
       switch (contentPart.type) {
         case "text": {
-          const citations = storedTextParts[textPartIndex++]?.citations;
+          const citations = stored.type === "text" && stored.citations;
           allParts.push({
             state,
             ...metadataOf(contentPart),
@@ -603,8 +638,8 @@ function createAssistantUIMessage<
             type: "step-start",
           } satisfies StepStartUIPart);
           const callProviderMetadata = ownProviderMetadata(contentPart);
-          const toolPart: ToolUIPart<TOOLS> = {
-            type: `tool-${contentPart.toolName as keyof TOOLS & string}`,
+          const toolPart = {
+            ...toolPartFields(contentPart.toolName, stored),
             toolCallId: contentPart.toolCallId,
             input: contentPart.input as DeepPartial<
               TOOLS[keyof TOOLS & string]["input"]
@@ -620,7 +655,7 @@ function createAssistantUIMessage<
                   callProviderMetadata:
                     metadataOf(contentPart).providerMetadata,
                 }),
-          };
+          } as ToolUIPart<TOOLS> | DynamicToolUIPart;
           allParts.push(toolPart);
           break;
         }
@@ -634,12 +669,7 @@ function createAssistantUIMessage<
 
           // Check if this is an execution-denied result
           if (typedPart.output?.type === "execution-denied") {
-            const call = allParts.find(
-              (part) =>
-                part.type === `tool-${contentPart.toolName}` &&
-                "toolCallId" in part &&
-                part.toolCallId === contentPart.toolCallId,
-            ) as ToolUIPart | undefined;
+            const call = findToolPart(allParts, contentPart);
 
             if (call) {
               call.state = "output-denied";
@@ -681,12 +711,7 @@ function createAssistantUIMessage<
                 ? JSON.stringify(output)
                 : String(output)
               : undefined);
-          const call = allParts.find(
-            (part) =>
-              part.type === `tool-${contentPart.toolName}` &&
-              "toolCallId" in part &&
-              part.toolCallId === contentPart.toolCallId,
-          ) as ToolUIPart | undefined;
+          const call = findToolPart(allParts, contentPart);
           const resultProviderMetadata =
             metadataOf(contentPart).providerMetadata;
           if (call) {
@@ -707,24 +732,25 @@ function createAssistantUIMessage<
             }
           } else {
             // Tool call is on a previous page - create standalone tool part
+            const fields = toolPartFields(contentPart.toolName, stored);
             if (hasError) {
               allParts.push({
-                type: `tool-${contentPart.toolName}`,
+                ...fields,
                 toolCallId: contentPart.toolCallId,
                 state: "output-error",
                 input: undefined,
                 errorText: errorText ?? "Unknown error",
                 ...(resultProviderMetadata ? { resultProviderMetadata } : {}),
-              } satisfies ToolUIPart<TOOLS>);
+              } as ToolUIPart<TOOLS> | DynamicToolUIPart);
             } else {
               allParts.push({
-                type: `tool-${contentPart.toolName}`,
+                ...fields,
                 toolCallId: contentPart.toolCallId,
                 state: "output-available",
                 input: undefined,
                 output,
                 ...(resultProviderMetadata ? { resultProviderMetadata } : {}),
-              } satisfies ToolUIPart<TOOLS>);
+              } as ToolUIPart<TOOLS> | DynamicToolUIPart);
             }
           }
           break;
@@ -932,6 +958,8 @@ function createAssistantUIMessage<
   };
 }
 
+type ModelPart = Exclude<Content, string>[number];
+
 type ContentMetadata = {
   providerOptions?: ProviderOptions;
   providerMetadata?: ProviderOptions;
@@ -1023,6 +1051,20 @@ function toSourcePart(
     filename: part.filename,
     providerMetadata: part.providerMetadata,
   } satisfies SourceDocumentUIPart;
+}
+
+function findToolPart(
+  parts: UIMessage["parts"],
+  { toolName, toolCallId }: { toolName: string; toolCallId: string },
+) {
+  return parts.find(
+    (part) =>
+      "toolCallId" in part &&
+      part.toolCallId === toolCallId &&
+      (part.type === "dynamic-tool"
+        ? part.toolName === toolName
+        : part.type === `tool-${toolName}`),
+  ) as ToolUIPart | undefined;
 }
 
 export function combineUIMessages(messages: UIMessage[]): UIMessage[] {

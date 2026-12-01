@@ -7,7 +7,17 @@ import {
   type StreamMessage,
 } from "../validators.js";
 import { validate } from "convex-helpers/validators";
-import { encodeToolJsonFields, storeApprovalInput } from "./toolJson.js";
+import {
+  encodeStoredToolCall,
+  encodeToolJsonFields,
+  messageProviderMetadata,
+  storeApprovalInput,
+} from "./toolJson.js";
+import {
+  resultDetails,
+  toolPartDetails,
+  withToolDetails,
+} from "./toolDetails.js";
 import {
   collectContiguousStreamParts,
   createPersistedUIMessageChunkState,
@@ -176,21 +186,20 @@ export function projectPersistedUIMessageChunkParts(
         });
       } else if (isToolPart(part) && part.state !== "input-streaming") {
         const input = part.input ?? {};
-        const call = encodeToolJsonFields(
-          {
-            type: "tool-call" as const,
-            toolCallId: part.toolCallId,
-            toolName: getToolName(part),
-            input,
-            providerExecuted: part.providerExecuted,
-            ...(part.title ? { title: part.title } : {}),
-            ...(part.toolMetadata ? { toolMetadata: part.toolMetadata } : {}),
-            ...(part.callProviderMetadata
-              ? { providerOptions: part.callProviderMetadata }
-              : {}),
-          },
-          ["input"],
-          "providerOptions",
+        const call = encodeStoredToolCall(
+          withToolDetails(
+            {
+              type: "tool-call" as const,
+              toolCallId: part.toolCallId,
+              toolName: getToolName(part),
+              input,
+              providerExecuted: part.providerExecuted,
+              ...(part.callProviderMetadata
+                ? { providerOptions: part.callProviderMetadata }
+                : {}),
+            },
+            toolPartDetails(part),
+          ),
         );
         assistantContent.push({ ...call, args: call.input });
         if (part.approval) {
@@ -274,9 +283,7 @@ export function projectPersistedUIMessageChunkParts(
 
   return messages.map(({ message, sources }) => {
     const content = Array.isArray(message.content) ? message.content : [];
-    const providerMetadataValue = content.find(
-      (part) => part.providerOptions !== undefined,
-    )?.providerOptions;
+    const providerMetadataValue = messageProviderMetadata(content);
     const hasToolCall =
       message.role === "tool" ||
       content.some((part) => part.type === "tool-call");
@@ -387,16 +394,19 @@ function toolResult(
               : { type: "json" as const, value: raw ?? null };
   const providerOptions =
     part.resultProviderMetadata ?? part.callProviderMetadata;
-  return {
-    type: "tool-result",
-    toolCallId: part.toolCallId,
-    toolName: getToolName(part),
-    output:
-      output?.type === "json" || output?.type === "error-json"
-        ? encodeToolJsonFields(output, ["value"], "providerOptions")
-        : output,
-    ...(providerOptions ? { providerOptions } : {}),
-  };
+  return withToolDetails(
+    {
+      type: "tool-result" as const,
+      toolCallId: part.toolCallId,
+      toolName: getToolName(part),
+      output:
+        output?.type === "json" || output?.type === "error-json"
+          ? encodeToolJsonFields(output, ["value"], "providerOptions")
+          : output,
+      ...(providerOptions ? { providerOptions } : {}),
+    },
+    resultDetails(toolPartDetails(part)),
+  );
 }
 
 function isToolPart(part: PersistedUIMessagePart): part is PersistedToolPart {
@@ -405,7 +415,8 @@ function isToolPart(part: PersistedUIMessagePart): part is PersistedToolPart {
 
 function getToolName(part: PersistedToolPart): string {
   if (part.type === "dynamic-tool") {
-    if (!part.toolName) throw new Error("Dynamic tool part is missing toolName");
+    if (!part.toolName)
+      throw new Error("Dynamic tool part is missing toolName");
     return part.toolName;
   }
   // AI SDK's UI wire format encodes static tools as `tool-${name}`.

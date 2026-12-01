@@ -30,6 +30,10 @@ import type {
 } from "./types.js";
 import { inlineMessagesFiles } from "./files.js";
 import {
+  savedToolDetails,
+  type ToolDetails,
+} from "../../streaming/toolDetails.js";
+import {
   autoDenyUnresolvedApprovals,
   docsToModelMessages,
   toModelMessage,
@@ -633,6 +637,28 @@ export async function fetchContextWithPrompt(
   order: number | undefined;
   stepOrder: number | undefined;
 }> {
+  const { savedCalls: _, ...context } = await fetchPromptContext(
+    ctx,
+    component,
+    args,
+  );
+  return context;
+}
+
+/**
+ * The context `fetchContextWithPrompt` returns, and the saved calls an
+ * approval continuation answers, whose results are saved on their parts.
+ */
+export async function fetchPromptContext(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  args: Parameters<typeof fetchContextWithPrompt>[2],
+): Promise<{
+  messages: ModelMessage[];
+  order: number | undefined;
+  stepOrder: number | undefined;
+  savedCalls?: Map<string, ToolDetails>;
+}> {
   const { threadId, userId, textEmbeddingModel, embeddingModel } = args;
   const effectiveEmbeddingModel = embeddingModel ?? textEmbeddingModel;
 
@@ -762,6 +788,7 @@ export async function fetchContextWithPrompt(
     messages: processedMessages,
     order: promptMessage?.order,
     stepOrder: promptMessage?.stepOrder,
+    savedCalls: continuation?.savedCalls,
   };
 }
 
@@ -771,7 +798,13 @@ function approvalContinuation(
   promptMessage: MessageDoc | undefined,
   searchMessages: MessageDoc[],
   recentMessages: MessageDoc[],
-): { approvalIds: Set<string>; storedContext: ModelMessage[] } | undefined {
+):
+  | {
+      approvalIds: Set<string>;
+      storedContext: ModelMessage[];
+      savedCalls: Map<string, ToolDetails>;
+    }
+  | undefined {
   if (promptMessage?.message?.role !== "tool") return undefined;
   const responseIds = new Set(
     promptMessage.message.content.flatMap((part) =>
@@ -821,6 +854,13 @@ function approvalContinuation(
     approvalIds,
     storedContext: docsToModelMessages(
       structuredClone([...searchMessages, ...recentMessages]),
+    ),
+    savedCalls: new Map(
+      requestContents[0].flatMap((part) =>
+        part.type === "tool-call"
+          ? [[part.toolCallId, savedToolDetails(part)] as const]
+          : [],
+      ),
     ),
   };
 }
