@@ -428,6 +428,56 @@ const streamTextFinalSaveRejected = app.action({
   },
 });
 
+// The thread is deleted just before the streamer creates its stream row.
+const streamTextThreadDeletedBeforeStream = app.action({
+  args: { threadId: v.string(), returnImmediately: v.boolean() },
+  handler: async (ctx, { threadId, returnImmediately }) => {
+    const deletingCtx = {
+      ...ctx,
+      runMutation: (async (reference, args) => {
+        if (
+          hasKeys(args, ["format", "stepOrder"]) &&
+          !hasKeys(args, ["messages"])
+        ) {
+          await ctx.runAction(
+            components.agent.threads.deleteAllForThreadIdSync,
+            {
+              threadId,
+            },
+          );
+        }
+        return ctx.runMutation(reference, args);
+      }) as typeof ctx.runMutation,
+    };
+    const errors: string[] = [];
+    try {
+      const result = await agent.streamText(
+        deletingCtx,
+        { threadId },
+        { prompt: "Test" },
+        {
+          saveStreamDeltas: {
+            chunking: "word",
+            throttleMs: 0,
+            returnImmediately,
+          },
+        },
+      );
+      await result.consumeStream({
+        onError: (error) => void errors.push(errorToString(error)),
+      });
+      await result.text;
+    } catch (error) {
+      errors.push(errorToString(error));
+    }
+    const streams = await ctx.runQuery(components.agent.streams.list, {
+      threadId,
+      statuses: ["streaming", "finished", "aborted"],
+    });
+    return { errors, streams: streams.length };
+  },
+});
+
 const { api, createTest } = app.defineModules({
   streamText: {
     streamTextReturnImmediately,
@@ -444,6 +494,7 @@ const { api, createTest } = app.defineModules({
     streamTextEmptyNoStorageAwaited,
     streamTextWithSources,
     streamTextFinalSaveRejected,
+    streamTextThreadDeletedBeforeStream,
   },
 });
 
@@ -969,4 +1020,44 @@ describe("the deferred final save fails", () => {
         .map((m) => [m.status, m.text]),
     ).toEqual([["success", "filled elsewhere"]]);
   });
+});
+
+describe("the thread is deleted before the stream is created", () => {
+  // Without returnImmediately the caller awaits the deltas, so their failure
+  // is its error. With it, the caller only reads the provider stream, and a
+  // delta failure is logged as for any other.
+  test.each([
+    ["awaited deltas", false, ["not found"]],
+    ["returnImmediately", true, []],
+  ])(
+    "leaves no stream row or unhandled rejection with %s",
+    async (_, returnImmediately, expectedErrors) => {
+      const t = createTest();
+      const threadId = await t.run(async (ctx) =>
+        createThread(ctx, components.agent, { userId: "u1" }),
+      );
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      process.on("unhandledRejection", onUnhandled);
+      let result;
+      try {
+        result = await t.action(
+          api.streamText.streamTextThreadDeletedBeforeStream,
+          { threadId, returnImmediately },
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+      }
+      expect(result.streams).toBe(0);
+      expect(
+        result.errors.map((e) =>
+          e.includes(`Thread ${threadId} not found`) ? "not found" : e,
+        ),
+      ).toEqual(expectedErrors);
+      expect(unhandled.map(errorToString)).toEqual([]);
+    },
+  );
 });

@@ -2,6 +2,7 @@
 
 import { convexTest } from "convex-test";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import type { FunctionArgs } from "convex/server";
 import { getConvexSize } from "convex/values";
 import { convexValueSize } from "./streams.js";
 import { api, internal } from "./_generated/api.js";
@@ -356,6 +357,223 @@ describe("streams", () => {
           deltas: (await ctx.db.query("streamDeltas").collect()).length,
         })),
       ).toEqual({ streams: 0, deltas: 0 });
+    },
+  );
+
+  const liveStreamDeletions: [
+    string,
+    (
+      t: ReturnType<typeof initConvexTest>,
+      threadId: Id<"threads">,
+    ) => Promise<unknown>,
+  ][] = [
+    [
+      "deleteAllForThreadIdAsync",
+      (t, threadId) =>
+        t.mutation(api.threads.deleteAllForThreadIdAsync, { threadId }),
+    ],
+    [
+      "deleteAllForThreadIdSync",
+      (t, threadId) =>
+        t.action(api.threads.deleteAllForThreadIdSync, { threadId }),
+    ],
+    [
+      "deleteAllForUserIdAsync",
+      (t) => t.mutation(api.users.deleteAllForUserIdAsync, { userId: "live" }),
+    ],
+    [
+      "deleteAllStreamsForThreadIdAsync",
+      (t, threadId) =>
+        t.mutation(api.streams.deleteAllStreamsForThreadIdAsync, { threadId }),
+    ],
+  ];
+
+  test.each(liveStreamDeletions)(
+    "%s aborts a live stream and leaves its deltas to the stream's cleanup",
+    async (_, deleteAll) => {
+      vi.useFakeTimers();
+
+      const t = initConvexTest();
+      const thread = await t.mutation(api.threads.createThread, {
+        userId: "live",
+      });
+      const threadId = thread._id as Id<"threads">;
+      const streamId = await t.mutation(api.streams.create, {
+        threadId,
+        order: 0,
+        stepOrder: 0,
+        format: "UIMessageChunk",
+      });
+      const delta = (start: number) => ({
+        streamId,
+        start,
+        end: start + 1,
+        parts: [{ type: "text-delta", id: "t", delta: "word " }],
+      });
+      expect(await t.mutation(api.streams.addDelta, delta(0))).toBe(true);
+
+      await deleteAll(t, threadId);
+      for (let i = 0; i < 5; i++) {
+        vi.advanceTimersByTime(1000);
+        await t.finishInProgressScheduledFunctions();
+      }
+
+      // Deleting a live stream's deltas conflicts with each of its writes.
+      expect(
+        await t.run((ctx) => ctx.db.get("streamingMessages", streamId)),
+      ).toMatchObject({ state: { kind: "aborted", reason: "Thread deleted" } });
+      expect(await countDeltas(t, streamId)).toBe(1);
+      expect(await t.mutation(api.streams.addDelta, delta(1))).toBe(false);
+
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      expect(
+        await t.run(async (ctx) => ({
+          streams: (await ctx.db.query("streamingMessages").collect()).length,
+          deltas: (await ctx.db.query("streamDeltas").collect()).length,
+        })),
+      ).toEqual({ streams: 0, deltas: 0 });
+    },
+  );
+
+  test("a deleted thread refuses a new stream", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "late",
+    });
+    const threadId = thread._id as Id<"threads">;
+    await t.action(api.threads.deleteAllForThreadIdSync, { threadId });
+
+    await expect(
+      t.mutation(api.streams.create, {
+        threadId,
+        order: 0,
+        stepOrder: 0,
+        format: "UIMessageChunk",
+      }),
+    ).rejects.toThrow(`Thread ${threadId} not found`);
+    expect(
+      await t.run((ctx) => ctx.db.query("streamingMessages").collect()),
+    ).toEqual([]);
+  });
+
+  test.each(liveStreamDeletions)(
+    "%s aborts every live stream, past one query's 100",
+    async (_, deleteAll) => {
+      vi.useFakeTimers();
+
+      const t = initConvexTest();
+      const thread = await t.mutation(api.threads.createThread, {
+        userId: "live",
+      });
+      const threadId = thread._id as Id<"threads">;
+      await t.run(async (ctx) => {
+        for (let i = 0; i < 101; i++) {
+          await ctx.db.insert("streamingMessages", {
+            threadId,
+            order: i,
+            stepOrder: 0,
+            format: "UIMessageChunk",
+            state: { kind: "streaming", lastHeartbeat: Date.now() },
+          });
+        }
+      });
+
+      await deleteAll(t, threadId);
+      for (let i = 0; i < 5; i++) {
+        vi.advanceTimersByTime(1000);
+        await t.finishInProgressScheduledFunctions();
+      }
+
+      const states = await t.run(async (ctx) =>
+        (await ctx.db.query("streamingMessages").collect()).map(
+          (s) => s.state.kind,
+        ),
+      );
+      expect(states.filter((kind) => kind === "streaming")).toEqual([]);
+    },
+  );
+
+  test.each<
+    [
+      string,
+      (
+        t: ReturnType<typeof initConvexTest>,
+        threadId: Id<"threads">,
+      ) => () => Promise<boolean>,
+    ]
+  >([
+    [
+      "thread",
+      (t, threadId) => {
+        let next: FunctionArgs<typeof internal.threads._deleteThreadStep> = {
+          threadId,
+        };
+        return async () => {
+          const result = await t.mutation(
+            internal.threads._deleteThreadStep,
+            next,
+          );
+          next = result.next;
+          return result.isDone;
+        };
+      },
+    ],
+    [
+      "user",
+      (t) => {
+        let next: FunctionArgs<typeof internal.users._deletePageForUserId> = {
+          userId: "late",
+        };
+        return async () => {
+          const result = await t.mutation(
+            internal.users._deletePageForUserId,
+            next,
+          );
+          next = result.next;
+          return result.isDone;
+        };
+      },
+    ],
+  ])(
+    "%s deletion aborts a stream started after its first step before deleting the thread",
+    async (_, stepper) => {
+      vi.useFakeTimers();
+
+      const t = initConvexTest();
+      const thread = await t.mutation(api.threads.createThread, {
+        userId: "late",
+      });
+      const threadId = thread._id as Id<"threads">;
+      // More than one step's page of messages.
+      await t.mutation(api.messages.addMessages, {
+        threadId,
+        messages: Array.from({ length: 150 }, (_, i) => ({
+          message: { role: "user" as const, content: `Message ${i}` },
+        })),
+      });
+
+      const step = stepper(t, threadId);
+      let isDone = await step();
+      const streamId = await t.mutation(api.streams.create, {
+        threadId,
+        order: 1,
+        stepOrder: 0,
+        format: "UIMessageChunk",
+      });
+      while (!isDone) {
+        isDone = await step();
+        const [threadDoc, stream] = await t.run(async (ctx) => [
+          await ctx.db.get("threads", threadId),
+          await ctx.db.get("streamingMessages", streamId),
+        ]);
+        if (!threadDoc) {
+          expect(stream?.state).toMatchObject({
+            kind: "aborted",
+            reason: "Thread deleted",
+          });
+        }
+      }
+      expect(await t.run((ctx) => ctx.db.get("threads", threadId))).toBeNull();
     },
   );
 
