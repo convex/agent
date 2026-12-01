@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import { createThread } from "../../client/threads.js";
 import type { MutationCtx } from "../../client/types.js";
 import type { GenericSchema, SchemaDefinition } from "convex/server";
-import { streamText } from "ai";
+import { streamText, toUIMessageStream, type UIMessageChunk } from "ai";
 import { components, initConvexTest } from "./setup.test.js";
 import { mockModel } from "./mockModel.js";
 import {
@@ -277,6 +277,114 @@ describe("DeltaStreamer", () => {
       await expect(streamer.getStreamId()).rejects.toThrow(
         "Cannot create a stream after it has been aborted",
       );
+    });
+  });
+
+  test.each(["fail", "abortSignal", "source throws"] as const)(
+    "%s keeps the parts held for the next delta (#479)",
+    async (end) => {
+      await t.action(async (ctx) => {
+        const stop = new AbortController();
+        const streamer = new DeltaStreamer<string>(
+          components.agent,
+          ctx,
+          {
+            ...defaultTestOptions,
+            throttleMs: 60_000,
+            abortSignal: stop.signal,
+          },
+          { ...testMetadata, format: undefined, threadId },
+        );
+        const source = {
+          async *[Symbol.asyncIterator]() {
+            yield "A partial ";
+            yield "answer";
+            if (end === "source throws") throw new Error("provider failed");
+            if (end === "abortSignal") stop.abort();
+            else await streamer.fail("provider failed");
+          },
+        } as unknown as Parameters<typeof streamer.consumeStream>[0];
+        await streamer.consumeStream(source).catch(() => {});
+        const [stream] = await ctx.runQuery(components.agent.streams.list, {
+          threadId,
+          statuses: ["aborted"],
+        });
+        const deltas = await ctx.runQuery(components.agent.streams.listDeltas, {
+          threadId,
+          cursors: [{ streamId: stream.streamId, cursor: 0 }],
+        });
+        expect(deltas.flatMap((d) => d.parts)).toEqual([
+          "A partial ",
+          "answer",
+        ]);
+      });
+    },
+  );
+
+  test("a stream that reads an error ends aborted with every part it read (#479)", async () => {
+    await t.action(async (ctx) => {
+      const streamer = new DeltaStreamer<UIMessageChunk>(
+        components.agent,
+        ctx,
+        { ...defaultTestOptions, throttleMs: 100 },
+        { ...testMetadata, threadId },
+      );
+      const response = streamText({
+        model: mockModel({
+          content: [{ type: "text", text: "A partial answer" }],
+          fail: true,
+        }),
+        prompt: "Test prompt",
+        abortSignal: streamer.abortController.signal,
+        onError: () => {},
+      });
+      const read: UIMessageChunk[] = [];
+      const source = {
+        async *[Symbol.asyncIterator]() {
+          for await (const chunk of toUIMessageStream({
+            stream: response.stream,
+          })) {
+            read.push(chunk);
+            yield chunk;
+          }
+        },
+      } as unknown as Parameters<typeof streamer.consumeStream>[0];
+      await streamer.consumeStream(source);
+      const [stream] = await ctx.runQuery(components.agent.streams.list, {
+        threadId,
+        statuses: ["aborted", "finished"],
+      });
+      const deltas = await ctx.runQuery(components.agent.streams.listDeltas, {
+        threadId,
+        cursors: [{ streamId: stream.streamId, cursor: 0 }],
+      });
+      expect(read).toContainEqual(expect.objectContaining({ type: "error" }));
+      expect(stream.status).toBe("aborted");
+      expect(getParts(deltas).parts).toEqual(read);
+    });
+  });
+
+  test("an abort during finish ends the stream after the held parts (#479)", async () => {
+    await t.action(async (ctx) => {
+      const streamer = new DeltaStreamer<string>(
+        components.agent,
+        ctx,
+        defaultTestOptions,
+        { ...testMetadata, format: undefined, threadId },
+      );
+      await streamer.addParts(["A partial "]);
+      await streamer.addParts(["answer"]);
+      await Promise.all([streamer.finish(), streamer.fail("stopped")]);
+      const [stream] = await ctx.runQuery(components.agent.streams.list, {
+        threadId,
+        statuses: ["aborted", "finished"],
+      });
+      const deltas = await ctx.runQuery(components.agent.streams.listDeltas, {
+        threadId,
+        cursors: [{ streamId: stream.streamId, cursor: 0 }],
+      });
+      expect(stream.status).toBe("aborted");
+      expect(deltas.flatMap((d) => d.parts)).toEqual(["A partial ", "answer"]);
     });
   });
 

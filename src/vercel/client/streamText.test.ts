@@ -1024,11 +1024,11 @@ describe("the deferred final save fails", () => {
 
 describe("the thread is deleted before the stream is created", () => {
   // Without returnImmediately the caller awaits the deltas, so their failure
-  // is its error. With it, the caller only reads the provider stream, and a
-  // delta failure is logged as for any other.
+  // is its error. With it, the failure stops the generation, and the stream
+  // the caller reads ends on it.
   test.each([
     ["awaited deltas", false, ["not found"]],
-    ["returnImmediately", true, []],
+    ["returnImmediately", true, ["not found"]],
   ])(
     "leaves no stream row or unhandled rejection with %s",
     async (_, returnImmediately, expectedErrors) => {
