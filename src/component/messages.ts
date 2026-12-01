@@ -46,8 +46,8 @@ import {
 import { changeRefcount } from "./files.js";
 import { leaveOutText, withText } from "../messageText.js";
 import {
+  getInThread,
   getStreamingMessagesWithMetadata,
-  getStream,
   releaseStreamFileOwnershipByIds,
   abortStreamsAtOrder,
   settleStream,
@@ -322,7 +322,8 @@ async function addMessagesHandler(
   } = args;
   const promptMessage =
     prompt?.message ??
-    (promptMessageId && (await ctx.db.get("messages", promptMessageId)));
+    (promptMessageId &&
+      (await getInThread(ctx, "messages", promptMessageId, threadId)));
   assert(
     requestedOrder === undefined ||
       requestedOrder === "next" ||
@@ -413,7 +414,12 @@ async function addMessagesHandler(
       promptMessage.stepOrder;
   } else if (pendingMessageId) {
     // What fills a pending message stays in its turn.
-    pendingMessage = await ctx.db.get("messages", pendingMessageId);
+    pendingMessage = await getInThread(
+      ctx,
+      "messages",
+      pendingMessageId,
+      threadId,
+    );
     assert(pendingMessage, `Pending msg ${pendingMessageId} not found`);
     order = pendingMessage.order;
     stepOrder =
@@ -469,7 +475,12 @@ async function addMessagesHandler(
     // If there is a pending message, we replace that one with the first message
     // and subsequent ones will follow the regular order/subOrder advancement.
     if (i === 0 && pendingMessageId) {
-      pendingMessage ??= await ctx.db.get("messages", pendingMessageId);
+      pendingMessage ??= await getInThread(
+        ctx,
+        "messages",
+        pendingMessageId,
+        threadId,
+      );
       assert(pendingMessage, `Pending msg ${pendingMessageId} not found`);
       if (pendingMessage.status === "success") {
         throw new ConvexError(
@@ -541,13 +552,19 @@ async function addMessagesHandler(
   // Atomically finish the stream if requested, preventing UI flickering
   // from separate mutations for message save and stream finish (issue #181).
   if (finishStreamId) {
-    const stream = await getStream(ctx, finishStreamId);
+    const stream = await getInThread(
+      ctx,
+      "streamingMessages",
+      finishStreamId,
+      threadId,
+    );
+    if (!stream) throw new Error(`Stream not found: ${finishStreamId}`);
     const first = toReturn[0];
     assert(first, `No message saved to finish stream ${finishStreamId} with`);
     // A stream carries every step of its generation, so its stepOrder can't
     // tie it to one message.
     assert(
-      stream.threadId === first.threadId && stream.order === first.order,
+      stream.order === first.order,
       `Stream ${finishStreamId} does not belong to message ${first._id}`,
     );
     const failed = toReturn.find((m) => m.status === "failed");
