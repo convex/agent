@@ -1099,6 +1099,13 @@ export const cloneThread = action({
   },
 });
 
+// A listed message carries its text twice (its content and `text`) and its
+// reasoning three times (its content, `reasoning` and `reasoningDetails`), so a
+// page returns up to three times what it reads. This plus the message that
+// crosses it (up to the 1 MiB document limit), tripled, stays under the 16 MiB
+// return limit, which binds before the 16 MiB read limit.
+const MAX_PAGE_BYTES = 4 * 1024 * 1024;
+
 export const listMessagesByThreadIdArgs = {
   threadId: v.id("threads"),
   excludeToolMessages: v.optional(v.boolean()),
@@ -1170,14 +1177,24 @@ async function listMessagesByThreadIdHandler(
       ),
     );
   }
+  const paginationOpts = args.paginationOpts ?? {
+    numItems: DEFAULT_RECENT_MESSAGES,
+    cursor: null,
+  };
   const messages = await mergedStream(streams, ["order", "stepOrder"]).paginate(
-    args.paginationOpts ?? {
-      numItems: DEFAULT_RECENT_MESSAGES,
-      cursor: null,
+    {
+      ...paginationOpts,
+      maximumBytesRead: Math.min(
+        paginationOpts.maximumBytesRead ?? Infinity,
+        MAX_PAGE_BYTES,
+      ),
     },
   );
-  if (messages.page.length === 0) {
-    messages.isDone = true;
+  // A paginated hook replaces a SplitRequired page with (cursor, splitCursor]
+  // and (splitCursor, continueCursor], so a page bound by endCursor keeps it
+  // as its end, or the messages it didn't reach would never show.
+  if (messages.pageStatus === "SplitRequired" && paginationOpts.endCursor) {
+    messages.continueCursor = paginationOpts.endCursor;
   }
   return messages;
 }
