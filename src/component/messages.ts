@@ -1077,6 +1077,19 @@ export const getMessagesByIds = query({
   returns: v.array(v.union(v.null(), vMessageDoc)),
 });
 
+// A search's target is a message in the searched thread, or for a search
+// across a user's threads, one of that user's messages.
+function inSearchScope(
+  message: { threadId: string; userId?: string },
+  scope: { threadId?: string; searchAllMessagesForUserId?: string },
+) {
+  return (
+    message.threadId === scope.threadId ||
+    (!!scope.searchAllMessagesForUserId &&
+      message.userId === scope.searchAllMessagesForUserId)
+  );
+}
+
 export const searchMessages = action({
   args: {
     threadId: v.optional(v.id("threads")),
@@ -1119,6 +1132,8 @@ export const searchMessages = action({
             api.messages.getMessageSearchFields,
             {
               messageId: args.targetMessageId,
+              threadId: args.threadId,
+              searchAllMessagesForUserId: args.searchAllMessagesForUserId,
             },
           );
           assert(target, "Target message embedding not found.");
@@ -1183,9 +1198,10 @@ export const _fetchSearchMessages = internalQuery({
   },
   returns: v.array(vMessageDoc),
   handler: async (ctx, args): Promise<MessageDoc[]> => {
-    const beforeMessage =
+    const found =
       args.beforeMessageId &&
       (await ctx.db.get("messages", args.beforeMessageId));
+    const beforeMessage = found && inSearchScope(found, args) ? found : null;
     const { searchAllMessagesForUserId, threadId } = args;
     assert(
       searchAllMessagesForUserId || threadId,
@@ -1305,9 +1321,10 @@ export const textSearch = query({
       args.searchAllMessagesForUserId || args.threadId,
       "Specify userId or threadId",
     );
-    const targetMessage =
+    const found =
       args.targetMessageId &&
       (await ctx.db.get("messages", args.targetMessageId));
+    const targetMessage = found && inSearchScope(found, args) ? found : null;
     const text = args.text || targetMessage?.text;
     if (!text) {
       console.warn("No text to search", targetMessage, args.text);
@@ -1355,6 +1372,10 @@ export const textSearch = query({
 export const getMessageSearchFields = query({
   args: {
     messageId: v.id("messages"),
+    /** If given, a message outside the thread is treated as missing. */
+    threadId: v.optional(v.id("threads")),
+    /** If given, a message outside the user's messages is treated as missing. */
+    searchAllMessagesForUserId: v.optional(v.string()),
   },
   returns: v.object({
     text: v.optional(v.string()),
@@ -1369,7 +1390,10 @@ export const getMessageSearchFields = query({
     embedding?: number[] | undefined;
     embeddingModel?: string | undefined;
   }> => {
-    const message = await ctx.db.get("messages", args.messageId);
+    const found = await ctx.db.get("messages", args.messageId);
+    const scoped = args.threadId || args.searchAllMessagesForUserId;
+    const message =
+      found && (!scoped || inSearchScope(found, args)) ? found : null;
     const text = message?.text;
     let embedding = undefined;
     let embeddingModel = undefined;
