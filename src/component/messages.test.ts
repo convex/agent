@@ -1,8 +1,9 @@
 /// <reference types="vite/client" />
 
 import { convexTest } from "convex-test";
+import type { FunctionArgs } from "convex/server";
 import { describe, expect, test, vi } from "vitest";
-import { api } from "./_generated/api.js";
+import { api, internal } from "./_generated/api.js";
 import type { Id } from "./_generated/dataModel.js";
 import { getMaxMessage } from "./messages.js";
 import {
@@ -2189,5 +2190,239 @@ describe("restarting a generation", () => {
       ctx.db.get("messages", messages[2]!._id as Id<"messages">),
     );
     expect(inFlight?.status).toBe("pending");
+  });
+});
+
+describe("a new turn's order (issue #557)", () => {
+  type T = ReturnType<typeof initConvexTest>;
+
+  async function newThread(t: T) {
+    const thread = await t.mutation(api.threads.createThread, { userId: "u" });
+    return thread._id as Id<"threads">;
+  }
+
+  async function send(t: T, threadId: Id<"threads">, text: string) {
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [
+        { message: { role: "user", content: text } },
+        { message: { role: "assistant", content: `re ${text}` } },
+      ],
+    });
+    return messages[0]!.order;
+  }
+
+  // Convex retries a mutation when another one commits a write into a range
+  // it read. convex-test runs one transaction at a time, so this records the
+  // lowest order each read of the messages table can see.
+  async function messageReads(run: () => Promise<unknown>) {
+    type Bound = { fieldPath: string; type: string; value: any };
+    type Syscalls = Record<"syscall" | "asyncSyscall" | "jsSyscall", any>;
+    const global = globalThis as unknown as { Convex: Syscalls };
+    const inner = global.Convex;
+    const reads: { read: string; from: number }[] = [];
+    const rangeRead = (range: Bound[]) => {
+      const bound = range.find((r) => r.fieldPath === "order");
+      return {
+        read: range
+          .filter((r) => r.fieldPath !== "threadId")
+          .map((r) => `${r.fieldPath} ${r.type} ${r.value}`)
+          .join(", "),
+        from: !bound
+          ? -Infinity
+          : bound.type === "Gt"
+            ? bound.value + 1
+            : bound.value,
+      };
+    };
+    global.Convex = {
+      get syscall() {
+        return (op: string, json: string) => {
+          const source =
+            op === "1.0/queryStream" && JSON.parse(json).query.source;
+          if (source?.indexName?.startsWith("messages.")) {
+            reads.push(rangeRead(source.range));
+          }
+          return inner.syscall(op, json);
+        };
+      },
+      get asyncSyscall() {
+        return async (op: string, json: string) => {
+          const out = await inner.asyncSyscall(op, json);
+          if (op === "1.0/get" && JSON.parse(json).table === "messages") {
+            const doc = JSON.parse(out);
+            reads.push({ read: `get ${doc?._id}`, from: doc?.order });
+          }
+          return out;
+        };
+      },
+      get jsSyscall() {
+        return inner.jsSyscall;
+      },
+    };
+    try {
+      await run();
+    } finally {
+      global.Convex = inner;
+    }
+    return reads;
+  }
+
+  test.each([
+    { name: "a prompt", order: undefined },
+    { name: 'order "next"', order: "next" as const },
+  ])(
+    "saving $name reads nothing in the orders other turns are saving to",
+    async ({ order }) => {
+      const t = initConvexTest();
+      const threadId = await newThread(t);
+      await send(t, threadId, "done");
+      const { messages: underWay } = await t.mutation(
+        api.messages.addMessages,
+        {
+          threadId,
+          messages: [
+            { message: { role: "user", content: "under way" } },
+            { message: { role: "assistant", content: [] }, status: "pending" },
+          ],
+        },
+      );
+      const reads = await messageReads(() =>
+        t.mutation(api.messages.addMessages, {
+          threadId,
+          order,
+          messages: [{ message: { role: "user", content: "new" } }],
+        }),
+      );
+      expect(reads.filter((r) => r.from <= underWay[0]!.order)).toEqual([]);
+    },
+  );
+
+  test("prompts saved around other turns' saves never share an order", async () => {
+    const t = initConvexTest();
+    const threadId = await newThread(t);
+    const add = (
+      args: Omit<FunctionArgs<typeof api.messages.addMessages>, "threadId">,
+    ) => t.mutation(api.messages.addMessages, { threadId, ...args });
+    const user = (text: string) => ({
+      message: { role: "user" as const, content: text },
+    });
+    const answer = {
+      message: { role: "assistant" as const, content: "answer" },
+    };
+    const { messages: first } = await add({
+      messages: [
+        user("first"),
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+    });
+    await add({ messages: [user("second")] });
+    await add({
+      promptMessageId: first[0]!._id as Id<"messages">,
+      messages: [answer, user("after a step")],
+    });
+    await add({
+      pendingMessageId: first[1]!._id as Id<"messages">,
+      messages: [answer, user("after a fill")],
+    });
+    await add({ order: "next", messages: [user("next")] });
+    await add({
+      order: 1,
+      messages: [answer, user("after an explicit order")],
+    });
+
+    const { page } = await t.query(api.messages.listMessagesByThreadId, {
+      threadId,
+      order: "asc",
+    });
+    const prompts = page.filter((m) => m.message?.role === "user");
+    expect(prompts.map((m) => m.text)).toEqual([
+      "first",
+      "second",
+      "after a step",
+      "after a fill",
+      "next",
+      "after an explicit order",
+    ]);
+    expect(new Set(prompts.map((m) => m.order)).size).toBe(prompts.length);
+    const positions = page.map((m) => `${m.order}.${m.stepOrder}`);
+    expect(new Set(positions).size).toBe(positions.length);
+  });
+
+  test("goes above a turn saved at an explicit order", async () => {
+    const t = initConvexTest();
+    const threadId = await newThread(t);
+    await send(t, threadId, "a");
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      order: 3,
+      messages: [{ message: { role: "user", content: "explicit" } }],
+    });
+    expect(await send(t, threadId, "b")).toBe(4);
+  });
+
+  test("goes above messages copied into the thread", async () => {
+    const t = initConvexTest();
+    const source = await newThread(t);
+    for (const text of ["s0", "s1", "s2"]) await send(t, source, text);
+    const target = await newThread(t);
+    await send(t, target, "a");
+    await t.mutation(internal.messages.cloneMessageBatch, {
+      sourceThreadId: source,
+      targetThreadId: target,
+      insertAtOrder: 1,
+      paginationOpts: { cursor: null, numItems: 100 },
+    });
+    expect(await send(t, target, "b")).toBe(4);
+  });
+
+  test.each(
+    (["pending", "success", "failed"] as const).flatMap((status) =>
+      [true, false].map((tool) => ({ status, tool })),
+    ),
+  )(
+    "goes above a $status tool=$tool message written without a new order",
+    async ({ status, tool }) => {
+      const t = initConvexTest();
+      const threadId = await newThread(t);
+      await send(t, threadId, "a");
+      await t.run(async (ctx) => {
+        await ctx.db.insert("messages", {
+          threadId,
+          userId: "u",
+          order: 4,
+          stepOrder: 0,
+          status,
+          tool,
+          message: tool
+            ? {
+                role: "tool",
+                content: [
+                  {
+                    type: "tool-result",
+                    toolCallId: "x",
+                    toolName: "x",
+                    output: { type: "text", value: "x" },
+                  },
+                ],
+              }
+            : { role: "assistant", content: "x" },
+        });
+      });
+      expect(await send(t, threadId, "b")).toBe(5);
+    },
+  );
+
+  test("a deleted newest turn's order isn't reused", async () => {
+    const t = initConvexTest();
+    const threadId = await newThread(t);
+    await send(t, threadId, "a");
+    const deleted = await send(t, threadId, "b");
+    await t.mutation(api.messages.deleteByOrder, {
+      threadId,
+      startOrder: deleted,
+      endOrder: deleted + 1,
+    });
+    expect(await send(t, threadId, "c")).toBe(deleted + 1);
   });
 });

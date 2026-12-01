@@ -87,6 +87,13 @@ export const schema = defineSchema({
     // Allows finding messages by vector embedding id
     .index("embeddingId_threadId", ["embeddingId", "threadId"]),
 
+  // The last order handed out in a thread. Kept off the thread document so
+  // that a new turn doesn't re-run every query reading the thread.
+  threadOrders: defineTable({
+    threadId: v.id("threads"),
+    order: v.number(),
+  }).index("threadId", ["threadId"]),
+
   // Status: if it's done, it's deleted, then deltas are vacuumed
   streamingMessages: defineTable({
     // extra metadata?

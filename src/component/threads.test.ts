@@ -719,4 +719,34 @@ describe("threads", () => {
     expect(user2Threads.page).toHaveLength(1);
     expect(user2Threads.page[0]._id).toBe(thread2._id);
   });
+
+  test.each([
+    {
+      name: "deleteAllForThreadIdSync",
+      remove: (t: ReturnType<typeof convexTest>, threadId: Id<"threads">) =>
+        t.action(api.threads.deleteAllForThreadIdSync, { threadId }),
+    },
+    {
+      name: "deleteAllForUserId",
+      remove: (t: ReturnType<typeof convexTest>) =>
+        t.action(api.users.deleteAllForUserId, { userId: "u" }),
+    },
+  ])("$name deletes the thread's order counter", async ({ remove }) => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "u",
+    });
+    const threadId = thread._id as Id<"threads">;
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "hi" } }],
+    });
+    const before = await t.run((ctx) => ctx.db.query("threadOrders").collect());
+    expect(before.map((row) => row.threadId)).toEqual([threadId]);
+    await remove(t, threadId);
+    const counters = await t.run((ctx) =>
+      ctx.db.query("threadOrders").collect(),
+    );
+    expect(counters).toEqual([]);
+  });
 });
