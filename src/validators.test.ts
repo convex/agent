@@ -28,6 +28,10 @@ type MessageBasedOnSchema = IdsToStrings<
     | "streamId"
     | "generationId"
     | "fillFrom"
+    | "turnId"
+    | "step"
+    | "turnPrompt"
+    | "answer"
   >
 >;
 expectTypeOf<Infer<typeof vMessageDoc>>().toEqualTypeOf<MessageBasedOnSchema>();
