@@ -80,7 +80,7 @@ export const schema = defineSchema({
     // A durable turn's row: its turn, and its step in that turn.
     turnId: v.optional(v.id("turns")),
     step: v.optional(v.number()),
-    // A turn's prompt: a delete of it reads its turns.
+    // A turn's prompt or anchor: a delete of it reads its turns.
     turnPrompt: v.optional(v.literal(true)),
   })
     // Allows finding successful visible messages in order
@@ -184,12 +184,18 @@ export const schema = defineSchema({
     threadId: v.id("threads"),
     order: v.number(),
     promptMessageId: v.id("messages"),
+    // What an approval continuation answers: its job's prompt.
+    anchorMessageId: v.optional(v.id("messages")),
     action: v.string(),
     // The user its job runs as: the sending call's, else the thread's.
     userId: v.optional(v.string()),
     retries: v.number(),
     onSaveMessages: v.optional(v.string()),
-    status: v.union(v.literal("live"), v.literal("ended")),
+    status: v.union(
+      v.literal("live"),
+      v.literal("waiting"),
+      v.literal("ended"),
+    ),
     // The handle `${turnId}#${attempt}` names the current attempt; its job is
     // the app's generateAction, which records its own return.
     attempt: v.number(),
@@ -198,6 +204,15 @@ export const schema = defineSchema({
     used: v.optional(v.number()),
     // The attempt whose handle saved messages by hand.
     handSaved: v.optional(v.number()),
+    // The first step of the current segment (after an approval, the next).
+    firstStep: v.number(),
+    // The request message a waiting turn's step asked its approvals in.
+    requestMessageId: v.optional(v.id("messages")),
+    // The job a decision with generate named: the step's last decision
+    // continues the turn with it.
+    continuation: v.optional(
+      v.object({ action: v.string(), onSaveMessages: v.optional(v.string()) }),
+    ),
     // The turn whose row this turn's prompt is: this turn continues it, and
     // reads its rows at the order.
     follows: v.optional(v.id("turns")),
@@ -222,7 +237,8 @@ export const schema = defineSchema({
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("threadId", ["threadId"])
     .index("threadId_status_order", ["threadId", "status", "order"])
-    .index("promptMessageId_status", ["promptMessageId", "status"]),
+    .index("promptMessageId_status", ["promptMessageId", "status"])
+    .index("anchorMessageId_status", ["anchorMessageId", "status"]),
 
   // A turn's records last as long as the turn: no ending reads them, and its
   // thread's deletion takes them a page at a time.
@@ -236,6 +252,9 @@ export const schema = defineSchema({
     output: v.any(),
     // The step's model content as far as the client had read it.
     content: v.optional(v.any()),
+    // The row that saved the call's result: a racing save of the same call,
+    // like a plain continuation's, adds no second one.
+    resultMessageId: v.optional(v.id("messages")),
   })
     .index("key", ["key"])
     .index("turnId_step", ["turnId", "step"]),

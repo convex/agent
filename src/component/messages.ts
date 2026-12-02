@@ -58,7 +58,14 @@ import {
   settleStream,
 } from "./streams.js";
 import { partial } from "convex-helpers/validators";
-import { endingOf, heldFrom, reopenedSince, turnsTouchedBy } from "./stamps.js";
+import {
+  approvalRequestOf,
+  claimResults,
+  endingOf,
+  heldFrom,
+  reopenedSince,
+  turnsTouchedBy,
+} from "./stamps.js";
 import {
   APPROVAL_LOOKUP_MESSAGES,
   planToolCallResponses,
@@ -206,10 +213,13 @@ async function stopGenerationsAtDeleted(
   return { failed, open: [...open.values()] };
 }
 
-/** The live turns of a prompt, and the failed ones a retry could run. */
+/**
+ * The live and waiting turns a prompt or decision began, and the failed ones a
+ * retry could run.
+ */
 async function turnsPromptedBy(ctx: MutationCtx, messageId: Id<"messages">) {
   const turns: Doc<"turns">[] = [];
-  for (const status of ["live", "ended"] as const) {
+  for (const status of ["live", "waiting", "ended"] as const) {
     turns.push(
       ...(await ctx.db
         .query("turns")
@@ -217,10 +227,16 @@ async function turnsPromptedBy(ctx: MutationCtx, messageId: Id<"messages">) {
           q.eq("promptMessageId", messageId).eq("status", status),
         )
         .collect()),
+      ...(await ctx.db
+        .query("turns")
+        .withIndex("anchorMessageId_status", (q) =>
+          q.eq("anchorMessageId", messageId).eq("status", status),
+        )
+        .collect()),
     );
   }
   return turns.filter(
-    (turn) => turn.status === "live" || turn.outcome?.kind === "failed",
+    (turn) => turn.status !== "ended" || turn.outcome?.kind === "failed",
   );
 }
 
@@ -499,6 +515,13 @@ export const addMessages = mutation({
           resume: { step, stepKey: `${stamp.turnId}:${step}` },
         };
       }
+      const requestMessageId = approvalRequestOf(saved.messages);
+      if (requestMessageId) {
+        await ctx.db.patch("turns", stamp.turnId, {
+          status: "waiting",
+          requestMessageId,
+        });
+      }
       return saved;
     }
     if (
@@ -568,11 +591,11 @@ export async function addMessagesHandler(
   assert(thread, `Thread ${threadId} not found`);
   const userId = args.userId || thread.userId;
   const {
-    embeddings,
+    embeddings: givenEmbeddings,
     failPendingSteps,
     // Destructured separately to exclude from `...rest` (used in addMessages args, not message fields)
     finishStreamId,
-    messages,
+    messages: given,
     promptMessageId,
     abandonIfPromptMissing,
     order: requestedOrder,
@@ -589,6 +612,17 @@ export async function addMessagesHandler(
     prompt?.message ??
     (promptMessageId &&
       (await getInScope(ctx, "messages", promptMessageId, { threadId })));
+  const { messages, vectors, claims } = await claimResults(
+    ctx,
+    promptMessage,
+    given,
+    givenEmbeddings?.vectors,
+    pendingMessageId !== undefined || finishStreamId !== undefined,
+  );
+  const embeddings = givenEmbeddings && {
+    ...givenEmbeddings,
+    vectors: vectors!,
+  };
   assert(
     requestedOrder === undefined ||
       requestedOrder === "next" ||
@@ -883,10 +917,25 @@ export async function addMessagesHandler(
       await releaseStreamFileOwnershipByIds(ctx, [finishing._id]);
     }
   }
+  for (const { record, index } of claims) {
+    if (toReturn[index]?.status === "success") {
+      await ctx.db.patch("records", record, {
+        resultMessageId: toReturn[index]._id,
+      });
+    }
+  }
   await reportSavedMessages(ctx, onSaveMessages, saved);
   return {
     messages: toReturn.map(publicMessage),
     ...(streamId ? { streamId } : {}),
+    // A decision on a turn's request: its approved calls are that step's.
+    ...(promptMessage?.turnId && promptMessage.step !== undefined
+      ? {
+          resume: {
+            requestStepKey: `${promptMessage.turnId}:${promptMessage.step}`,
+          },
+        }
+      : {}),
   };
 }
 
@@ -1463,9 +1512,10 @@ export const respondToToolCallApprovals = mutation({
       ),
     ),
     onSaveMessages: vOnSaveMessages,
+    generate: v.optional(v.string()),
   },
   returns: v.object({ messageId: v.id("messages") }),
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<{ messageId: Id<"messages"> }> => {
     const read: Doc<"messages">[] = [];
     const plan = await planToolCallResponses(
       recentMessages(ctx, args.threadId, read),
@@ -1473,6 +1523,16 @@ export const respondToToolCallApprovals = mutation({
       args.threadId,
     );
     const request = read.find((doc) => doc._id === plan.requestMessageId)!;
+    if (request.turnId || args.generate !== undefined) {
+      return await ctx.runMutation(internal.generations.respond, {
+        threadId: args.threadId,
+        agentName: args.agentName,
+        requestMessageId: request._id,
+        message: plan.message,
+        onSaveMessages: args.onSaveMessages,
+        generate: args.generate,
+      });
+    }
     // Read newest first through the request, so the first message read at
     // the request's order is that order's last step.
     const last = read.find((doc) => doc.order === request.order)!;

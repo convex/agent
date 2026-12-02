@@ -16,7 +16,12 @@ import type { GenericActionCtx, GenericDataModel } from "convex/server";
 import type { ProviderOptions } from "../../validators.js";
 import type { Agent } from "../index.js";
 import { createFunctionHandle } from "convex/server";
-import { GENERATION, STEP_KEY, type GenerationState } from "./durable.js";
+import {
+  GENERATION,
+  STEP_KEY,
+  TURN_STEP,
+  type GenerationState,
+} from "./durable.js";
 
 const MIGRATION_URL = "node_modules/@convex-dev/agent/MIGRATION.md";
 const warnedDeprecations = new Set<string>();
@@ -416,7 +421,13 @@ function recorded<Ctx extends ToolCtx>(
   input: unknown,
   options: ToolExecutionOptions<any>,
 ): Ctx {
-  const generation = (ctx as { [GENERATION]?: GenerationState })[GENERATION];
+  const held = (ctx as { [GENERATION]?: GenerationState })[GENERATION];
+  const turnStep = (
+    ctx as {
+      [TURN_STEP]?: Pick<GenerationState, "component" | "threadId">;
+    }
+  )[TURN_STEP];
+  const generation = held ?? turnStep;
   const stepKey = (ctx as { [STEP_KEY]?: string })[STEP_KEY];
   if (!generation || !stepKey) return ctx;
   let n = 0;
@@ -426,11 +437,10 @@ function recorded<Ctx extends ToolCtx>(
       key: `${stepKey}:${options.toolCallId}:${n++}`,
       handle: await createFunctionHandle(ref),
       args: args ?? {},
-      turn: generation.generationId,
+      ...(held ? { turn: held.generationId, content: held.content } : {}),
       toolCallId: options.toolCallId,
       toolName,
       input,
-      content: generation.content,
     });
   return { ...ctx, runMutation } as Ctx;
 }

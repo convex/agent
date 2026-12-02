@@ -23,7 +23,7 @@ export async function heldFrom(
 
 /**
  * The turns a delete may end, from what it read already: the turns of
- * the turn rows it deleted, and the turns whose prompt it deleted.
+ * the turn rows it deleted, and the turns whose prompt or anchor it deleted.
  */
 export function turnsTouchedBy(
   deleted: Doc<"messages">[],
@@ -35,6 +35,7 @@ export function turnsTouchedBy(
     turnId: Id<"turns">;
     step?: number;
     pending?: boolean;
+    messageId?: Id<"messages">;
   }[] = [];
   for (const row of deleted) {
     if (row.turnId && row.step !== undefined) {
@@ -43,15 +44,43 @@ export function turnsTouchedBy(
         turnId: row.turnId,
         step: row.step,
         pending: row.status === "pending",
+        messageId: row._id,
       });
     }
   }
   for (const turn of open) {
-    if (ids.has(turn.promptMessageId)) {
+    if (
+      ids.has(turn.promptMessageId) ||
+      (turn.anchorMessageId && ids.has(turn.anchorMessageId))
+    ) {
       touched.push({ threadId: turn.threadId, turnId: turn._id });
     }
   }
   return touched;
+}
+
+/**
+ * The saved message that asks for a tool approval, which its turn waits on.
+ * A client tool's call asks for nothing: its step ends the turn. A
+ * provider-executed call's approval is the provider's.
+ */
+export function approvalRequestOf(
+  saved: { _id: string; message?: { content: unknown } }[],
+) {
+  type Part = { type: string; toolCallId?: string; providerExecuted?: boolean };
+  return saved.find((m) => {
+    const parts = Array.isArray(m.message?.content)
+      ? (m.message.content as Part[])
+      : [];
+    const provider = new Set(
+      parts
+        .filter((p) => p.type === "tool-call" && p.providerExecuted)
+        .map((p) => p.toolCallId),
+    );
+    return parts.some(
+      (p) => p.type === "tool-approval-request" && !provider.has(p.toolCallId),
+    );
+  })?._id as Id<"messages"> | undefined;
 }
 
 /**
@@ -81,4 +110,77 @@ export async function reopenedSince(
     ? await getInScope(ctx, "turns", row.turnId, { threadId: row.threadId })
     : null;
   return turn !== null && turn.used !== begun;
+}
+
+type Message = { message: { role: string; content: unknown } };
+
+/**
+ * A save's results of the calls a turn's request step recorded. A result
+ * another row already saved is left out, and a row left with no content is
+ * not saved. The rest claim their records once saved. A save left with
+ * nothing saves nothing, unless it `ends` a pending row or a stream: then it
+ * saves an empty step, as a generation's empty step does.
+ */
+export async function claimResults<M extends Message>(
+  ctx: MutationCtx,
+  prompt: Doc<"messages"> | null | undefined | "",
+  messages: M[],
+  vectors: (number[] | null)[] | undefined,
+  ends: boolean,
+) {
+  const records =
+    prompt && prompt.turnId && prompt.step !== undefined
+      ? await ctx.db
+          .query("records")
+          .withIndex("turnId_step", (q) =>
+            q.eq("turnId", prompt.turnId!).eq("step", prompt.step!),
+          )
+          .collect()
+      : [];
+  if (records.length === 0) return { messages, vectors, claims: [] };
+  const saved = new Set<string>();
+  for (const r of records) {
+    const row =
+      r.resultMessageId && (await ctx.db.get("messages", r.resultMessageId));
+    if (row && row.status === "success") saved.add(r.toolCallId);
+  }
+  type Part = { type: string; toolCallId?: string };
+  const kept: { message: M; vector?: number[] | null }[] = [];
+  const claims: { record: Id<"records">; index: number }[] = [];
+  messages.forEach((m, i) => {
+    const parts = m.message.content;
+    if (m.message.role !== "tool" || !Array.isArray(parts)) {
+      kept.push({ message: m, vector: vectors?.[i] });
+      return;
+    }
+    const rest = (parts as Part[]).filter(
+      (p) => p.type !== "tool-result" || !saved.has(p.toolCallId!),
+    );
+    if (rest.length === 0) return;
+    for (const r of records) {
+      if (rest.some((p) => p.toolCallId === r.toolCallId)) {
+        claims.push({ record: r._id, index: kept.length });
+      }
+    }
+    kept.push({
+      message: { ...m, message: { ...m.message, content: rest } },
+      vector: vectors?.[i],
+    });
+  });
+  if (kept.length === 0) {
+    const empty = {
+      ...messages[0],
+      message: { role: "assistant", content: [] },
+    };
+    return {
+      messages: ends ? [empty] : [],
+      vectors: vectors && (ends ? [null] : []),
+      claims,
+    };
+  }
+  return {
+    messages: kept.map((k) => k.message),
+    vectors: vectors && kept.map((k) => k.vector ?? null),
+    claims,
+  };
 }

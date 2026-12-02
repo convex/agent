@@ -41,9 +41,10 @@ import {
   STEP_KEY,
   replayPlan,
   failureOf,
+  TURN_STEP,
   stepModels,
   type GenerationState,
-  type Resume,
+  type TurnResume,
 } from "./durable.js";
 import {
   encodeToolJsonInMessages,
@@ -121,7 +122,7 @@ const partsOf = (m: MessageDoc) =>
  * output and the results of those steps' own calls. Results answering an
  * earlier request (approved calls) stay in the context.
  */
-function reemitted(replay: Resume["replay"]) {
+function reemitted(replay: TurnResume["replay"]) {
   const docs = (replay ?? []).flatMap((r) => r.messages);
   const calls = new Set(
     docs
@@ -388,10 +389,11 @@ export async function startTurnGeneration<
         };
   // The generation holding a turn's handle replays what an earlier attempt of
   // it did, and records what its mutation tools commit.
-  const turn = resume !== undefined;
-  if (resume) generationId = resume.generationId;
-  const plan = resume ? replayPlan(resume) : undefined;
-  const replayOnly = Boolean(resume?.done);
+  const turnResume = resume?.generationId !== undefined ? resume : undefined;
+  const turn = turnResume !== undefined;
+  if (turnResume) generationId = turnResume.generationId;
+  const plan = turnResume ? replayPlan(turnResume) : undefined;
+  const replayOnly = Boolean(turnResume?.done);
   const generation: GenerationState | undefined = plan
     ? {
         component,
@@ -401,8 +403,8 @@ export async function startTurnGeneration<
         known: plan.known,
       }
     : undefined;
-  const skipped = reemitted(resume?.replay);
-  for (const id of resume?.hidden ?? []) skipped.add(id);
+  const skipped = reemitted(turnResume?.replay);
+  for (const id of turnResume?.hidden ?? []) skipped.add(id);
   if (skipped.size > 0) {
     ({ savedCalls, ...context } = await fetchPromptContext(
       ctx,
@@ -418,8 +420,8 @@ export async function startTurnGeneration<
       skipped,
     ));
   }
-  const turnId = resume?.stepKey?.split(":")[0];
-  let turnStepKey = resume?.stepKey;
+  const turnId = turnResume?.stepKey.split(":")[0];
+  let turnStepKey = turnResume?.stepKey;
   // A step an earlier attempt saved replays: it is not saved or reported again.
   const replays = (stepNumber: number) =>
     replayOnly || (plan !== undefined && stepNumber < plan.saved);
@@ -558,15 +560,25 @@ export async function startTurnGeneration<
   }
   const keyOf = (stepNumber: number) =>
     plan && stepNumber < plan.saved
-      ? `${turnId}:${resume!.replay![stepNumber].step}`
+      ? `${turnId}:${turnResume!.replay![stepNumber].step}`
       : turnStepKey;
+  // An approval continuation's approved calls run before its first step, as
+  // calls of the step that requested them: a turn's are recorded.
+  const requestStepKey = context.approvalRequestMessageId
+    ? resume?.requestStepKey
+    : undefined;
   const toolCtx = {
     ...(ctx as GenericActionCtx<GenericDataModel> & CustomCtx),
     userId,
     threadId,
     promptMessageId,
     agent: opts.agentForToolCtx,
-    ...(generation ? { [GENERATION]: generation, [STEP_KEY]: keyOf(0) } : {}),
+    ...(generation
+      ? { [GENERATION]: generation }
+      : requestStepKey
+        ? { [TURN_STEP]: { component, threadId: threadId! } }
+        : {}),
+    [STEP_KEY]: requestStepKey ?? (generation ? keyOf(0) : undefined),
   } satisfies ToolCtx as ToolCtx & { [STEP_KEY]?: string };
   const tools = wrapTools(toolCtx, args.tools) as Tools;
   const agentPrepareStep = opts.agentForToolCtx?.options.prepareStep;
@@ -626,6 +638,11 @@ export async function startTurnGeneration<
           prepareStep: async (
             step: Parameters<PrepareStepFunction<Tools, RUNTIME_CONTEXT>>[0],
           ) => {
+            // A custom job's save of its first step carries them, as
+            // endStep does for the Agent's own calls.
+            if (step.stepNumber === 0) {
+              initialResponseMessages = [...step.responseMessages];
+            }
             const chosen = await (
               (aiCallArgs as { prepareStep?: typeof prepareStep })
                 .prepareStep ?? prepareStep
@@ -809,7 +826,7 @@ export async function startTurnGeneration<
     beforeStep: async ({ stepNumber, responseMessages }) => {
       if (stepNumber === 0) {
         initialResponseMessages = [...responseMessages];
-        if (generation) toolCtx[STEP_KEY] = keyOf(0);
+        toolCtx[STEP_KEY] = generation ? keyOf(0) : undefined;
         return;
       }
       if (ending) {
@@ -833,6 +850,22 @@ export async function startTurnGeneration<
       finishStreamId?: string,
     ) => {
       if (replays("step" in toSave ? toSave.step.stepNumber : 0)) return;
+      // Only a turn's generation captures them for its own saves.
+      if (
+        generation &&
+        "step" in toSave &&
+        !toSave.responseMessages &&
+        initialResponseMessages.length > 0
+      ) {
+        toSave = {
+          ...toSave,
+          responseMessages: [
+            ...initialResponseMessages,
+            ...toSave.step.response.messages,
+          ],
+        };
+        initialResponseMessages = [];
+      }
       saving = persist(toSave, createPendingMessage, { finishStreamId });
       await saving;
       await report(toSave);

@@ -651,11 +651,11 @@ export async function fetchContextWithPrompt(
   order: number | undefined;
   stepOrder: number | undefined;
 }> {
-  const { savedCalls: _, ...context } = await fetchPromptContext(
-    ctx,
-    component,
-    args,
-  );
+  const {
+    savedCalls: _,
+    approvalRequestMessageId: __,
+    ...context
+  } = await fetchPromptContext(ctx, component, args);
   return context;
 }
 
@@ -677,6 +677,8 @@ export async function fetchPromptContext(
   order: number | undefined;
   stepOrder: number | undefined;
   savedCalls?: Map<string, ToolDetails>;
+  /** The request whose decisions this context continues. */
+  approvalRequestMessageId?: string;
 }> {
   const { threadId, userId, textEmbeddingModel, embeddingModel } = args;
   const effectiveEmbeddingModel = embeddingModel ?? textEmbeddingModel;
@@ -808,6 +810,7 @@ export async function fetchPromptContext(
     order: promptMessage?.order,
     stepOrder: promptMessage?.stepOrder,
     savedCalls: continuation?.savedCalls,
+    approvalRequestMessageId: continuation?.requestMessageId,
   };
 }
 
@@ -822,6 +825,7 @@ function approvalContinuation(
       approvalIds: Set<string>;
       storedContext: ModelMessage[];
       savedCalls: Map<string, ToolDetails>;
+      requestMessageId: string;
     }
   | undefined {
   if (promptMessage?.message?.role !== "tool") return undefined;
@@ -837,19 +841,23 @@ function approvalContinuation(
   );
   // A client tool's result continues its step like a decision does when that
   // step also requested approvals.
-  const requestContents = recentMessages.flatMap((doc) =>
-    doc.order === promptMessage.order &&
-    doc.message?.role === "assistant" &&
-    Array.isArray(doc.message.content) &&
-    doc.message.content.some((part) => part.type === "tool-approval-request") &&
-    doc.message.content.some(
-      (part) =>
-        (part.type === "tool-approval-request" &&
-          responseIds.has(part.approvalId)) ||
-        (part.type === "tool-call" && resultCallIds.has(part.toolCallId)),
-    )
-      ? [doc.message.content]
-      : [],
+  const requests = recentMessages.filter(
+    (doc) =>
+      doc.order === promptMessage.order &&
+      doc.message?.role === "assistant" &&
+      Array.isArray(doc.message.content) &&
+      doc.message.content.some(
+        (part) => part.type === "tool-approval-request",
+      ) &&
+      doc.message.content.some(
+        (part) =>
+          (part.type === "tool-approval-request" &&
+            responseIds.has(part.approvalId)) ||
+          (part.type === "tool-call" && resultCallIds.has(part.toolCallId)),
+      ),
+  );
+  const requestContents = requests.flatMap((doc) =>
+    Array.isArray(doc.message?.content) ? [doc.message.content] : [],
   );
   if (responseIds.size === 0 && requestContents.length === 0) {
     return undefined;
@@ -871,6 +879,7 @@ function approvalContinuation(
   }
   return {
     approvalIds,
+    requestMessageId: requests[0]._id,
     storedContext: docsToModelMessages(
       structuredClone([...searchMessages, ...recentMessages]),
     ),
