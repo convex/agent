@@ -131,8 +131,8 @@ export async function startGeneration<
      * 2. search context
      * 3. recent messages
      * 4. these messages
-     * 5. prompt messages, including those already on the same `order` as
-     *   the promptMessageId message, if provided.
+     * 5. prompt messages, followed by the response being continued on the
+     *   same `order` as the promptMessageId message, if provided.
      */
     messages?: (ModelMessage | Message)[];
     instructions?: Instructions;

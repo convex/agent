@@ -12,11 +12,14 @@ The context can include recent messages, as well as messages found via text and
 /or vector search.
 
 If a `promptMessageId` is provided, the context will include that message, as
-well as any other messages on that same `order`. More details on order are in
-[messages.mdx](./messages.mdx#message-ordering), but in practice this means that
-if you pass the ID of the user-submitted message as the `promptMessageId` and
-there had already been some assistant and/or tool responses, those will be
-included in the context, allowing the LLM to continue the conversation.
+well as the response to it so far on that same `order`. More details on order
+are in [messages.mdx](./messages.mdx#message-ordering), but in practice this
+means that if you pass the ID of the user-submitted message as the
+`promptMessageId` and there had already been some tool calls and results, those
+will be included in the context, allowing the LLM to continue the response. An
+answer the model already gave after its last tool step is left out, so
+generating again at that prompt replaces the answer, like the AI SDK's
+`regenerate`.
 
 You can also use [RAG](./rag.mdx) to add extra context to your prompt.
 
@@ -69,8 +72,9 @@ To have full control over which messages are passed to the LLM, you can either:
 
 ### Providing a contextHandler
 
-The Agent will combine messages from search, recent, input messages, and all
-messages on the same `order` as the `promptMessageId` if that is provided.
+The Agent will combine messages from search, recent, input messages, and the
+response being continued on the same `order` as the `promptMessageId` if that is
+provided.
 
 You can customize how they are combined, as well as add or remove messages by
 providing a `contextHandler` which returns the `ModelMessage[]` which will be

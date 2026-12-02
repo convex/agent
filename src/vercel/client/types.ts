@@ -374,9 +374,10 @@ export type ContextHandler = (
      */
     inputPrompt: ModelMessage[];
     /**
-     * Any messages on the same `order` as the promptMessageId message after the
-     * prompt message. These are presumably existing responses to the prompt
-     * message.
+     * The response to the promptMessageId message that this generation
+     * continues: the messages on its `order` after it, through the last tool
+     * result or tool call awaiting one. The assistant messages after that are
+     * its answer, which generating again replaces, so they are left out.
      */
     existingResponses: ModelMessage[];
     /**
