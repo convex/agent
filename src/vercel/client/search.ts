@@ -223,6 +223,16 @@ export async function fetchRecentAndSearchMessages(
     }
     included = new Set(retained.map((m) => m._id));
     recentMessages = filterOutOrphanedToolMessages(retained);
+  } else if (targetMessageId && args.userId) {
+    // Without a thread the target is read alone, in the user's scope.
+    const [target] = await ctx.runQuery(component.messages.getMessagesByIds, {
+      messageIds: [targetMessageId],
+      userId: args.userId,
+    });
+    if (target?.status === "success") {
+      included = new Set([target._id]);
+      recentMessages = [target];
+    }
   }
   if (
     (opts.searchOptions?.textSearch || opts.searchOptions?.vectorSearch) &&
