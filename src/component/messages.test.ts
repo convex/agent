@@ -7,7 +7,7 @@ import {
   defineTable,
   type FunctionArgs,
 } from "convex/server";
-import { getConvexSize, v } from "convex/values";
+import { getConvexSize, v, type GenericId } from "convex/values";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "./_generated/api.js";
 import type { Id } from "./_generated/dataModel.js";
@@ -1153,7 +1153,7 @@ describe("agent", () => {
         .filter((m) => m.order === pending.order)
         .map((m) => m.text ?? "");
     };
-    return { streamIds, addText, finalize, recoveredTexts };
+    return { t, streamIds, addText, finalize, recoveredTexts };
   }
 
   const fill = (count: number, size: number) =>
@@ -1236,6 +1236,31 @@ describe("agent", () => {
       expect(await recoveredTexts()).toEqual([""]);
     },
   );
+
+  test("fails explicitly without a partial write when releasing the streams' files throws", async () => {
+    const { t, streamIds, addText, finalize, recoveredTexts } =
+      await pendingWithStreams();
+    await addText(streamIds[0]!, ["Recovered."]);
+    await t.run(async (ctx) => {
+      // A refcount the stream's own hold should keep above zero, so the
+      // release underflows.
+      const fileId = await ctx.db.insert("files", {
+        storageId: "storage",
+        hash: "hash",
+        refcount: 0,
+        lastTouchedAt: 0,
+      });
+      await ctx.db.patch("streamingMessages", streamIds[0]!, {
+        fileRefs: [{ url: "https://files.example/a", fileId }],
+      });
+    });
+    const finalized = await finalize({ status: "success" });
+    expect(finalized).toMatchObject({
+      status: "failed",
+      error: "Failed to recover persisted assistant stream output",
+    });
+    expect(await recoveredTexts()).toEqual([""]);
+  });
 
   test("finalizeMessage commits a failed pending message when stream recovery is malformed", async () => {
     const t = initConvexTest();
@@ -1496,6 +1521,7 @@ describe("recovering an ended reply's streamed text", () => {
           }),
         ),
       }),
+      ballast: defineTable({ blob: v.string() }),
     }),
     components: { agent: agentTest },
   });
@@ -1531,6 +1557,7 @@ describe("recovering an ended reply's streamed text", () => {
       ctx.runMutation(agent.threads.createThread, {}),
     );
     const ids: string[] = [];
+    const streamIds: string[] = [];
     for (const size of sizes) {
       const { messages } = await t.mutation((ctx) =>
         ctx.runMutation(agent.messages.addMessages, {
@@ -1551,6 +1578,7 @@ describe("recovering an ended reply's streamed text", () => {
           format: "UIMessageChunk",
         }),
       );
+      streamIds.push(streamId);
       // Steps of up to 500 KB, as one row holds at most 1 MiB.
       for (let j = 0; j * 500_000 < size; j++) {
         const step = Math.min(500_000, size - j * 500_000);
@@ -1599,7 +1627,31 @@ describe("recovering an ended reply's streamed text", () => {
       (await t.run((ctx) => ctx.db.query("reports").collect()))
         .filter((r) => r.messages.some((m) => m.messageId === messageId))
         .map((r) => r.messages.map((m) => [m.kind, m.status, m.text]));
-    return { t, threadId: thread._id, ids, replies, reportsOf };
+    // Ends every reply in one app mutation, which then reads `readAfter`.
+    const endTogether = (
+      result: { status: "success" } | { status: "failed"; error: string },
+      readAfter?: GenericId<"ballast">,
+    ) =>
+      t.mutation(async (ctx) => {
+        const onSaveMessages = await createFunctionHandle(hooks.hook.record);
+        for (const messageId of ids) {
+          await ctx.runMutation(agent.messages.finalizeMessage, {
+            messageId,
+            result,
+            onSaveMessages,
+          });
+        }
+        if (readAfter) await ctx.db.get("ballast", readAfter);
+      });
+    return {
+      t,
+      threadId: thread._id,
+      ids,
+      streamIds,
+      replies,
+      reportsOf,
+      endTogether,
+    };
   }
 
   const steps = (n: number) => Array(n).fill(["success", undefined, 500_000]);
@@ -1693,6 +1745,160 @@ describe("recovering an ended reply's streamed text", () => {
       });
     },
   );
+
+  const RECOVERY_FAILURE =
+    "Failed to recover persisted assistant stream output";
+  const failedEmpty = (error = RECOVERY_FAILURE) => [["failed", error, 0]];
+
+  test("ends several large replies failed in one mutation, each with its own error (issue #552)", async () => {
+    const { t, ids, replies, reportsOf, endTogether } = await pendingReplies([
+      3_000_000, 3_000_000, 3_000_000,
+    ]);
+    await endTogether({ status: "failed", error: "Ended." });
+    expect(await replies()).toEqual([
+      Array(6).fill(["failed", "Ended.", 500_000]),
+      failedEmpty("Ended."),
+      failedEmpty("Ended."),
+    ]);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await Promise.all(ids.map(reportsOf))).toEqual([
+      [
+        [
+          ["update", "failed", 500_000],
+          ...Array(5).fill(["insert", "failed", 500_000]),
+        ],
+      ],
+      [[["update", "failed", 0]]],
+      [[["update", "failed", 0]]],
+    ]);
+  });
+
+  test("ends several large replies in one mutation, recovering those that fit", async () => {
+    const { t, ids, replies, reportsOf, endTogether } = await pendingReplies(
+      Array(6).fill(3_000_000),
+    );
+    await endTogether({ status: "success" });
+    expect(await replies()).toEqual([
+      steps(6),
+      ...Array(5).fill(failedEmpty()),
+    ]);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await Promise.all(ids.map(reportsOf))).toEqual([
+      [
+        [
+          ["update", "success", 500_000],
+          ...Array(5).fill(["insert", "success", 500_000]),
+        ],
+      ],
+      ...Array(5).fill([[["update", "failed", 0]]]),
+    ]);
+  });
+
+  test("leaves the app half of its transaction after a reply that would nearly fill it", async () => {
+    const { t, ids, replies, reportsOf, endTogether } = await pendingReplies([
+      8_000_000, 3_000_000, 3_000_000,
+    ]);
+    const ballast = await t.run((ctx) =>
+      ctx.db.insert("ballast", { blob: "x".repeat(1_000_000) }),
+    );
+    await endTogether({ status: "success" }, ballast);
+    expect(await replies()).toEqual(Array(3).fill(failedEmpty()));
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    for (const id of ids) {
+      expect(await reportsOf(id)).toEqual([[["update", "failed", 0]]]);
+    }
+  });
+
+  test.each([
+    {
+      name: "the first one's save throws",
+      first: [["failed", RECOVERY_FAILURE, 0]],
+      breakFirst: async ({
+        t,
+        streamIds,
+      }: Awaited<ReturnType<typeof pendingReplies>>) => {
+        const url = "https://files.example/deleted";
+        await t.mutation(async (ctx) => {
+          const { fileId } = await ctx.runMutation(agent.files.addFile, {
+            storageId: "storage",
+            hash: "hash",
+          });
+          await ctx.runMutation(agent.streams.addDelta, {
+            streamId: streamIds[0]!,
+            start: 2,
+            end: 3,
+            parts: [
+              { type: "start-step" },
+              { type: "file", url, mediaType: "text/plain" },
+              { type: "finish-step" },
+            ],
+            fileRefs: [{ url, fileId }],
+          });
+          await ctx.runMutation(agent.files.deleteFiles, {
+            fileIds: [fileId],
+            force: true,
+          });
+        });
+      },
+    },
+    {
+      name: "the first one's stream was deleted",
+      first: [["success", undefined, 0]],
+      breakFirst: async ({
+        t,
+        streamIds,
+      }: Awaited<ReturnType<typeof pendingReplies>>) => {
+        await t.mutation((ctx) =>
+          ctx.runMutation(agent.streams.deleteStreamSync, {
+            streamId: streamIds[0]!,
+          }),
+        );
+      },
+    },
+  ])(
+    "ends several large replies in one mutation when $name",
+    async ({ first, breakFirst }) => {
+      const replied = await pendingReplies([
+        1_000_000, 3_000_000, 3_000_000, 3_000_000,
+      ]);
+      const { t, ids, replies, reportsOf, endTogether } = replied;
+      await breakFirst(replied);
+      await endTogether({ status: "success" });
+      expect(await replies()).toEqual([
+        first,
+        steps(6),
+        failedEmpty(),
+        failedEmpty(),
+      ]);
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      for (const id of ids) expect(await reportsOf(id)).toHaveLength(1);
+    },
+  );
+
+  test("ending replies again reports nothing, and a later message follows every recovered step", async () => {
+    const { t, threadId, ids, replies, reportsOf, endTogether } =
+      await pendingReplies([3_000_000, 3_000_000, 3_000_000]);
+    await endTogether({ status: "failed", error: "Ended." });
+    const ended = await replies();
+    await endTogether({ status: "success" });
+    expect(await replies()).toEqual(ended);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    for (const id of ids) expect(await reportsOf(id)).toHaveLength(1);
+    await t.mutation((ctx) =>
+      ctx.runMutation(agent.messages.addMessages, {
+        threadId,
+        messages: [{ message: { role: "user", content: "Next." } }],
+      }),
+    );
+    const { page } = await t.query((ctx) =>
+      ctx.runQuery(agent.messages.listMessagesByThreadId, {
+        threadId,
+        order: "desc",
+        paginationOpts: { cursor: null, numItems: 1 },
+      }),
+    );
+    expect(page[0]?.message).toEqual({ role: "user", content: "Next." });
+  });
 });
 
 describe("late saves racing a failed pending message (issue #320)", () => {
