@@ -877,6 +877,45 @@ describe("mergeDeltas", () => {
       ],
       emptyIncrementalStreamState(),
     );
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+
+    expect(message.parts).toEqual([
+      { type: "step-start" },
+      { type: "text", text: "Hello world", state: "done" },
+    ]);
+  });
+
+  it("skips a chunk with malformed stored tool JSON and keeps the text after it", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { message } = await applyUIMessageChunksIncremental(
+      blankUIMessage(
+        {
+          streamId: "s-bad-json",
+          status: "streaming",
+          order: 0,
+          stepOrder: 0,
+          format: "UIMessageChunk",
+        },
+        "thread-bad-json",
+      ),
+      [
+        { type: "start-step" },
+        { type: "text-start", id: "t0" },
+        { type: "text-delta", id: "t0", delta: "Hello " },
+        {
+          type: "tool-input-available",
+          toolCallId: "c1",
+          toolName: "search",
+          input: "{not json",
+          toolJson: { input: true },
+        } as UIMessageChunk,
+        { type: "text-delta", id: "t0", delta: "world" },
+        { type: "text-end", id: "t0" },
+      ],
+      emptyIncrementalStreamState(),
+    );
+    expect(warn).toHaveBeenCalledTimes(1);
     warn.mockRestore();
 
     expect(message.parts).toEqual([
@@ -1083,6 +1122,7 @@ describe("matches the AI SDK's readUIMessageStream", () => {
       ],
       [{ type: "tool-input-delta", toolCallId: "c1", inputTextDelta: '"he' }],
     ];
+    expect(await streamed(batches.slice(0, 1))).toEqual(await sdk(batches[0]));
     expect(await streamed(batches)).toEqual(await sdk(batches.flat()));
   });
 

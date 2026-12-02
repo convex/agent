@@ -1,8 +1,4 @@
-import type {
-  Citation,
-  ProviderMetadata,
-  StreamDelta,
-} from "../validators.js";
+import type { Citation, ProviderMetadata, StreamDelta } from "../validators.js";
 import { decodeToolJsonFields, toolChunkJsonFields } from "./toolJson.js";
 
 export type PersistedUIMessageChunkRecord = Record<string, unknown> & {
@@ -609,10 +605,14 @@ function chunkRecord(value: unknown): PersistedUIMessageChunkRecord {
       "Persisted UIMessageChunk is missing a type",
     );
   }
-  return decodeToolJsonFields(
-    record as PersistedUIMessageChunkRecord,
-    toolChunkJsonFields(record.type),
-  );
+  try {
+    return decodeToolJsonFields(
+      record as PersistedUIMessageChunkRecord,
+      toolChunkJsonFields(record.type),
+    );
+  } catch (error) {
+    throw new PersistedUIMessageChunkError((error as Error).message);
+  }
 }
 
 const supportedChunkTypes = new Set([
