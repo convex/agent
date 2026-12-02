@@ -5,10 +5,8 @@ import {
   type StreamMessage,
   vMessageWithMetadataInternal,
 } from "../validators.js";
-import {
-  getPersistedUIMessageChunkParts,
-  projectPersistedUIMessageChunks,
-} from "./materializePersistedUIMessageChunks.js";
+import { projectPersistedUIMessageChunks } from "./materializePersistedUIMessageChunks.js";
+import { collectContiguousStreamParts } from "./persistedUIMessageChunks.js";
 
 const stream: StreamMessage = {
   streamId: "stream-1",
@@ -206,11 +204,11 @@ describe("projectPersistedUIMessageChunks", () => {
         parts: [{ type: "text-start", id: "text-1" }],
       },
     ];
-    expect(getPersistedUIMessageChunkParts(deltas)).toMatchObject({
+    expect(collectContiguousStreamParts(deltas)).toMatchObject({
       cursor: 2,
     });
     expect(() =>
-      getPersistedUIMessageChunkParts([
+      collectContiguousStreamParts([
         {
           streamId: stream.streamId,
           start: 0,

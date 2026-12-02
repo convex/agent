@@ -3,8 +3,8 @@ import {
   applyUIMessageChunksIncremental,
   blankUIMessage,
   emptyIncrementalStreamState,
-  getParts,
 } from "./deltas.js";
+import { collectContiguousStreamParts } from "../streaming/persistedUIMessageChunks.js";
 import type { StreamDelta } from "../validators.js";
 import type { ToolUIPart, UIMessageChunk } from "ai";
 
@@ -253,10 +253,8 @@ describe("mergeDeltas", () => {
 
     for (let i = 0; i <= N; i++) {
       const available = allDeltas.slice(0, i + 1);
-      const { parts: newParts, cursor: newCursor } = getParts<UIMessageChunk>(
-        available,
-        cursor,
-      );
+      const { parts: newParts, cursor: newCursor } =
+        collectContiguousStreamParts<UIMessageChunk>(available, cursor);
       if (newParts.length > 0) {
         totalPartsProcessed += newParts.length;
         ({ message: uiMessage, streamState } = applyUIMessageChunksIncremental(

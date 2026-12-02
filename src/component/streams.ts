@@ -26,10 +26,8 @@ import type {
   TransactionMetrics,
   WithoutSystemFields,
 } from "convex/server";
-import {
-  getPersistedUIMessageChunkParts,
-  projectPersistedUIMessageChunks,
-} from "../streaming/materializePersistedUIMessageChunks.js";
+import { projectPersistedUIMessageChunks } from "../streaming/materializePersistedUIMessageChunks.js";
+import { collectContiguousStreamParts } from "../streaming/persistedUIMessageChunks.js";
 import { changeRefcount } from "./files.js";
 
 const SECOND = 1000;
@@ -960,7 +958,7 @@ export async function getStreamingMessagesWithMetadata(
         }
         deltas.push(delta);
       }
-      const { parts } = getPersistedUIMessageChunkParts(deltas);
+      const { parts } = collectContiguousStreamParts(deltas);
       // We don't save messages that have already been saved
       const numToSkip = stepOrder - streamingMessage.stepOrder;
       messages.push(

@@ -3,7 +3,6 @@ import {
   type Message,
   type MessageContentParts,
   type MessageWithMetadataInternal,
-  type StreamDelta,
   type StreamMessage,
 } from "../validators.js";
 import { validate } from "convex-helpers/validators";
@@ -19,7 +18,6 @@ import {
   withToolDetails,
 } from "./toolDetails.js";
 import {
-  collectContiguousStreamParts,
   createPersistedUIMessageChunkState,
   PersistedUIMessageChunkError,
   reducePersistedUIMessageChunks,
@@ -74,13 +72,6 @@ export function projectPersistedUIMessageChunks(
     metadata,
     fileRefs,
   );
-}
-
-export function getPersistedUIMessageChunkParts(
-  deltas: readonly StreamDelta[],
-  fromCursor = 0,
-): { parts: unknown[]; cursor: number } {
-  return collectContiguousStreamParts(deltas, fromCursor);
 }
 
 export function validatePersistedUIMessageChunkIds(
