@@ -1,0 +1,15 @@
+---
+"@convex-dev/agent": patch
+---
+
+An approved tool call runs at most once (#570):
+
+- New `approvalClaims` table: a continuation claims each approved call before
+  its tool runs.
+- New `messages.claimApproval` and `messages.answerApprovals`.
+- Results a continuation gets before its first step, denied ones included, go in
+  the row holding their decision before the model is called.
+- A retry or concurrent continuation reuses that result. If the claimant saved
+  none, the call gets an error result instead of running again, and the
+  claimant's later result replaces it.
+- A generation with `saveMessages: "none"` leaves its approvals undecided.
