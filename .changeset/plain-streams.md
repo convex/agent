@@ -18,6 +18,9 @@ Plain streams start with their pending message, and every reply they leave ends:
 - New `streams.fail`; `streams.list` gives an aborted stream's `abortReason`.
 - `DeltaStreamer` takes the `streamId` of a stream its pending message's save
   already started.
+- A stop that lands after a reply's last step finished but before the reply's
+  final save (the `addMessages` with `finishStreamId`) ends the reply `failed`
+  with the stop's reason, keeping its text. It used to end `success`.
 - An inline `streamText` stopped mid-step rejects with the stop's reason.
 - `streamObject`'s promises reject once the failed reply has ended.
 - `cloneThread` copies an unfinished reply as failed.
