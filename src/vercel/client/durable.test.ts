@@ -1918,3 +1918,58 @@ test("a plain agent.start job's own save of its first step after a plain approva
     ],
   });
 });
+
+test("a send at a crashed continuation's decision, after its approved call ran, does not run the call again", async () => {
+  const s = await waiting();
+  steps.push(new Error("socket hang up"));
+  const restore = crashOnce();
+  const { messageId } = await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId: s.approvalId,
+      generate: respond,
+    }),
+  );
+  await s.drain();
+  restore();
+  await s.t.mutation((ctx) =>
+    chat.saveMessages(ctx, {
+      threadId: s.ids.threadId,
+      promptMessageId: messageId,
+      messages: [],
+      generate: respond,
+    }),
+  );
+  steps.push(answer("Again."));
+  await s.drain();
+  expect({
+    orders: (await s.orders()).length,
+    results: await results(s),
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    orders: 1,
+    results: 1,
+    last: ["assistant", "success", "Again."],
+  });
+});
+
+test("after a newer send replaced the waiting turn, its two approvals with generate, one at a time, run each call once", async () => {
+  const s = await askingTwo();
+  const [first, second] = s.approvals;
+  await s.t.mutation((ctx) =>
+    chat.saveMessage(ctx, {
+      threadId: s.ids.threadId,
+      prompt: "Something else.",
+      generate: respond,
+    }),
+  );
+  steps.push(answer("Other."));
+  await s.drain();
+  await s.decide(first, respond);
+  steps.push(answer("After first."));
+  await s.drain();
+  await s.decide(second, respond);
+  steps.push(answer("After second."));
+  await s.drain();
+  expect((await s.orders()).map((o) => o.item).sort()).toEqual(["book", "pen"]);
+});

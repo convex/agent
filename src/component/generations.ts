@@ -353,6 +353,53 @@ function callsAt(ctx: MutationCtx, turnId: Id<"turns">, step: number) {
 }
 
 /**
+ * When a turn's prompt is a decision or tool output row, the step key of the
+ * request it answers, found as search.ts's approvalContinuation finds it: the
+ * row at its order that asked for those approvals or made those calls. The
+ * approved calls the generation runs first record under this key, whichever
+ * turn runs them, so a later turn at another decision of the same request
+ * (or a send at a crashed continuation's decision) finds them and doesn't
+ * run them again.
+ */
+function requestStepKeyOf(rows: Doc<"messages">[], promptId: Id<"messages">) {
+  type Part = {
+    type: string;
+    approvalId?: string;
+    toolCallId?: string;
+  };
+  const partsOf = (row: Doc<"messages">) =>
+    Array.isArray(row.message?.content) ? (row.message.content as Part[]) : [];
+  const prompt = rows.find((row) => row._id === promptId);
+  if (prompt?.message?.role !== "tool") return undefined;
+  const answered = new Set(
+    partsOf(prompt).flatMap((p) =>
+      p.type === "tool-approval-response" ? [p.approvalId] : [],
+    ),
+  );
+  const outputs = new Set(
+    partsOf(prompt).flatMap((p) =>
+      p.type === "tool-result" ? [p.toolCallId] : [],
+    ),
+  );
+  const request = rows
+    .filter(
+      (row) =>
+        row.stepOrder < prompt.stepOrder &&
+        row.message?.role === "assistant" &&
+        partsOf(row).some(
+          (p) =>
+            (p.type === "tool-approval-request" &&
+              answered.has(p.approvalId)) ||
+            (p.type === "tool-call" && outputs.has(p.toolCallId)),
+        ),
+    )
+    .at(-1);
+  return request?.turnId && request.step !== undefined
+    ? stepKey(request.turnId, request.step)
+    : undefined;
+}
+
+/**
  * The begin of the generation holding the handle. Its rows are the
  * turn's: an earlier attempt's finished generation replays, and a crashed or
  * failed last step is adopted, its row pending again. Within one attempt the
@@ -378,6 +425,7 @@ async function begin(ctx: MutationCtx, args: Args): Promise<Saved> {
   // A segment's first generation has no rows yet.
   const rows = turn.used === undefined ? [] : segmentOf(atOrder, turn);
   const hidden = await othersAt(ctx, turn, atOrder);
+  const requestStepKey = requestStepKeyOf(atOrder, at);
   await ctx.db.patch("turns", turn._id, {
     used: turn.attempt,
     failure: undefined,
@@ -388,10 +436,7 @@ async function begin(ctx: MutationCtx, args: Args): Promise<Saved> {
     stepKey: stepKey(turn._id, step),
     replay: replayOf(rows, open),
     ...(hidden.length > 0 ? { hidden } : {}),
-    // A continuation's approved calls are its request step's.
-    ...(turn.anchorMessageId
-      ? { requestStepKey: stepKey(turn._id, turn.firstStep - 1) }
-      : {}),
+    ...(requestStepKey ? { requestStepKey } : {}),
   });
   const last = rows.at(-1);
   const open =
@@ -1014,7 +1059,9 @@ export const respond = internalMutation({
  * recorded in the same transaction. A key of a turn's step is recorded
  * whoever runs it, so an approval continuation run plain still runs an
  * approved call once. A turn's handle that is stale, missing or ended, or a
- * key of another turn, is refused, never run unrecorded.
+ * key of a turn not in the thread, is refused, never run unrecorded. A handle
+ * may run a key of another turn: an approved call keys under the turn that
+ * asked for the approval.
  */
 export const runMutation = mutation({
   args: {
@@ -1033,19 +1080,19 @@ export const runMutation = mutation({
   handler: async (ctx, args) => {
     const [turnPart, stepPart] = args.key.split(":");
     const keyed = ctx.db.normalizeId("turns", turnPart);
-    // Without a handle: the turn whose step an approval continuation runs.
+    // The turn whose step the key names: the handle's own, or for approved
+    // calls, the turn that asked for the approval (begin's requestStepKey).
     const turn =
-      args.turn !== undefined
-        ? await turnOf(ctx, args.turn, args.threadId)
-        : keyed &&
-          (await getInScope(ctx, "turns", keyed, { threadId: args.threadId }));
-    if (
-      !turn ||
-      turn === "stale" ||
-      turn._id !== keyed ||
-      (args.turn !== undefined && turn.status === "ended")
-    ) {
-      throw new Error(REFUSED);
+      keyed &&
+      (await getInScope(ctx, "turns", keyed, { threadId: args.threadId }));
+    if (!turn) throw new Error(REFUSED);
+    if (args.turn !== undefined) {
+      // A generation holding a handle runs tools only while its attempt is
+      // the turn's current one and the turn hasn't ended.
+      const held = await turnOf(ctx, args.turn, args.threadId);
+      if (!held || held === "stale" || held.status === "ended") {
+        throw new Error(REFUSED);
+      }
     }
     const record = await ctx.db
       .query("records")

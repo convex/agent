@@ -204,9 +204,11 @@ await agent.approveToolCall(ctx, {
 The continuation's job gets the step's last decision as its `promptMessageId`.
 Approved `mutation` tools run once, and their result is saved once, even if the
 continuation crashes and is retried, or if the app answers the decision with a
-plain generation instead. A turn whose decisions carried no `generate` ends, and
-you continue it as you would without durability. With `generate`, a decision on
-a stopped turn's request throws.
+plain generation or a new send at the decision instead: each approved call is
+recorded under the step that asked for the approval, not under the turn that
+runs it. A turn whose decisions carried no `generate` ends, and you continue it
+as you would without durability. With `generate`, a decision on a stopped turn's
+request throws.
 
 A step that ends with a client tool's call (a tool with no `execute`), like an
 answer tool with `stopWhen: hasToolCall`, answers the turn. `addToolOutput` with
