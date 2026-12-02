@@ -513,3 +513,34 @@ test("a user-wide search treats another user's prompt like a missing one", async
   expect(JSON.stringify(model.doGenerateCalls)).not.toContain("secret");
   expect(outcome).toEqual(await generate(missing));
 });
+
+test("generating again at an answered prompt replaces its reply (#562)", async () => {
+  const model = mockModel({
+    contentSteps: [
+      [{ type: "text", text: "Mars" }],
+      [{ type: "text", text: "Venus" }],
+    ],
+  }) as MockLanguageModel;
+  const agent = new Agent(components.agent, {
+    name: "regenerate",
+    languageModel: model,
+  });
+  await initConvexTest().action(async (ctx) => {
+    const { threadId } = await agent.createThread(ctx);
+    const { messageId } = await agent.saveMessage(ctx, {
+      threadId,
+      prompt: "Name one planet.",
+    });
+    for (let i = 0; i < 2; i++) {
+      await agent.generateText(
+        ctx,
+        { threadId },
+        { promptMessageId: messageId },
+      );
+    }
+  });
+  expect(model.doGenerateCalls.map((call) => call.prompt)).toEqual([
+    [{ role: "user", content: [{ type: "text", text: "Name one planet." }] }],
+    [{ role: "user", content: [{ type: "text", text: "Name one planet." }] }],
+  ]);
+});

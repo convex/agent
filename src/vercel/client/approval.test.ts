@@ -4,7 +4,7 @@ import { v } from "convex/values";
 import { stepCountIs, type LanguageModelUsage } from "ai";
 import { app, components } from "./setup.test.js";
 import { z } from "zod/v4";
-import { mockModel } from "./mockModel.js";
+import { mockModel, type MockLanguageModel } from "./mockModel.js";
 import type { UsageHandler } from "./types.js";
 
 // Tool that always requires approval
@@ -514,8 +514,81 @@ const submitDenialForDenialAgent = app.mutation({
   },
 });
 
+const deletedAgain: string[] = [];
+const againModel = mockModel({
+  contentSteps: [
+    [
+      {
+        type: "tool-call",
+        toolCallId: "tc-again",
+        toolName: "deleteFile",
+        input: JSON.stringify({ filename: "again.txt" }),
+      },
+    ],
+    [{ type: "text", text: "Deleted it." }],
+    [{ type: "text", text: "It is deleted." }],
+  ],
+}) as MockLanguageModel;
+const againAgent = new Agent(components.agent, {
+  name: "again-test",
+  tools: {
+    deleteFile: createTool({
+      inputSchema: z.object({ filename: z.string() }),
+      needsApproval: true,
+      execute: async (_ctx, input) => {
+        deletedAgain.push(input.filename);
+        return `Deleted: ${input.filename}`;
+      },
+    }),
+  },
+  languageModel: againModel,
+  stopWhen: stepCountIs(5),
+});
+
+const submitApprovalForAgainAgent = app.mutation({
+  args: { threadId: v.string(), approvalId: v.string() },
+  handler: async (ctx, { threadId, approvalId }) =>
+    againAgent.approveToolCall(ctx, { threadId, approvalId }),
+});
+
+const testApproveAgain = app.action({
+  args: {},
+  handler: async (ctx): Promise<{ texts: string[]; lastRequest: unknown }> => {
+    const { threadId } = await againAgent.createThread(ctx);
+    const first = await againAgent.generateText(
+      ctx,
+      { threadId },
+      { prompt: "Delete again.txt" },
+    );
+    const { messageId } = await ctx.runMutation(
+      api.approval.submitApprovalForAgainAgent,
+      {
+        threadId,
+        approvalId: getApprovalIdFromSavedMessages(first.savedMessages),
+      },
+    );
+    const texts = [];
+    for (let i = 0; i < 2; i++) {
+      const { text } = await againAgent.generateText(
+        ctx,
+        { threadId },
+        { promptMessageId: messageId },
+      );
+      texts.push(text);
+    }
+    return {
+      texts,
+      lastRequest: JSON.parse(
+        JSON.stringify(againModel.doGenerateCalls.at(-1)!.prompt),
+      ),
+    };
+  },
+});
+
 const { api, createTest } = app.defineModules({
   approval: {
+    testApproveAgain,
+    submitApprovalForAgainAgent,
     testApproveFlow,
     testDenyFlow,
     testApproveFlowWithInterveningMessage,
@@ -645,5 +718,37 @@ describe("Tool Approval Workflow", () => {
       },
     ]);
     expect(result.secondText).toBe("Wired.");
+  });
+  test("continuing an approval again answers its result, not the earlier answer (#562)", async () => {
+    const t = createTest();
+    const result = await t.action(api.approval.testApproveAgain, {});
+
+    expect(result.texts).toEqual(["Deleted it.", "It is deleted."]);
+    expect(deletedAgain).toEqual(["again.txt"]);
+    expect(result.lastRequest).toEqual([
+      { role: "user", content: [{ type: "text", text: "Delete again.txt" }] },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "tc-again",
+            toolName: "deleteFile",
+            input: { filename: "again.txt" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "tc-again",
+            toolName: "deleteFile",
+            output: { type: "text", value: "Deleted: again.txt" },
+          },
+        ],
+      },
+    ]);
   });
 });
