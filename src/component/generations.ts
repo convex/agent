@@ -920,7 +920,14 @@ export async function deleteTurnsOf(
   return turns.length < limit;
 }
 
-/** Every call the step's rows left open has its decision or its output. */
+/**
+ * Every call the step's rows left open has its decision or its output, and
+ * every approval the step asked for has its decision. A provider-executed
+ * call gets no output here, but its approval request still needs a decision:
+ * respond's send at an earlier answer would start a turn that runs the
+ * approved calls, and the provider approval's later decision would start
+ * another that runs them again.
+ */
 function allAnswered(stepRows: Doc<"messages">[]) {
   type Part = {
     type: string;
@@ -944,9 +951,14 @@ function allAnswered(stepRows: Doc<"messages">[]) {
       )
       .map((p) => p.toolCallId),
   ]);
-  return parts
-    .filter((p) => p.type === "tool-call" && !p.providerExecuted)
-    .every((p) => settled.has(p.toolCallId));
+  return (
+    parts
+      .filter((p) => p.type === "tool-call" && !p.providerExecuted)
+      .every((p) => settled.has(p.toolCallId)) &&
+    parts
+      .filter((p) => p.type === "tool-approval-request")
+      .every((p) => decided.has(p.approvalId))
+  );
 }
 
 /**

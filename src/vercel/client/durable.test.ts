@@ -2132,3 +2132,75 @@ test("a decision with generate on a request a regenerate at the prompt replaced 
     last: ["assistant", "success", "Placed."],
   });
 });
+
+test("a plain generation's step with a local and a provider-executed approval: the turn starts at the provider approval's decision, and the call runs once", async () => {
+  const t = createTest();
+  const threadId = await t.mutation((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  const { messageId } = await t.mutation((ctx) =>
+    chat.saveMessage(ctx, { threadId, prompt: "Go." }),
+  );
+  await t.action((ctx) =>
+    text(
+      ctx,
+      { threadId, promptMessageId: messageId },
+      scripted([
+        { type: "stream-start", warnings: [] },
+        {
+          type: "tool-call",
+          toolCallId: "a1",
+          toolName: "approvedPlace",
+          input: '{"item":"book"}',
+        },
+        {
+          type: "tool-call",
+          toolCallId: "m1",
+          toolName: "mcp_tool",
+          input: "{}",
+          providerExecuted: true,
+        },
+        { type: "tool-approval-request", approvalId: "p1", toolCallId: "m1" },
+        {
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: "" },
+          usage,
+        },
+      ]),
+    ),
+  );
+  const docs = async () =>
+    (
+      await t.query((ctx) =>
+        ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+          threadId,
+          order: "asc",
+        }),
+      )
+    ).page as MessageDoc[];
+  const orders = async () =>
+    (await t.run((ctx) => ctx.db.query("orders").collect())).map((o) => o.item);
+  const drain = () => t.finishAllScheduledFunctions(() => {}).catch(() => {});
+  const approve = (approvalId: string) =>
+    t.mutation((ctx) =>
+      chat.approveToolCall(ctx, { threadId, approvalId, generate: respond }),
+    );
+  const local = approvalsOf(await docs()).find((id) => id !== "p1")!;
+  steps.push(answer("Done."));
+  await approve(local);
+  await drain();
+  const afterLocal = await orders();
+  await approve("p1");
+  await drain();
+  expect({
+    afterLocal,
+    orders: await orders(),
+    results: await results({ docs }),
+    last: (await docs()).at(-1)?.text,
+  }).toEqual({
+    afterLocal: [],
+    orders: ["book"],
+    results: 1,
+    last: "Done.",
+  });
+});
