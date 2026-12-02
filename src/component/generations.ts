@@ -87,11 +87,14 @@ async function jobState(
  * approval, its continuation's), in order. Rows saved by hand with the handle
  * have no step: they are never a step's output.
  */
-function rowsAt(ctx: MutationCtx, turn: Turn) {
+function rowsAt(
+  ctx: MutationCtx,
+  at: { threadId: Id<"threads">; order: number },
+) {
   return orderedMessagesStream(ctx, {
-    threadId: turn.threadId,
+    threadId: at.threadId,
     sortOrder: "asc",
-    startOrder: turn.order,
+    startOrder: at.order,
     startOrderBound: "eq",
   }).collect();
 }
@@ -917,11 +920,54 @@ export async function deleteTurnsOf(
   return turns.length < limit;
 }
 
+/** Every call the step's rows left open has its decision or its output. */
+function allAnswered(stepRows: Doc<"messages">[]) {
+  type Part = {
+    type: string;
+    approvalId?: string;
+    toolCallId?: string;
+    providerExecuted?: boolean;
+  };
+  const parts = stepRows.flatMap((r) =>
+    Array.isArray(r.message?.content) ? (r.message.content as Part[]) : [],
+  );
+  const decided = new Set(
+    parts
+      .filter((p) => p.type === "tool-approval-response")
+      .map((p) => p.approvalId),
+  );
+  const settled = new Set([
+    ...parts.filter((p) => p.type === "tool-result").map((p) => p.toolCallId),
+    ...parts
+      .filter(
+        (p) => p.type === "tool-approval-request" && decided.has(p.approvalId),
+      )
+      .map((p) => p.toolCallId),
+  ]);
+  return parts
+    .filter((p) => p.type === "tool-call" && !p.providerExecuted)
+    .every((p) => settled.has(p.toolCallId));
+}
+
+/**
+ * The rows of a request's step when no turn waits on it: the request and the
+ * tool rows saved after it at its order (its executed tools' results, then
+ * decisions and outputs), up to the next step's row.
+ */
+async function requestStepRows(ctx: MutationCtx, request: Doc<"messages">) {
+  const rows = (await rowsAt(ctx, request)).filter(
+    (r) => r._id === request._id || r.stepOrder > request.stepOrder,
+  );
+  const next = rows.findIndex((r, i) => i > 0 && r.message?.role !== "tool");
+  return next === -1 ? rows : rows.slice(0, next);
+}
+
 /**
  * A decision. On the request a waiting turn asked in, it is the turn's: the
  * step's last decision continues the turn if any of its decisions carried
  * `generate`, and ends it otherwise. On any other request it is plain, and
- * with `generate` it is a send at the decision.
+ * with `generate` it is a send at the decision once every call of the
+ * request's step has its decision or output; an earlier one starts nothing.
  */
 export const respond = internalMutation({
   args: {
@@ -967,7 +1013,11 @@ export const respond = internalMutation({
     );
     const messageId = saved.messages[0]._id as Id<"messages">;
     if (!awaited) {
-      if (args.generate) {
+      // A send here starts a turn that runs the approved calls, so it waits
+      // for the step's last answer, as a waiting turn's continuation does: a
+      // send at an earlier answer would run before the rest are decided, and
+      // the next answer's send would replace that turn.
+      if (args.generate && allAnswered(await requestStepRows(ctx, request))) {
         await send(
           ctx,
           {
@@ -990,34 +1040,7 @@ export const respond = internalMutation({
     const stepRows = segmentOf(await rowsAt(ctx, turn), turn).filter(
       (r) => r.step === request.step,
     );
-    type Part = {
-      type: string;
-      approvalId?: string;
-      toolCallId?: string;
-      providerExecuted?: boolean;
-    };
-    const parts = stepRows.flatMap((r) =>
-      Array.isArray(r.message?.content) ? (r.message.content as Part[]) : [],
-    );
-    const decided = new Set(
-      parts
-        .filter((p) => p.type === "tool-approval-response")
-        .map((p) => p.approvalId),
-    );
-    const settled = new Set([
-      ...parts.filter((p) => p.type === "tool-result").map((p) => p.toolCallId),
-      ...parts
-        .filter(
-          (p) =>
-            p.type === "tool-approval-request" && decided.has(p.approvalId),
-        )
-        .map((p) => p.toolCallId),
-    ]);
-    // Every call the step left open has its decision or its output.
-    const allAnswered = parts
-      .filter((p) => p.type === "tool-call" && !p.providerExecuted)
-      .every((p) => settled.has(p.toolCallId));
-    if (!allAnswered) {
+    if (!allAnswered(stepRows)) {
       if (args.generate)
         await ctx.db.patch("turns", turn._id, { continuation });
       return { messageId };

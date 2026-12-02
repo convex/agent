@@ -210,9 +210,16 @@ runs it. A turn whose decisions carried no `generate` ends, and you continue it
 as you would without durability. With `generate`, a decision on a stopped turn's
 request throws.
 
+A decision with `generate` on a request no turn waits on, such as a plain
+generation's request or one whose turn a newer send replaced, starts a new turn
+at that decision. It follows the same rule: the turn starts only when every call
+of the step has its decision or output. Earlier decisions are saved and start
+nothing, so pass `generate` on the decision that answers the step's last call.
+
 A step that ends with a client tool's call (a tool with no `execute`), like an
 answer tool with `stopWhen: hasToolCall`, answers the turn. `addToolOutput` with
-`generate` starts a new turn at the output.
+`generate` starts a new turn at the output once every call of the step has its
+output, by the same rule.
 
 See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
 

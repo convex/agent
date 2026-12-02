@@ -1953,7 +1953,7 @@ test("a send at a crashed continuation's decision, after its approved call ran, 
   });
 });
 
-test("after a newer send replaced the waiting turn, its two approvals with generate, one at a time, run each call once", async () => {
+test("after a newer send replaced the waiting turn, its two approvals with generate, one at a time: the last one starts the turn, and each call runs once", async () => {
   const s = await askingTwo();
   const [first, second] = s.approvals;
   await s.t.mutation((ctx) =>
@@ -1966,10 +1966,139 @@ test("after a newer send replaced the waiting turn, its two approvals with gener
   steps.push(answer("Other."));
   await s.drain();
   await s.decide(first, respond);
-  steps.push(answer("After first."));
   await s.drain();
+  const afterFirst = (await s.orders()).length;
   await s.decide(second, respond);
   steps.push(answer("After second."));
   await s.drain();
-  expect((await s.orders()).map((o) => o.item).sort()).toEqual(["book", "pen"]);
+  expect({
+    afterFirst,
+    orders: (await s.orders()).map((o) => o.item),
+    results: await results(s),
+    answers: (await s.rows()).filter((r) => r[0] === "assistant" && r[2]),
+  }).toEqual({
+    afterFirst: 0,
+    orders: ["book", "pen"],
+    results: 2,
+    answers: [
+      ["assistant", "success", "After second."],
+      ["assistant", "success", "Other."],
+    ],
+  });
+});
+
+test("a plain generation's two approvals with generate, one at a time: the last one starts the turn, and each call runs once", async () => {
+  const t = createTest();
+  const threadId = await t.mutation((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  const { messageId } = await t.mutation((ctx) =>
+    chat.saveMessage(ctx, { threadId, prompt: "Go." }),
+  );
+  await t.action((ctx) =>
+    text(
+      ctx,
+      { threadId, promptMessageId: messageId },
+      scripted(
+        toolStep([
+          { id: "a1", tool: "approvedPlace", input: { item: "book" } },
+          { id: "a2", tool: "approvedPlace", input: { item: "pen" } },
+        ]),
+      ),
+    ),
+  );
+  const s = {
+    docs: async () =>
+      (
+        await t.query((ctx) =>
+          ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+            threadId,
+            order: "asc",
+          }),
+        )
+      ).page as MessageDoc[],
+    orders: async () =>
+      (await t.run((ctx) => ctx.db.query("orders").collect())).map(
+        (o) => o.item,
+      ),
+    drain: () => t.finishAllScheduledFunctions(() => {}).catch(() => {}),
+  };
+  const [first, second] = approvalsOf(await s.docs());
+  const from = calls(chat.options.languageModel as MockModel);
+  await t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId,
+      approvalId: first,
+      generate: respond,
+    }),
+  );
+  await s.drain();
+  const afterFirst = {
+    orders: await s.orders(),
+    modelCalls: calls(chat.options.languageModel as MockModel) - from,
+  };
+  await t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId,
+      approvalId: second,
+      generate: respond,
+    }),
+  );
+  steps.push(answer("Done."));
+  await s.drain();
+  expect({
+    afterFirst,
+    orders: await s.orders(),
+    results: await results(s),
+    request: requests(from),
+    last: (await s.docs()).at(-1)?.text,
+  }).toEqual({
+    afterFirst: { orders: [], modelCalls: 0 },
+    orders: ["book", "pen"],
+    results: 2,
+    request: [["user:Go.", "assistant:a1:a2", "tool:a1:a2"]],
+    last: "Done.",
+  });
+});
+
+test("two client tool calls answered one at a time with generate: the last output starts the turn", async () => {
+  steps.push(
+    toolStep([
+      { id: "c1", tool: "ask" },
+      { id: "c2", tool: "ask" },
+    ]),
+  );
+  const s = await sent();
+  await s.drain();
+  const out = (toolCallId: string) =>
+    s.t.mutation((ctx) =>
+      chat.addToolOutput(ctx, {
+        threadId: s.ids.threadId,
+        tool: "ask",
+        toolCallId,
+        output: "yes",
+        generate: respond,
+      }),
+    );
+  const from = calls(chat.options.languageModel as MockModel);
+  await out("c1");
+  await s.drain();
+  const afterFirst = calls(chat.options.languageModel as MockModel) - from;
+  await out("c2");
+  steps.push(
+    toolStep([{ id: "p1", tool: "place", input: { item: "book" } }]),
+    answer("Placed."),
+  );
+  await s.drain();
+  expect({
+    afterFirst,
+    orders: (await s.orders()).length,
+    request: requests(from)[0],
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    afterFirst: 0,
+    orders: 1,
+    request: ["user:Go.", "assistant:c1:c2", "tool:c1:c2"],
+    last: ["assistant", "success", "Placed."],
+  });
 });
