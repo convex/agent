@@ -48,6 +48,7 @@ import { changeRefcount } from "./files.js";
 import { leaveOutText, withText } from "../messageText.js";
 import {
   getInScope,
+  getStreamingMessages,
   getStreamingMessagesWithMetadata,
   releaseStreamFileOwnershipByIds,
   abortStreamsAtOrder,
@@ -735,7 +736,17 @@ export const finalizeMessage = mutation({
       );
       return;
     }
-    if (!message.message?.content.length) {
+    // Looked up before sizing recovery, so a reply with no streams ends
+    // however little of the transaction is left.
+    const streams = message.message?.content.length
+      ? []
+      : await getStreamingMessages(
+          ctx,
+          message.threadId,
+          message.order,
+          message.stepOrder,
+        );
+    if (streams.length > 0) {
       let recovered;
       try {
         const transactionLimits = await recoveryLimits(ctx);
