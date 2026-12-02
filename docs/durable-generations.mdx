@@ -1,0 +1,227 @@
+---
+title: Durable Generations
+sidebar_label: "Durable Generations"
+sidebar_position: 350
+description:
+  "Replies that survive a crashed action, with retry, stop and approvals"
+---
+
+A reply generated in an action is lost if the action crashes, and a mutation
+that schedules the action can't tell whether it ran. A durable generation is
+scheduled in the same transaction as the prompt it answers. The component keeps
+a **turn** for it: whether it is running, answered, failed or stopped, and what
+its generation already did, so a retry continues instead of starting over.
+
+## Generating a reply durably
+
+Make the job with `agent.generateAction()`, then pass it as `generate` when you
+save the prompt:
+
+```ts
+// convex/chat/durable.ts
+import { internal } from "../_generated/api";
+import { mutation } from "../_generated/server";
+import { v } from "convex/values";
+import { agent } from "../agents/simple";
+
+export const respond = agent.generateAction();
+
+export const sendMessage = mutation({
+  args: { prompt: v.string(), threadId: v.string() },
+  handler: async (ctx, { prompt, threadId }) => {
+    await agent.saveMessage(ctx, {
+      threadId,
+      prompt,
+      generate: internal.chat.durable.respond,
+    });
+  },
+});
+```
+
+The default job calls `streamText` with the Agent's config, as the send's
+`userId` (else the thread's), saves stream deltas, and answers the prompt.
+Clients see the reply stream in as usual. For a full example, see
+[chat/durable.ts](https://github.com/convex/agent/blob/main/example/convex/chat/durable.ts).
+
+`generate` only accepts an action made with `generateAction`: the job records
+its own return, which is how the component tells a job that returned from one
+that crashed.
+
+## Retrying and stopping
+
+```ts
+import { abortStream } from "@convex-dev/agent";
+import { components } from "./_generated/api";
+
+await agent.retryGeneration(ctx, { threadId });
+await abortStream(ctx, components.agent, {
+  threadId,
+  order,
+  reason: "Stopped by user",
+});
+```
+
+`retryGeneration` runs the thread's newest turn again if its job crashed or
+threw, up to twice, and up to twice again for each continuation after an
+approval. It returns true when the turn's job runs after the call, scheduled
+again or still running, and false when the turn is answered, waiting on an
+approval, stopped or out of retries. Pass `promptMessageId` to retry a specific
+prompt's turn.
+
+On a retry, the steps the generation finished are replayed from what was saved,
+with no model call and no tool run again. A step that was cut off runs again on
+the same reply message. A model error the provider marks as not retryable (for
+example a 400) is the turn's answer, not something to retry.
+
+`abortStream` with the prompt's `order` stops the turn: its queued job never
+starts, and its reply ends failed with the reason, keeping what it streamed. A
+running job's next save ends the reply instead of adding to it, so nothing the
+job does after the stop continues the turn. It stops a turn with no stream too,
+like one waiting on an approval or running `generateText`. Aborting the reply's
+stream by its `streamId` stops the turn while the stream is still streaming.
+Deleting the prompt, or the thread, ends the turn, including a failed one, which
+can then no longer be retried.
+
+To generate a new reply to a prompt that was already answered, start a new turn
+at it:
+
+```ts
+await agent.saveMessages(ctx, {
+  threadId,
+  promptMessageId,
+  messages: [],
+  generate: internal.chat.durable.respond,
+});
+```
+
+Like the AI SDK's regenerate, the new turn replaces the prompt's answer. The
+earlier turn stops if it is still running, and the rows it wrote, the rows
+answering those, and their streams are deleted, reported to `onSaveMessages` as
+deletes. Later turns read only the new answer. A new turn at an approval
+decision replaces only that decision's continuation. A reply a plain generation
+saved at the prompt belongs to no turn, so it stays. Later prompts and their
+answers stay too: delete them first to start over from the prompt.
+
+There is no query for a turn's status yet: the reply's message and stream show
+how it is going, as they do without durability.
+
+## Tools with side effects
+
+A tool whose effect is a mutation should use `mutation` instead of `execute`.
+Each `ctx.runMutation` it makes runs once per call, whichever attempt runs the
+call, and its result is recorded in the same transaction:
+
+```ts
+const placeOrder = createTool({
+  inputSchema: z.object({ item: z.string() }),
+  mutation: async (ctx, { item }) =>
+    ctx.runMutation(internal.orders.place, { item }),
+});
+```
+
+An `execute` tool whose call was cut off runs again on a retry. For an effect
+outside Convex, like a payment, have a `mutation` tool schedule the action that
+does it. The mutation runs once, so the action is scheduled once:
+
+```ts
+const charge = createTool({
+  inputSchema: z.object({ amount: z.number() }),
+  mutation: async (ctx, { amount }) =>
+    ctx.runMutation(internal.payments.scheduleCharge, { amount }),
+});
+```
+
+## Custom jobs
+
+A job with a handler does what it likes, and passes the `turn` it gets, and the
+turn's `userId` (the send's, else the thread's), to the one generation that
+answers the turn:
+
+```ts
+export const respond = agent.generateAction({
+  handler: async (ctx, { threadId, promptMessageId, turn, userId }) => {
+    const { thread } = await agent.continueThread(ctx, { threadId, userId });
+    const category = await classify(ctx, threadId, promptMessageId);
+    const result = await thread.streamText(
+      { promptMessageId, turn, instructions: instructionsFor(category) },
+      { saveStreamDeltas: true },
+    );
+    await result.consumeStream();
+  },
+});
+```
+
+Only the generation given `turn` is durable. Everything else the handler does,
+including other generations, runs again on a retry, as it would without
+durability. A turn's handle opens one generation at a time: a second one given
+it is refused while the first is open or after it answered. One given it after
+the first failed takes over the reply, which makes a fallback model simple.
+
+A job that never passes `turn` to a generation logs a warning, and its turn ends
+unanswered. An Agent with a custom ctx type passes `customCtx`, as with
+`asTextAction`:
+
+```ts
+export const respond = agent.generateAction({
+  customCtx: (ctx, { threadId }) => ({ orgId: orgIdFor(threadId) }),
+});
+```
+
+`streamText` resolves even when the model call fails: the failure is reported by
+the stream and by `result.text`, which rejects. To fall back on a failure, read
+`result.text` (or `consumeStream` with an `onError`) rather than wrapping the
+`streamText` call alone in `try`/`catch`.
+
+### Answering by hand
+
+A message the job saves itself counts for the turn only when it's saved with the
+handle:
+
+```ts
+await agent.saveMessage(ctx, {
+  threadId,
+  message: { role: "assistant", content: "Sorry, try again later." },
+  turn,
+});
+```
+
+Saved with the handle after the generation failed, it answers the turn, so a
+retry won't run it again. Saved before the failure, or without the handle, it
+doesn't. A message saved this way is never replayed as model output.
+
+## Approvals
+
+When a durable generation's step asks for a tool approval, the turn waits on
+that request. Pass `generate` with a decision to continue the turn durably. Once
+every call the step asked about has its answer, the turn continues if any of the
+step's decisions carried `generate`, and ends otherwise. `approveToolCall`,
+`denyToolCall` and `respondToToolCallApprovals` all take it:
+
+```ts
+await agent.approveToolCall(ctx, {
+  threadId,
+  approvalId,
+  generate: internal.chat.durable.respond,
+});
+```
+
+The continuation's job gets the step's last decision as its `promptMessageId`.
+Approved `mutation` tools run once, and their result is saved once, even if the
+continuation crashes and is retried, or if the app answers the decision with a
+plain generation instead. A turn whose decisions carried no `generate` ends, and
+you continue it as you would without durability. With `generate`, a decision on
+a stopped turn's request throws.
+
+A step that ends with a client tool's call (a tool with no `execute`), like an
+answer tool with `stopWhen: hasToolCall`, answers the turn. `addToolOutput` with
+`generate` starts a new turn at the output.
+
+See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
+
+## Limits
+
+- `generate` is typed to take only an action made with `generateAction`. Cast to
+  `any`, another action gets past that check. It never records its return, so
+  its turn stays live until a retry reads the job's scheduled state.
+- Deleting a finished step in the middle of a turn that is still running shifts
+  the turn's replay: a retry replays the steps after it in its place.

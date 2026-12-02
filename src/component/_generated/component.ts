@@ -155,7 +155,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           threadId: string;
           toolCallId: string;
           toolName: string;
-          turn: string;
+          turn?: string;
         },
         any,
         Name
@@ -3577,6 +3577,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             approved: boolean;
             reason?: string;
           }>;
+          generate?: string;
           onSaveMessages?: string;
           outputs?: Array<{
             output:

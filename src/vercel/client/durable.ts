@@ -16,11 +16,20 @@ import type { MessageDoc, Usage } from "../../validators.js";
 import { docsToModelMessages } from "../mapping.js";
 import type { AgentComponent } from "./types.js";
 
-/** What a turn's begin hands its generation (component-internal). */
-export type Resume = {
+/**
+ * What a save hands a generation: a turn's state for the generation holding
+ * its handle, or the step a decision's request belongs to.
+ */
+export type Resume =
+  | TurnResume
+  | { generationId?: undefined; requestStepKey: string };
+
+export type TurnResume = {
   generationId: string;
   step: number;
   stepKey: string;
+  /** A continuation's: the step whose approved calls it runs first. */
+  requestStepKey?: string;
   done?: boolean;
   replay: { step: number; messages: MessageDoc[] }[];
   /** The model content each recorded call of the crashed step had read. */
@@ -48,7 +57,8 @@ export type GenerationState = {
   generationId?: string;
   /**
    * The key of the step the calls running now belong to, which records them:
-   * a turn's generation's.
+   * a turn's generation's, or a plain one's running the approved calls of a
+   * turn's request step.
    */
   stepKey?: string;
   /** The content the model has produced in the current step so far. */
@@ -190,7 +200,7 @@ function outputsOf(messages: ModelMessage[]) {
  * rows, and the crashed one from what its mutation tools recorded. Each
  * replays without a model call, at its own step index.
  */
-export function replayPlan(resume: Resume) {
+export function replayPlan(resume: TurnResume) {
   const steps: Step[] = [];
   const known: Map<string, ToolResultOutput>[] = [];
   for (const { messages } of resume.replay) {

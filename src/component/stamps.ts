@@ -22,14 +22,21 @@ export async function heldFrom(ctx: MutationCtx, row: Doc<"messages">) {
   return turn?.status !== "ended" ? turn : null;
 }
 
-/** The turns a message began as their prompt. */
+/** The turns a message began, as their prompt or their continuation's anchor. */
 export async function turnsAt(ctx: QueryCtx, messageId: Id<"messages">) {
-  return await ctx.db
+  const prompted = await ctx.db
     .query("turns")
     .withIndex("promptMessageId_status", (q) =>
       q.eq("promptMessageId", messageId),
     )
     .collect();
+  const anchored = await ctx.db
+    .query("turns")
+    .withIndex("anchorMessageId_status", (q) =>
+      q.eq("anchorMessageId", messageId),
+    )
+    .collect();
+  return [...prompted, ...anchored];
 }
 
 /** Cancels a turn's job if it is still queued. Returns the job. */

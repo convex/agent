@@ -44,7 +44,7 @@ import {
   failureOf,
   stepModels,
   type GenerationState,
-  type Resume,
+  type TurnResume,
 } from "./durable.js";
 import {
   encodeToolJsonInMessages,
@@ -122,7 +122,7 @@ const partsOf = (m: MessageDoc) =>
  * output and the results of those steps' own calls. Results answering an
  * earlier request (approved calls) stay in the context.
  */
-function reemitted(replay: Resume["replay"]) {
+function reemitted(replay: TurnResume["replay"]) {
   const docs = replay.flatMap((r) => r.messages);
   const calls = new Set(
     docs
@@ -393,15 +393,16 @@ export async function startTurnGeneration<
         };
   // The generation holding a turn's handle replays what an earlier attempt of
   // it did, and records what its mutation tools commit.
+  const turnResume = resume?.generationId !== undefined ? resume : undefined;
   let plan: ReturnType<typeof replayPlan> | undefined;
   // A step an earlier attempt saved replays: it is not saved or reported again.
   let replayedSteps = 0;
   let skipped = new Set<string>();
-  if (resume) {
-    generationId = resume.generationId;
-    plan = replayPlan(resume);
-    replayedSteps = resume.done ? Infinity : plan.saved;
-    skipped = reemitted(resume.replay);
+  if (turnResume) {
+    generationId = turnResume.generationId;
+    plan = replayPlan(turnResume);
+    replayedSteps = turnResume.done ? Infinity : plan.saved;
+    skipped = reemitted(turnResume.replay);
   }
   if (skipped.size > 0) {
     ({ savedCalls, decisions, ...context } = await fetchPromptContext(
@@ -418,8 +419,8 @@ export async function startTurnGeneration<
       skipped,
     ));
   }
-  const turnId = resume?.stepKey.split(":")[0];
-  let turnStepKey = resume?.stepKey;
+  const turnId = turnResume?.stepKey.split(":")[0];
+  let turnStepKey = turnResume?.stepKey;
 
   userId ??= pendingMessage?.userId;
 
@@ -544,17 +545,22 @@ export async function startTurnGeneration<
   }
   const keyOf = (stepNumber: number) =>
     plan && stepNumber < plan.saved
-      ? `${turnId}:${resume!.replay[stepNumber].step}`
+      ? `${turnId}:${turnResume!.replay![stepNumber].step}`
       : turnStepKey;
-  // A plain generation is one without a handle: nothing replays, and none of
-  // its calls are recorded.
+  // An approval continuation's approved calls run before its first step, as
+  // calls of the step that requested them: a turn's are recorded.
+  const requestStepKey = context.approvalRequestMessageId
+    ? resume?.requestStepKey
+    : undefined;
+  // A plain generation is one without a handle: nothing replays, and only a
+  // step key (an approval continuation's) records its calls.
   const generation: GenerationState = {
     component,
     threadId: threadId!,
-    generationId: resume?.generationId,
+    generationId: turnResume?.generationId,
     content: [],
     known: plan?.known[0] ?? new Map(),
-    stepKey: keyOf(0),
+    stepKey: requestStepKey ?? keyOf(0),
   };
   const toolCtx = {
     ...(ctx as GenericActionCtx<GenericDataModel> & CustomCtx),

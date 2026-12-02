@@ -108,7 +108,7 @@ export async function saveInputMessages(
   });
   const resume = saved.resume as Resume | undefined;
   // A generation an earlier attempt completed saves nothing again.
-  if (resume?.done) {
+  if (resume?.generationId !== undefined && resume.done) {
     return {
       streamId: undefined,
       promptMessageId: args.promptMessageId,

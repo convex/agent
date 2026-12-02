@@ -426,8 +426,7 @@ function recorded<Ctx extends ToolCtx>(
       key: `${stepKey}:${options.toolCallId}:${n++}`,
       handle: await createFunctionHandle(ref),
       args,
-      // Only a turn's generation, which holds a handle, has a step key.
-      turn: generationId!,
+      turn: generationId,
       content,
       toolCallId: options.toolCallId,
       toolName,

@@ -891,6 +891,14 @@ export async function addMessagesHandler(
   return {
     messages: toReturn.map(publicMessage),
     ...(streamId ? { streamId } : {}),
+    // A decision on a turn's request: its approved calls are that step's.
+    ...(promptMessage?.step !== undefined
+      ? {
+          resume: {
+            requestStepKey: `${promptMessage.turnId!}:${promptMessage.step}`,
+          },
+        }
+      : {}),
   };
 }
 
@@ -1459,9 +1467,10 @@ export const respondToToolCallApprovals = mutation({
       ),
     ),
     onSaveMessages: vOnSaveMessages,
+    generate: v.optional(v.string()),
   },
   returns: v.object({ messageId: v.id("messages") }),
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<{ messageId: Id<"messages"> }> => {
     const read: Doc<"messages">[] = [];
     const plan = await planToolCallResponses(
       recentMessages(ctx, args.threadId, read),
@@ -1469,6 +1478,16 @@ export const respondToToolCallApprovals = mutation({
       args.threadId,
     );
     const request = read.find((doc) => doc._id === plan.requestMessageId)!;
+    if (request.turnId || args.generate !== undefined) {
+      return await generations.respond(ctx, {
+        threadId: args.threadId,
+        agentName: args.agentName,
+        request,
+        message: plan.message,
+        onSaveMessages: args.onSaveMessages,
+        generate: args.generate,
+      });
+    }
     // Read newest first through the request, so the first message read at
     // the request's order is that order's last step.
     const last = read.find((doc) => doc.order === request.order)!;
