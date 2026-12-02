@@ -7,10 +7,10 @@ import {
   applyUIMessageChunksIncremental,
   blankUIMessage,
   emptyIncrementalStreamState,
-  getParts,
   statusFromStreamStatus,
   type IncrementalStreamState,
 } from "../deltas.js";
+import { collectContiguousStreamParts } from "../../streaming/persistedUIMessageChunks.js";
 import { useDeltaStreams } from "./useDeltaStreams.js";
 
 // Polyfill structuredClone to support incremental UI-message reduction on React Native.
@@ -109,10 +109,8 @@ export function useStreamingUIMessages<
             const prevState =
               existing?.streamState ?? emptyIncrementalStreamState();
 
-            const { parts: newParts, cursor } = getParts<UIMessageChunk>(
-              deltas,
-              fromCursor,
-            );
+            const { parts: newParts, cursor } =
+              collectContiguousStreamParts<UIMessageChunk>(deltas, fromCursor);
 
             const base =
               existing?.uiMessage ??

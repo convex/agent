@@ -131,23 +131,6 @@ export function fromModelMessage(message: ModelMessage): Message {
   } as SerializedMessage;
 }
 
-export async function serializeOrThrow(
-  message: ModelMessage | Message,
-): Promise<SerializedMessage> {
-  const { content } = await serializeContent(
-    {} as any,
-    {} as any,
-    message.content,
-  );
-  return {
-    role: message.role,
-    content,
-    ...(message.providerOptions
-      ? { providerOptions: message.providerOptions }
-      : {}),
-  } as SerializedMessage;
-}
-
 export function toModelMessage(
   message: SerializedMessage | ModelMessage,
 ): ModelMessage {

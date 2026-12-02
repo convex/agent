@@ -26,10 +26,8 @@ import { MockLanguageModel } from "./mockModel.js";
 import type { ActionCtx, AgentComponent } from "./types.js";
 import { serializeResponseMessages } from "../mapping.js";
 import { deriveUIMessagesFromDeltas } from "../deltas.js";
-import {
-  getPersistedUIMessageChunkParts,
-  projectPersistedUIMessageChunks,
-} from "../../streaming/materializePersistedUIMessageChunks.js";
+import { projectPersistedUIMessageChunks } from "../../streaming/materializePersistedUIMessageChunks.js";
+import { collectContiguousStreamParts } from "../../streaming/persistedUIMessageChunks.js";
 import { initConvexTest } from "../../component/setup.test.js";
 import { api } from "../../component/_generated/api.js";
 import type { ComponentApi } from "../../component/_generated/component.js";
@@ -281,7 +279,7 @@ describe("text citations", () => {
     const t = initConvexTest();
     const threadId = await generate(t, "streamText");
     const { streams, deltas } = await streamed(t, threadId);
-    const { parts } = getPersistedUIMessageChunkParts(deltas);
+    const { parts } = collectContiguousStreamParts(deltas);
     const [projected] = projectPersistedUIMessageChunks(streams[0], parts, {
       status: "failed",
       error: "aborted",

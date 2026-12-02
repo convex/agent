@@ -9,7 +9,8 @@ import {
   DeltaStreamer,
   mergeTransforms,
 } from "./streaming.js";
-import { getParts, deriveUIMessagesFromDeltas } from "../deltas.js";
+import { deriveUIMessagesFromDeltas } from "../deltas.js";
+import { collectContiguousStreamParts } from "../../streaming/persistedUIMessageChunks.js";
 import type { TestConvex } from "convex-test";
 import type { StreamDelta, StreamMessage } from "../../validators.js";
 
@@ -146,7 +147,7 @@ describe("HTTP Streaming Initiation", () => {
       expect(deltas.length).toBeGreaterThan(0);
 
       // Verify we can reconstruct the text from deltas
-      const { parts } = getParts(deltas);
+      const { parts } = collectContiguousStreamParts(deltas);
       const textParts = parts.filter((p: any) => p.type === "text-delta");
       expect(textParts.length).toBeGreaterThan(0);
     });
@@ -474,7 +475,8 @@ describe("Delta Stream Consumption", () => {
         { threadId, cursors: [{ cursor: 0, streamId }] },
       );
       expect(allDeltas.length).toBeGreaterThan(0);
-      const { parts: allParts, cursor: endCursor } = getParts(allDeltas);
+      const { parts: allParts, cursor: endCursor } =
+        collectContiguousStreamParts(allDeltas);
 
       // Fetch from midpoint cursor - should only get remaining deltas
       const midCursor = Math.floor(endCursor / 2);
@@ -482,7 +484,10 @@ describe("Delta Stream Consumption", () => {
         components.agent.streams.listDeltas,
         { threadId, cursors: [{ cursor: midCursor, streamId }] },
       );
-      const { parts: laterParts } = getParts(laterDeltas, midCursor);
+      const { parts: laterParts } = collectContiguousStreamParts(
+        laterDeltas,
+        midCursor,
+      );
 
       // Later parts should be a subset of all parts
       expect(laterParts.length).toBeLessThanOrEqual(allParts.length);
@@ -617,7 +622,7 @@ describe("Delta Stream Consumption", () => {
         threadId,
         cursors: [{ cursor: 0, streamId }],
       });
-      const { parts } = getParts(deltas);
+      const { parts } = collectContiguousStreamParts(deltas);
 
       // Compressed: all text-deltas for one text section should be merged
       const textDeltas = parts.filter((p: any) => p.type === "text-delta");
@@ -635,7 +640,7 @@ describe("Delta Stream Consumption", () => {
     });
   });
 
-  test("getParts validates delta continuity", () => {
+  test("collectContiguousStreamParts validates delta continuity", () => {
     const streamId = "test-stream";
 
     // Normal continuous deltas
@@ -644,12 +649,12 @@ describe("Delta Stream Consumption", () => {
       { streamId, start: 3, end: 6, parts: [{ type: "text-delta" }] },
       { streamId, start: 6, end: 9, parts: [{ type: "text-delta" }] },
     ];
-    const { parts, cursor } = getParts(deltas);
+    const { parts, cursor } = collectContiguousStreamParts(deltas);
     expect(parts).toHaveLength(3);
     expect(cursor).toBe(9);
   });
 
-  test("getParts handles gap in deltas gracefully", () => {
+  test("collectContiguousStreamParts handles gap in deltas gracefully", () => {
     const streamId = "test-stream";
 
     // Deltas with a gap (missing 3-6)
@@ -657,20 +662,20 @@ describe("Delta Stream Consumption", () => {
       { streamId, start: 0, end: 3, parts: [{ type: "a" }] },
       { streamId, start: 6, end: 9, parts: [{ type: "b" }] },
     ];
-    const { parts, cursor } = getParts(deltas);
+    const { parts, cursor } = collectContiguousStreamParts(deltas);
     // Should stop at the gap
     expect(parts).toHaveLength(1);
     expect(cursor).toBe(3);
   });
 
-  test("getParts skips already-consumed deltas", () => {
+  test("collectContiguousStreamParts skips already-consumed deltas", () => {
     const streamId = "test-stream";
     const deltas: StreamDelta[] = [
       { streamId, start: 0, end: 3, parts: [{ type: "old" }] },
       { streamId, start: 3, end: 6, parts: [{ type: "new" }] },
     ];
     // Start from cursor=3 to skip first delta
-    const { parts, cursor } = getParts(deltas, 3);
+    const { parts, cursor } = collectContiguousStreamParts(deltas, 3);
     expect(parts).toHaveLength(1);
     expect((parts[0] as { type: string }).type).toBe("new");
     expect(cursor).toBe(6);

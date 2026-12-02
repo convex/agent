@@ -14,6 +14,7 @@ import {
   decodeToolJsonFields,
   toolChunkJsonFields,
 } from "../streaming/toolJson.js";
+import { collectContiguousStreamParts } from "../streaming/persistedUIMessageChunks.js";
 import {
   type MessageStatus,
   type StreamDelta,
@@ -588,10 +589,18 @@ export async function deriveUIMessagesFromDeltas(
         `deriveUIMessagesFromDeltas: unsupported stream format "${streamMessage.format ?? "text"}" for stream ${streamMessage.streamId}`,
       );
     }
-    const { parts } = getParts<UIMessageChunk>(
-      allDeltas.filter((d) => d.streamId === streamMessage.streamId),
+    const deltas = allDeltas.filter(
+      (d) => d.streamId === streamMessage.streamId,
+    );
+    const { parts, cursor } = collectContiguousStreamParts<UIMessageChunk>(
+      deltas,
       0,
     );
+    if (deltas.some((d) => d.start > cursor)) {
+      console.warn(
+        `deriveUIMessagesFromDeltas: stream ${streamMessage.streamId} has a gap at ${cursor}, so its message ends there`,
+      );
+    }
     const uiMessage = applyUIMessageChunksIncremental(
       blankUIMessage(streamMessage, threadId),
       parts,
@@ -600,37 +609,6 @@ export async function deriveUIMessagesFromDeltas(
     messages.push(uiMessage);
   }
   return sorted(messages);
-}
-
-export function getParts<T extends StreamDelta["parts"][number]>(
-  deltas: StreamDelta[],
-  fromCursor?: number,
-): { parts: T[]; cursor: number } {
-  const parts: T[] = [];
-  let cursor = fromCursor ?? 0;
-  for (const delta of deltas.sort((a, b) => a.start - b.start)) {
-    if (delta.parts.length === 0) {
-      console.debug(`Got delta with no parts: ${JSON.stringify(delta)}`);
-      continue;
-    }
-    if (cursor !== delta.start) {
-      if (cursor >= delta.end) {
-        continue;
-      } else if (cursor < delta.start) {
-        console.warn(
-          `Got delta for stream ${delta.streamId} that has a gap ${cursor} -> ${delta.start}`,
-        );
-        break;
-      } else {
-        throw new Error(
-          `Got unexpected delta for stream ${delta.streamId}: delta: ${delta.start} -> ${delta.end} existing cursor: ${cursor}`,
-        );
-      }
-    }
-    parts.push(...delta.parts);
-    cursor = delta.end;
-  }
-  return { parts, cursor };
 }
 
 function mergeProviderMetadata(

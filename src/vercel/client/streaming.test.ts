@@ -10,7 +10,7 @@ import {
   DeltaStreamer,
   syncStreams,
 } from "./streaming.js";
-import { getParts } from "../deltas.js";
+import { collectContiguousStreamParts } from "../../streaming/persistedUIMessageChunks.js";
 import type { TestConvex } from "convex-test";
 
 const defaultTestOptions = {
@@ -127,7 +127,7 @@ describe("DeltaStreamer", () => {
         threadId,
         cursors: [{ cursor: 0, streamId }],
       });
-      const { parts } = getParts(deltas);
+      const { parts } = collectContiguousStreamParts(deltas);
       const stream = result.toUIMessageStream();
       for await (const part of stream) {
         const expected = parts.shift();
@@ -160,7 +160,7 @@ describe("DeltaStreamer", () => {
         threadId,
         cursors: [{ cursor: 0, streamId }],
       });
-      const { parts } = getParts(deltas);
+      const { parts } = collectContiguousStreamParts(deltas);
       const expected = [
         { type: "start" },
         { type: "start-step" },
@@ -226,7 +226,7 @@ describe("DeltaStreamer", () => {
         threadId,
         cursors: [{ cursor: 0, streamId }],
       });
-      const { parts } = getParts(deltas);
+      const { parts } = collectContiguousStreamParts(deltas);
       const expected = [
         { type: "start" },
         { type: "start-step" },
@@ -360,7 +360,7 @@ describe("DeltaStreamer", () => {
       });
       expect(read).toContainEqual(expect.objectContaining({ type: "error" }));
       expect(stream.status).toBe("aborted");
-      expect(getParts(deltas).parts).toEqual(read);
+      expect(collectContiguousStreamParts(deltas).parts).toEqual(read);
     });
   });
 

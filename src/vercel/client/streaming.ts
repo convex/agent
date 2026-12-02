@@ -3,7 +3,6 @@ import {
   type AsyncIterableStream,
   type ChunkDetector,
   type StreamTextTransform,
-  type TextStreamPart,
   type ToolSet,
   type UIMessageChunk,
 } from "ai";
@@ -316,7 +315,7 @@ export class DeltaStreamer<T> {
       model?: string;
       provider?: string;
       providerOptions?: ProviderOptions;
-      format: "UIMessageChunk" | "TextStreamPart" | undefined;
+      format: "UIMessageChunk" | undefined;
     },
   ) {
     this.config = {
@@ -854,33 +853,6 @@ export function compressUIMessageChunks(
       } else {
         compressed.push(part);
       }
-    } else {
-      compressed.push(part);
-    }
-  }
-  return compressed;
-}
-
-export function compressTextStreamParts(
-  parts: TextStreamPart<ToolSet>[],
-): TextStreamPart<ToolSet>[] {
-  const compressed: TextStreamPart<ToolSet>[] = [];
-  for (const part of parts) {
-    const last = compressed.at(-1);
-    if (part.type === "text-delta" || part.type === "reasoning-delta") {
-      if (last?.type === part.type && part.id === last.id) {
-        last.text += part.text;
-      } else {
-        compressed.push(part);
-      }
-    } else if (part.type === "file") {
-      compressed.push({
-        type: "file",
-        file: {
-          ...part.file,
-          uint8Array: undefined as unknown as Uint8Array,
-        },
-      });
     } else {
       compressed.push(part);
     }
