@@ -245,6 +245,7 @@ export type ContextOptions = {
    * messages, and do not count against the search limit.
    * If the limit splits an order, additional messages are included to complete
    * that order. If it cannot be completed, the incomplete order is omitted.
+   * The order of a promptMessageId or targetMessageId is included even at 0.
    * Default: 100
    */
   recentMessages?: number;
