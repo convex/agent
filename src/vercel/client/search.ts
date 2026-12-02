@@ -196,6 +196,7 @@ export async function fetchRecentAndSearchMessages(
           (
             await ctx.runQuery(component.messages.getMessagesByIds, {
               messageIds: [targetMessageId],
+              threadId,
             })
           )[0]
         )?.order === oldest.order;
@@ -224,6 +225,15 @@ export async function fetchRecentAndSearchMessages(
     if (!("runAction" in ctx)) {
       throw new Error("searchUserMessages only works in an action");
     }
+    const searchAllMessagesForUserId = opts?.searchOtherThreads
+      ? (args.userId ??
+        (args.threadId &&
+          (
+            await ctx.runQuery(component.threads.getThread, {
+              threadId: args.threadId,
+            })
+          )?.userId))
+      : undefined;
     let text = args.searchText;
     let embedding: number[] | undefined;
     let embeddingModel: string | undefined;
@@ -246,6 +256,12 @@ export async function fetchRecentAndSearchMessages(
             component.messages.getMessageSearchFields,
             {
               messageId: targetMessageId,
+              threadId,
+              // Without a thread, the target is the user's, so a foreign id
+              // reads as missing even when the search itself can't run.
+              searchAllMessagesForUserId: threadId
+                ? searchAllMessagesForUserId
+                : args.userId,
             },
           );
           text = targetSearchFields.text;
@@ -275,15 +291,7 @@ export async function fetchRecentAndSearchMessages(
     const searchResults = await ctx.runAction(
       component.messages.searchMessages,
       {
-        searchAllMessagesForUserId: opts?.searchOtherThreads
-          ? (args.userId ??
-            (args.threadId &&
-              (
-                await ctx.runQuery(component.threads.getThread, {
-                  threadId: args.threadId,
-                })
-              )?.userId))
-          : undefined,
+        searchAllMessagesForUserId,
         threadId: args.threadId,
         targetMessageId,
         limit: opts.searchOptions?.limit ?? 10,

@@ -46,7 +46,7 @@ import {
 import { changeRefcount } from "./files.js";
 import { leaveOutText, withText } from "../messageText.js";
 import {
-  getInThread,
+  getInScope,
   getStreamingMessagesWithMetadata,
   releaseStreamFileOwnershipByIds,
   abortStreamsAtOrder,
@@ -346,7 +346,7 @@ async function addMessagesHandler(
   const promptMessage =
     prompt?.message ??
     (promptMessageId &&
-      (await getInThread(ctx, "messages", promptMessageId, threadId)));
+      (await getInScope(ctx, "messages", promptMessageId, { threadId })));
   assert(
     requestedOrder === undefined ||
       requestedOrder === "next" ||
@@ -418,12 +418,9 @@ async function addMessagesHandler(
       promptMessage.stepOrder;
   } else if (pendingMessageId) {
     // What fills a pending message stays in its turn.
-    pendingMessage = await getInThread(
-      ctx,
-      "messages",
-      pendingMessageId,
+    pendingMessage = await getInScope(ctx, "messages", pendingMessageId, {
       threadId,
-    );
+    });
     assert(pendingMessage, `Pending msg ${pendingMessageId} not found`);
     order = pendingMessage.order;
     stepOrder =
@@ -483,12 +480,9 @@ async function addMessagesHandler(
     // If there is a pending message, we replace that one with the first message
     // and subsequent ones will follow the regular order/subOrder advancement.
     if (i === 0 && pendingMessageId) {
-      pendingMessage ??= await getInThread(
-        ctx,
-        "messages",
-        pendingMessageId,
+      pendingMessage ??= await getInScope(ctx, "messages", pendingMessageId, {
         threadId,
-      );
+      });
       assert(pendingMessage, `Pending msg ${pendingMessageId} not found`);
       if (pendingMessage.status === "success") {
         throw new ConvexError(
@@ -548,12 +542,9 @@ async function addMessagesHandler(
   // Atomically finish the stream if requested, preventing UI flickering
   // from separate mutations for message save and stream finish (issue #181).
   if (finishStreamId) {
-    const stream = await getInThread(
-      ctx,
-      "streamingMessages",
-      finishStreamId,
+    const stream = await getInScope(ctx, "streamingMessages", finishStreamId, {
       threadId,
-    );
+    });
     if (!stream) throw new Error(`Stream not found: ${finishStreamId}`);
     const first = toReturn[0];
     assert(first, `No message saved to finish stream ${finishStreamId} with`);
@@ -1134,11 +1125,9 @@ async function listMessagesByThreadIdHandler(
   const statuses = args.statuses ?? vMessageStatus.members.map((m) => m.value);
   const last =
     args.upToAndIncludingMessageId &&
-    (await ctx.db.get("messages", args.upToAndIncludingMessageId));
-  assert(
-    !last || last.threadId === args.threadId,
-    "upToAndIncludingMessageId must be a message in the thread",
-  );
+    (await getInScope(ctx, "messages", args.upToAndIncludingMessageId, {
+      threadId: args.threadId,
+    }));
   const toolOptions = args.excludeToolMessages ? [false] : [true, false];
   const order = args.order ?? "desc";
   const streams = toolOptions.flatMap((tool) =>
@@ -1199,11 +1188,37 @@ async function listMessagesByThreadIdHandler(
   return messages;
 }
 
+/**
+ * Scopes a read to the thread a call names or the user it searches. A call
+ * naming neither, like an older client's, reads any message.
+ */
+function getMessage(
+  ctx: QueryCtx,
+  messageId: Id<"messages">,
+  threadId: Id<"threads"> | undefined,
+  userId?: string,
+) {
+  const scope =
+    threadId !== undefined
+      ? { threadId, userId }
+      : userId !== undefined
+        ? { userId }
+        : undefined;
+  return scope
+    ? getInScope(ctx, "messages", messageId, scope)
+    : ctx.db.get("messages", messageId);
+}
+
 export const getMessagesByIds = query({
-  args: { messageIds: v.array(v.id("messages")) },
+  args: {
+    messageIds: v.array(v.id("messages")),
+    threadId: v.optional(v.id("threads")),
+  },
   handler: async (ctx, args) => {
     return (
-      await Promise.all(args.messageIds.map((id) => ctx.db.get("messages", id)))
+      await Promise.all(
+        args.messageIds.map((id) => getMessage(ctx, id, args.threadId)),
+      )
     ).map((m) => (m ? publicMessage(m) : null));
   },
   returns: v.array(v.union(v.null(), vMessageDoc)),
@@ -1251,6 +1266,8 @@ export const searchMessages = action({
             api.messages.getMessageSearchFields,
             {
               messageId: args.targetMessageId,
+              threadId: args.threadId,
+              searchAllMessagesForUserId: args.searchAllMessagesForUserId,
             },
           );
           assert(target, "Target message embedding not found.");
@@ -1317,7 +1334,12 @@ export const _fetchSearchMessages = internalQuery({
   handler: async (ctx, args): Promise<MessageDoc[]> => {
     const beforeMessage =
       args.beforeMessageId &&
-      (await ctx.db.get("messages", args.beforeMessageId));
+      (await getMessage(
+        ctx,
+        args.beforeMessageId,
+        args.threadId,
+        args.searchAllMessagesForUserId,
+      ));
     const { searchAllMessagesForUserId, threadId } = args;
     assert(
       searchAllMessagesForUserId || threadId,
@@ -1439,7 +1461,12 @@ export const textSearch = query({
     );
     const targetMessage =
       args.targetMessageId &&
-      (await ctx.db.get("messages", args.targetMessageId));
+      (await getMessage(
+        ctx,
+        args.targetMessageId,
+        args.threadId,
+        args.searchAllMessagesForUserId,
+      ));
     const text = args.text || targetMessage?.text;
     if (!text) {
       console.warn("No text to search", targetMessage, args.text);
@@ -1487,6 +1514,8 @@ export const textSearch = query({
 export const getMessageSearchFields = query({
   args: {
     messageId: v.id("messages"),
+    threadId: v.optional(v.id("threads")),
+    searchAllMessagesForUserId: v.optional(v.string()),
   },
   returns: v.object({
     text: v.optional(v.string()),
@@ -1501,7 +1530,12 @@ export const getMessageSearchFields = query({
     embedding?: number[] | undefined;
     embeddingModel?: string | undefined;
   }> => {
-    const message = await ctx.db.get("messages", args.messageId);
+    const message = await getMessage(
+      ctx,
+      args.messageId,
+      args.threadId,
+      args.searchAllMessagesForUserId,
+    );
     const text = message?.text;
     let embedding = undefined;
     let embeddingModel = undefined;
