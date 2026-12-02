@@ -81,6 +81,25 @@ describe("storeFile", () => {
     },
   );
 
+  test.each([HELLO_SHA256, undefined])(
+    "has storage verify the blob's own digest when sha256 is %s",
+    async (sha256) => {
+      const t = initConvexTest();
+      const options: unknown[] = [];
+      await t.action(async (ctx) => {
+        const store = ctx.storage.store.bind(ctx.storage);
+        ctx.storage.store = (blob, opts) => {
+          options.push(opts);
+          return store(blob, opts);
+        };
+        await storeFile(ctx, components.agent, new Blob(["hello"]), {
+          sha256,
+        });
+      });
+      expect(options).toEqual([{ sha256: HELLO_SHA256_BASE64 }]);
+    },
+  );
+
   test.each([HELLO_SHA256_BASE64, ""])(
     "rejects a blob whose sha256 is %j",
     async (sha256) => {
