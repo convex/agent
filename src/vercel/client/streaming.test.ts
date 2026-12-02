@@ -482,7 +482,7 @@ describe("DeltaStreamer", () => {
     expect(runMutation).toHaveBeenNthCalledWith(
       2,
       components.agent.streams.abort,
-      { streamId: "stream-1", reason: "abortSignal" },
+      { streamId: "stream-1", reason: "This operation was aborted" },
     );
   });
 
@@ -525,7 +525,7 @@ describe("DeltaStreamer", () => {
     expect(runMutation).toHaveBeenNthCalledWith(
       3,
       components.agent.streams.abort,
-      { streamId: "stream-1", reason: "abortSignal" },
+      { streamId: "stream-1", reason: "This operation was aborted" },
     );
   });
 
@@ -563,6 +563,32 @@ describe("DeltaStreamer", () => {
         reason: "provider_disconnected: Provider dropped",
       },
     );
+  });
+
+  test("a refused delta whose abort reason can't be read still aborts the generation", async () => {
+    const runMutation = vi
+      .fn()
+      .mockResolvedValueOnce("stream-1")
+      .mockResolvedValueOnce(false)
+      .mockResolvedValue(undefined);
+    const runQuery = vi.fn().mockRejectedValue(new Error("Network error"));
+    let abortReason: string | undefined;
+    const streamer = new DeltaStreamer<string>(
+      components.agent,
+      { runMutation, runQuery } as unknown as MutationCtx,
+      {
+        ...defaultTestOptions,
+        onAsyncAbort: async (reason) => {
+          abortReason = reason;
+        },
+      },
+      { ...testMetadata, threadId },
+    );
+
+    await streamer.addParts(["A"]);
+    await streamer.finish().catch(() => {});
+
+    expect(abortReason).toBe("async abort");
   });
 
   test("aborts the component stream when file materialization fails", async () => {

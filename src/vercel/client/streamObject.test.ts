@@ -1,4 +1,5 @@
 import { expect, test, vi } from "vitest";
+import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
 import { v } from "convex/values";
 import { z } from "zod/v4";
 import { Agent } from "../index.js";
@@ -110,9 +111,206 @@ const failedSave = app.action({
   },
 });
 
-const { api, createTest } = app.defineModules({
-  streamObject: { run, failedSave },
+// Like an action that returns as soon as its object rejects.
+const modelError = app.action({
+  args: {},
+  handler: async (ctx) => {
+    const agent = new Agent(components.agent, {
+      name: "stream-object",
+      languageModel: mockModel({
+        doStream: async () => {
+          throw new Error("Provider returned error");
+        },
+      }),
+    });
+    const { threadId } = await agent.createThread(ctx, {});
+    const result = await agent.streamObject(
+      ctx,
+      { threadId },
+      { prompt: "Go.", schema: z.object({ hello: z.string() }) },
+    );
+    const error = await result.object.then(
+      () => null,
+      (e: Error) => e.message,
+    );
+    const { page } = await ctx.runQuery(
+      components.agent.messages.listMessagesByThreadId,
+      { threadId, order: "asc" },
+    );
+    return {
+      error,
+      rows: (page as MessageDoc[]).map((m) => [m.message?.role, m.status]),
+    };
+  },
 });
+
+// Like an action that returns as soon as the stream it reads throws.
+const midStreamError = app.action({
+  args: {
+    surface: v.union(
+      v.literal("partialObjectStream"),
+      v.literal("elementStream"),
+      v.literal("textStream"),
+      v.literal("fullStream"),
+    ),
+  },
+  handler: async (ctx, { surface }) => {
+    const parts: LanguageModelV4StreamPart[] = [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: '{"elements":[' },
+      { type: "text-delta", id: "t", delta: '{"hello":"a"},' },
+      { type: "text-delta", id: "t", delta: '{"hello":"b"},' },
+    ];
+    const agent = new Agent(components.agent, {
+      name: "stream-object",
+      languageModel: mockModel({
+        doStream: async () => ({
+          stream: new ReadableStream<LanguageModelV4StreamPart>({
+            pull(controller) {
+              const part = parts.shift();
+              if (part) controller.enqueue(part);
+              else controller.error(new Error("Provider returned error"));
+            },
+          }),
+        }),
+      }),
+    });
+    const { threadId } = await agent.createThread(ctx, {});
+    const result = await agent.streamObject(
+      ctx,
+      { threadId },
+      {
+        prompt: "Go.",
+        output: "array",
+        schema: z.object({ hello: z.string() }),
+      },
+    );
+    let read = 0;
+    let error: string | null = null;
+    try {
+      for await (const _ of result[surface]) {
+        read++;
+      }
+    } catch (e) {
+      error = (e as Error).message;
+    }
+    const { page } = await ctx.runQuery(
+      components.agent.messages.listMessagesByThreadId,
+      { threadId, order: "asc" },
+    );
+    return {
+      read: read > 0,
+      error,
+      rows: (page as MessageDoc[]).map((m) => [m.message?.role, m.status]),
+    };
+  },
+});
+
+// Like an action that stops reading a stream its model is still writing.
+const stopsReading = app.action({
+  args: {
+    surface: v.union(
+      v.literal("partialObjectStream"),
+      v.literal("elementStream"),
+      v.literal("textStream"),
+      v.literal("fullStream"),
+    ),
+  },
+  handler: async (ctx, { surface }) => {
+    const parts: LanguageModelV4StreamPart[] = [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: '{"elements":[' },
+      { type: "text-delta", id: "t", delta: '{"hello":"a"},' },
+      { type: "text-delta", id: "t", delta: '{"hello":"b"},' },
+    ];
+    const agent = new Agent(components.agent, {
+      name: "stream-object",
+      languageModel: mockModel({
+        doStream: async () => ({
+          stream: new ReadableStream<LanguageModelV4StreamPart>({
+            pull(controller) {
+              const part = parts.shift();
+              if (part) controller.enqueue(part);
+            },
+          }),
+        }),
+      }),
+    });
+    const { threadId } = await agent.createThread(ctx, {});
+    const result = await agent.streamObject(
+      ctx,
+      { threadId },
+      {
+        prompt: "Go.",
+        output: "array",
+        schema: z.object({ hello: z.string() }),
+      },
+    );
+    for await (const _ of result[surface]) break;
+    const { page } = await ctx.runQuery(
+      components.agent.messages.listMessagesByThreadId,
+      { threadId, order: "asc" },
+    );
+    return (page as MessageDoc[]).map((m) => [m.message?.role, m.status]);
+  },
+});
+
+const { api, createTest } = app.defineModules({
+  streamObject: { run, failedSave, modelError, midStreamError, stopsReading },
+});
+
+test("a streamed object whose model errors has ended its reply once its object rejects", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const t = createTest();
+  expect(await t.action(api.streamObject.modelError, {})).toEqual({
+    error: "Provider returned error",
+    rows: [
+      ["user", "success"],
+      ["assistant", "failed"],
+    ],
+  });
+});
+
+test.each([
+  "partialObjectStream",
+  "elementStream",
+  "textStream",
+  "fullStream",
+] as const)(
+  "a streamed object whose model errors mid-stream has ended its reply once its %s throws",
+  async (surface) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const t = createTest();
+    expect(
+      await t.action(api.streamObject.midStreamError, { surface }),
+    ).toEqual({
+      read: true,
+      error: "Provider returned error",
+      rows: [
+        ["user", "success"],
+        ["assistant", "failed"],
+      ],
+    });
+  },
+);
+
+test.each([
+  "partialObjectStream",
+  "elementStream",
+  "textStream",
+  "fullStream",
+] as const)(
+  "a streamed object whose reader stops before its model does has ended its reply once its %s is left",
+  async (surface) => {
+    const t = createTest();
+    expect(await t.action(api.streamObject.stopsReading, { surface })).toEqual([
+      ["user", "success"],
+      ["assistant", "failed"],
+    ]);
+  },
+);
 
 test("a streamed object that fails to save fails its pending message", async () => {
   const t = createTest();

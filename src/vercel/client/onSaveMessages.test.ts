@@ -1,4 +1,4 @@
-import { expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { defineTestApp } from "convex-test";
 import { createFunctionHandle, defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
@@ -24,6 +24,11 @@ const app = defineTestApp({
     failing: defineTable({ threadId: v.string() }).index("by_threadId", [
       "threadId",
     ]),
+    endings: defineTable({
+      messageId: v.string(),
+      status: v.string(),
+      text: v.optional(v.string()),
+    }),
   }),
   components: { agent: componentTest },
 });
@@ -39,6 +44,22 @@ const record = app.internalMutation({
       .withIndex("by_threadId", (q) => q.eq("threadId", threadId))
       .first();
     if (failing) throw new Error(`hook failed for ${threadId}`);
+    return null;
+  },
+});
+
+// Records each reported message as it reads when the hook runs.
+const recordText = app.internalMutation({
+  args: vOnSaveMessagesArgs,
+  handler: async (ctx, { messages }) => {
+    const docs = await ctx.runQuery(component.messages.getMessagesByIds, {
+      messageIds: messages.map((m) => m.messageId),
+    });
+    for (const doc of docs) {
+      if (!doc) continue;
+      const { _id: messageId, status, text } = doc;
+      await ctx.db.insert("endings", { messageId, status, text });
+    }
     return null;
   },
 });
@@ -320,6 +341,82 @@ const saveAtDeletedPrompt = app.mutation({
   },
 });
 
+// A reply whose save started its stream, streamed "Theirs." under the hook
+// that records text. A retry replaces it; a writer's save ends it.
+const streamed = app.mutation({
+  args: {
+    threadId: v.string(),
+    retryAt: v.optional(v.string()),
+    fill: v.optional(v.object({ replyId: v.string(), streamId: v.string() })),
+    // Streams a second step after the first, whose save never ran.
+    twoSteps: v.optional(v.boolean()),
+    edit: v.optional(v.string()),
+  },
+  handler: async (
+    ctx,
+    { threadId, retryAt, fill, twoSteps, edit },
+  ): Promise<{ promptId: string; replyId: string; streamId: string }> => {
+    const onSaveMessages = await createFunctionHandle(internal.hook.recordText);
+    const pending = {
+      message: { role: "assistant" as const, content: [] },
+      status: "pending" as const,
+    };
+    if (edit) {
+      await ctx.runMutation(component.messages.updateMessage, {
+        messageId: edit,
+        patch: { message: { role: "assistant", content: "Mine." } },
+        onSaveMessages,
+      });
+      return { promptId: "", replyId: edit, streamId: "" };
+    }
+    if (fill) {
+      await ctx.runMutation(component.messages.addMessages, {
+        threadId,
+        pendingMessageId: fill.replyId,
+        messages: [
+          { message: { role: "assistant", content: "Theirs. And more." } },
+        ],
+        finishStreamId: fill.streamId,
+        onSaveMessages,
+      });
+      return { promptId: "", ...fill };
+    }
+    const saved = await ctx.runMutation(component.messages.addMessages, {
+      threadId,
+      ...(retryAt ? { promptMessageId: retryAt, failPendingSteps: true } : {}),
+      messages: retryAt
+        ? [pending]
+        : [{ message: { role: "user", content: "Go." } }, pending],
+      createStream: { format: "UIMessageChunk" },
+      onSaveMessages,
+    });
+    await ctx.runMutation(component.streams.addDelta, {
+      streamId: saved.streamId!,
+      start: 0,
+      end: 1,
+      parts: [
+        { type: "start-step" },
+        { type: "text-start", id: "t" },
+        { type: "text-delta", id: "t", delta: "Theirs." },
+        ...(twoSteps
+          ? [
+              { type: "text-end", id: "t" },
+              { type: "finish-step" },
+              { type: "start-step" },
+              { type: "text-start", id: "u" },
+              { type: "text-delta", id: "u", delta: "Theirs too." },
+            ]
+          : []),
+      ],
+    });
+    return {
+      promptId: retryAt ?? saved.messages[0]._id,
+      replyId: saved.messages.at(-1)!._id,
+      streamId: saved.streamId!,
+    };
+  },
+});
+
 const read = app.query({
   args: { threadId: v.string() },
   handler: async (ctx, { threadId }) => {
@@ -362,6 +459,8 @@ const { api, internal, createTest } = app.defineModules({
     seedThreads,
     noop,
     saveAtDeletedPrompt,
+    recordText,
+    streamed,
   },
 });
 
@@ -642,4 +741,93 @@ test("a thread whose hook throws doesn't drop another thread's report", async ()
   await t.mutation(api.hook.remove, { threadId, messageIds: [a, b] });
   expect((await state()).reports).toEqual([[as("delete", messages[0])]]);
   expect((await state(other)).reports).toEqual([]);
+});
+
+describe("a plain reply ended by something other than its writer", () => {
+  afterEach(() => vi.useRealTimers());
+
+  async function streamedReply(twoSteps?: boolean) {
+    vi.useFakeTimers();
+    const { t, threadId } = await setup();
+    const reply = await t.mutation(api.hook.streamed, { threadId, twoSteps });
+    vi.advanceTimersByTime(1);
+    await t.finishInProgressScheduledFunctions();
+    const endings = async () => {
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      const all = await t.run((ctx) => ctx.db.query("endings").collect());
+      return all
+        .filter((e) => e.messageId === reply.replyId)
+        .map(({ status, text }) => [status, text]);
+    };
+    return { t, threadId, reply, endings };
+  }
+
+  test.each(["is gone", "saves after"] as const)(
+    "is heard once, with its text, when its stream is deleted and its writer %s",
+    async (writer) => {
+      const { t, threadId, reply, endings } = await streamedReply();
+      await t.mutation(component.streams.deleteStreamSync, {
+        streamId: reply.streamId,
+      });
+      if (writer === "saves after") {
+        const { replyId, streamId } = reply;
+        await t.mutation(api.hook.streamed, {
+          threadId,
+          fill: { replyId, streamId },
+        });
+      }
+      expect(await endings()).toEqual([
+        ["pending", undefined],
+        ["failed", writer === "is gone" ? "Theirs." : "Theirs. And more."],
+      ]);
+    },
+  );
+
+  test("is heard, with its text, when its stream times out", async () => {
+    const { endings } = await streamedReply();
+    expect(await endings()).toEqual([
+      ["pending", undefined],
+      ["failed", "Theirs."],
+    ]);
+  });
+
+  test("is heard once, by an app's update between its ending and its fill, which writes nothing", async () => {
+    const { t, threadId, reply, endings } = await streamedReply();
+    await t.mutation(component.streams.deleteStreamSync, {
+      streamId: reply.streamId,
+    });
+    await t.mutation(api.hook.streamed, { threadId, edit: reply.replyId });
+    expect(await endings()).toEqual([
+      ["pending", undefined],
+      ["failed", "Mine."],
+    ]);
+  });
+
+  test("is heard once, without text, when what follows its last save is more than its own row, and a retry's steps follow it", async () => {
+    const { t, threadId, reply, endings } = await streamedReply(true);
+    await t.mutation(api.hook.streamed, { threadId, retryAt: reply.promptId });
+    expect(await endings()).toEqual([
+      ["pending", undefined],
+      ["failed", undefined],
+    ]);
+    const { page } = await t.query(component.messages.listMessagesByThreadId, {
+      threadId,
+      order: "asc",
+      statuses: ["success", "pending", "failed"],
+    });
+    expect(page.map((m) => [m.status, m.text])).toEqual([
+      ["success", "Go."],
+      ["failed", undefined],
+      ["failed", "Theirs."],
+    ]);
+  });
+
+  test("is heard once, with its text, when a retry replaces it", async () => {
+    const { t, threadId, reply, endings } = await streamedReply();
+    await t.mutation(api.hook.streamed, { threadId, retryAt: reply.promptId });
+    expect(await endings()).toEqual([
+      ["pending", undefined],
+      ["failed", "Theirs."],
+    ]);
+  });
 });
