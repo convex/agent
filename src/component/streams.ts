@@ -44,26 +44,32 @@ export const MAX_MATERIALIZATION_ROWS = 16_000;
 export const MAX_MATERIALIZATION_STREAMS = 10;
 
 // A read that stops at its byte limit can still take the document crossing
-// it, up to 1 MiB, so recovery leaves that and 1 MiB more for the rest of the
-// transaction.
-const RECOVERY_HEADROOM_BYTES = 2 * 1024 * 1024;
+// it, and a save reads up to one document besides the messages it writes.
+const MAX_DOCUMENT_BYTES = 1024 * 1024;
+
+// What a finalize keeps for the rest of its caller's transaction, which it
+// can't see.
+const CALLER_RESERVE_BYTES = 1024 * 1024;
 
 /**
- * What a step's recovery may read, from what the whole transaction has left:
- * the app's mutation and every component call in it share one budget, which
- * only the transaction's own metrics see. Recovered streams are written back
- * as messages about their size, which the save reads again, so they get half
- * the reads left.
+ * What a step's recovery may read and write, from what the whole transaction
+ * has left: the app's mutation and every component call in it share these
+ * limits, which only the transaction's own metrics see. The save writes the
+ * recovered messages, at about the size of their deltas, and reads them back,
+ * so recovery gets half the reads left after one more document and
+ * `reserve`, and the writes left after those.
  */
-async function recoveryBudget(ctx: MutationCtx) {
+async function recoveryBudget(ctx: MutationCtx, reserve: number) {
   const m = await ctx.meta.getTransactionMetrics();
+  const reads = Math.min(
+    MAX_MATERIALIZATION_BYTES,
+    Math.floor((m.bytesRead.remaining - MAX_DOCUMENT_BYTES - reserve) / 2),
+  );
+  const writes = m.bytesWritten.remaining - MAX_DOCUMENT_BYTES - reserve;
   return {
-    bytes: Math.min(
-      MAX_MATERIALIZATION_BYTES,
-      Math.floor(m.bytesRead.remaining / 2),
-      m.bytesRead.remaining - RECOVERY_HEADROOM_BYTES,
-      m.bytesWritten.remaining,
-    ),
+    reads,
+    writes,
+    bytes: Math.min(reads, writes),
     rows: Math.min(
       MAX_MATERIALIZATION_ROWS,
       Math.floor(m.documentsRead.remaining / 2),
@@ -940,7 +946,9 @@ export async function getStreamingMessagesWithMetadata(
     stepOrder,
   }: { threadId: Id<"threads">; order: number; stepOrder: number },
   metadata: { status: "success" | "failed"; error?: string },
-  onlyStreams?: Id<"streamingMessages">[],
+  // From _recoverInto, which has its transaction to itself: just these
+  // streams, with nothing kept back for a caller.
+  recovering?: Id<"streamingMessages">[],
 ): Promise<{
   messages: MessageWithMetadataInternal[];
   materializationFailures: Array<{
@@ -948,35 +956,41 @@ export async function getStreamingMessagesWithMetadata(
     reason: string;
   }>;
   streamsToRelease: Id<"streamingMessages">[];
-  /** Set when the transaction's reads ran out: a later one can recover them. */
+  /** Set when the transaction had no room left: one of its own can recover them. */
   deferred?: Id<"streamingMessages">[];
 }> {
-  const streamingMessages = onlyStreams
-    ? (
-        await Promise.all(
-          onlyStreams.map((id) => ctx.db.get("streamingMessages", id)),
-        )
-      ).filter((s) => s !== null)
+  const named =
+    recovering &&
+    (await Promise.all(
+      recovering.map((id) => ctx.db.get("streamingMessages", id)),
+    ));
+  const streamingMessages = named
+    ? named.filter((s) => s !== null)
     : await getStreamingMessages(ctx, threadId, order, stepOrder);
   const failure = (streamId: Id<"streamingMessages">, reason: string) => ({
     messages: [],
     materializationFailures: [{ streamId, reason }],
     streamsToRelease: [],
   });
+  const gone = recovering?.find((_, i) => !named![i]);
+  if (gone) return failure(gone, `Stream ${gone} is gone`);
   if (streamingMessages.length > MAX_MATERIALIZATION_STREAMS) {
     return failure(
       streamingMessages[0]._id,
       `Order ${order} has more than ${MAX_MATERIALIZATION_STREAMS} streams to recover`,
     );
   }
-  const budget = await recoveryBudget(ctx);
+  const budget = await recoveryBudget(
+    ctx,
+    recovering ? 0 : CALLER_RESERVE_BYTES,
+  );
   let bytesRemaining = budget.bytes;
   let rowsRemaining = budget.rows;
-  let outOfReads = false;
+  let outOfRoom = false;
   const overBudget = (streamId: Id<"streamingMessages">) => {
-    outOfReads = true;
+    outOfRoom = true;
     return new Error(
-      `Delta logs for order ${order} exceed the ${MAX_MATERIALIZATION_BYTES} byte or ${MAX_MATERIALIZATION_ROWS} document recovery budget at stream ${streamId}`,
+      `Delta logs for order ${order} don't fit the ${budget.reads} bytes of reads, ${budget.writes} bytes of writes and ${budget.rows} documents left to recover them, at stream ${streamId}`,
     );
   };
   const messages: MessageWithMetadataInternal[] = [];
@@ -1021,7 +1035,7 @@ export async function getStreamingMessagesWithMetadata(
         streamingMessage._id,
         error instanceof Error ? error.message : String(error),
       );
-      return outOfReads
+      return outOfRoom
         ? { ...failed, deferred: streamingMessages.map((s) => s._id) }
         : failed;
     }

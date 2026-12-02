@@ -731,9 +731,6 @@ export const finalizeMessage = mutation({
   },
   returns: v.null(),
   handler: async (ctx, { messageId, result, onSaveMessages }) => {
-    // Reads before this call share the transaction with it, so a reply that
-    // doesn't fit what they left can fit a transaction of its own.
-    const shared = (await ctx.meta.getTransactionMetrics()).bytesRead.used > 0;
     const stored = await ctx.db.get("messages", messageId);
     assert(stored, `Message ${messageId} not found`);
     const message = withText(stored);
@@ -751,7 +748,7 @@ export const finalizeMessage = mutation({
     // See if we can add any in-progress data
     const { messages, materializationFailures, streamsToRelease, deferred } =
       await getStreamingMessagesWithMetadata(ctx, message, result);
-    if (deferred && shared) {
+    if (deferred) {
       // Reported once, with its text, by the transaction that writes it.
       await endReply(ctx, message, result, undefined);
       await recoverLater(ctx, {
@@ -827,10 +824,10 @@ export async function recoverLater(
 
 /**
  * Fills an ended reply with what its streams carried, under the ending it was
- * given, and reports it once with whatever text it then has. A reply that is
- * gone, or that already has content and so was reported, is left alone. One
- * whose text can't be recovered keeps its ending without it, and the error is
- * logged.
+ * given, and reports it once. A reply that is gone, or that already has
+ * content and so was reported, is left alone. If any part of the recovery
+ * fails, none of it is kept: the reply ends failed, as finalizeMessage ends
+ * one it can't recover, and is reported once as that.
  */
 export const _recoverInto = internalMutation({
   args: {
@@ -843,32 +840,48 @@ export const _recoverInto = internalMutation({
   handler: async (ctx, { messageId, streamIds, result, onSaveMessages }) => {
     const reply = await ctx.db.get("messages", messageId);
     if (!reply || reply.message?.content.length) return null;
-    const { messages, materializationFailures, streamsToRelease } =
-      await getStreamingMessagesWithMetadata(ctx, reply, result, streamIds);
-    let saved;
-    if (materializationFailures.length > 0) {
-      console.error(
-        "Failed to materialize persisted assistant streams",
-        materializationFailures,
-      );
-    } else if (messages.length > 0) {
-      // Nested so a save that throws, like one over the document size limit,
-      // rolls back on its own and the reply keeps its ending.
-      try {
-        ({ messages: saved } = await ctx.runMutation(
-          internal.messages._fillRecovered,
-          { messageId, messages },
-        ));
-      } catch (error) {
-        console.error("Failed to persist recovered assistant streams", error);
+    let saved: SavedMessage["doc"][];
+    try {
+      const { messages, materializationFailures, streamsToRelease } =
+        await getStreamingMessagesWithMetadata(ctx, reply, result, streamIds);
+      if (materializationFailures.length > 0) {
+        throw new Error(
+          `Failed to materialize persisted assistant streams: ${materializationFailures
+            .map(({ streamId, reason }) => `${streamId}: ${reason}`)
+            .join("; ")}`,
+        );
       }
+      // Nested so a save that throws, like one over the document size limit,
+      // rolls back with its file releases.
+      saved =
+        messages.length > 0
+          ? (
+              await ctx.runMutation(internal.messages._fillRecovered, {
+                messageId,
+                messages,
+                streamsToRelease,
+              })
+            ).messages
+          : [reply];
+    } catch (error) {
+      console.error("Failed to recover persisted assistant streams", error);
+      await markPendingMessageFailed(
+        ctx,
+        reply,
+        result.status === "failed" ? result.error : STREAM_RECOVERY_FAILURE,
+        onSaveMessages,
+      );
+      return null;
     }
-    await settleRecovered(
+    // Outside the catch: a report that can't be scheduled fails this whole
+    // mutation, so the reply keeps the ending its finalize wrote.
+    await reportSavedMessages(
       ctx,
-      messageId,
-      saved ? streamsToRelease : [],
-      saved ?? [reply],
       onSaveMessages,
+      saved.map((doc) => ({
+        kind: doc._id === messageId ? "update" : "insert",
+        doc,
+      })),
     );
     return null;
   },
@@ -878,12 +891,13 @@ export const _fillRecovered = internalMutation({
   args: {
     messageId: v.id("messages"),
     messages: v.array(vMessageWithMetadataInternal),
+    streamsToRelease: v.array(v.id("streamingMessages")),
   },
   returns: v.object({ messages: v.array(vMessageDoc) }),
-  handler: async (ctx, { messageId, messages }) => {
+  handler: async (ctx, { messageId, messages, streamsToRelease }) => {
     const reply = await ctx.db.get("messages", messageId);
     assert(reply, `Message ${messageId} not found`);
-    return addMessagesHandler(
+    const saved = await addMessagesHandler(
       ctx,
       {
         messages,
@@ -896,6 +910,8 @@ export const _fillRecovered = internalMutation({
       undefined,
       messageId,
     );
+    await releaseStreamFileOwnershipByIds(ctx, streamsToRelease);
+    return saved;
   },
 });
 
