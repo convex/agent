@@ -431,6 +431,7 @@ describe("threads", () => {
         retries: 0,
         status: "ended",
         attempt: 1,
+        firstStep: 0,
       });
       for (let i = 0; i < 30; i++) {
         await ctx.db.insert("records", {

@@ -9,7 +9,7 @@ import {
 } from "convex/server";
 import { defineTestApp } from "convex-test";
 import { APICallError, type LanguageModelV4StreamPart } from "@ai-sdk/provider";
-import { stepCountIs, streamText } from "ai";
+import { generateText, stepCountIs, streamText, tool } from "ai";
 import { z } from "zod/v4";
 import componentTest from "../../test.js";
 import {
@@ -18,6 +18,7 @@ import {
   createThread,
   createTool,
   mockModel,
+  vOnSaveMessagesArgs,
   type GenerateAction,
   type GenerateActionArgs,
 } from "../index.js";
@@ -105,6 +106,7 @@ const failing = () => scripted(new Error("socket hang up"));
 const app = defineTestApp({
   schema: defineSchema({
     orders: defineTable({ item: v.string() }),
+    heard: defineTable({ hook: v.string(), statuses: v.array(v.string()) }),
   }),
   components: { agent: componentTest },
 });
@@ -118,6 +120,8 @@ const placeRef = makeFunctionReference<"mutation">(
   string
 >;
 const ran: string[] = [];
+// Holds the next approved place before it runs, while a test races it.
+let holding: { began: () => void; opened: Promise<void> } | undefined;
 const tools = {
   place: createTool({
     inputSchema: z.object({ item: z.string() }),
@@ -138,6 +142,21 @@ const tools = {
       throw new Error("boom failed");
     },
   }),
+  approvedPlace: createTool({
+    inputSchema: z.object({ item: z.string() }),
+    needsApproval: true,
+    mutation: async (ctx, { item }): Promise<string> => {
+      const held = holding;
+      holding = undefined;
+      if (held) {
+        held.began();
+        await held.opened;
+      }
+      return ctx.runMutation(placeRef, { item });
+    },
+  }),
+  // A client tool: the app answers its call with addToolOutput.
+  ask: tool({ inputSchema: z.object({}) }),
 };
 // The default job's model: its steps, in the order its calls take them.
 const steps: Step[] = [];
@@ -154,6 +173,17 @@ const scopedSaw: unknown[] = [];
 const scoped = new Agent<{ who: string }>(components.agent, {
   name: "scoped",
   languageModel: chat.options.languageModel,
+});
+const approver = new Agent(components.agent, {
+  ...chat.options,
+  name: "approver",
+  onSaveMessages: makeFunctionReference<"mutation">(
+    "chat:approverHeard",
+  ) as unknown as FunctionReference<
+    "mutation",
+    "internal",
+    typeof vOnSaveMessagesArgs.type
+  >,
 });
 type Job = (ctx: ActionCtx, ids: Ids) => Promise<void>;
 // The custom job's attempts, queued before the send: each thread runs its own,
@@ -179,6 +209,15 @@ const { createTest } = app.defineModules({
       handler: async (ctx, order) => {
         await ctx.db.insert("orders", order);
         return `placed ${order.item}`;
+      },
+    }),
+    approverHeard: app.internalMutation({
+      args: vOnSaveMessagesArgs,
+      handler: async (ctx, report) => {
+        await ctx.db.insert("heard", {
+          hook: "approver",
+          statuses: report.messages.map((m) => m.status),
+        });
       },
     }),
   },
@@ -226,14 +265,22 @@ async function text(ctx: ActionCtx, ids: Partial<Ids>, model: MockModel) {
 }
 const plain = ({ turn: _turn, ...ids }: Ids) => ids;
 
-async function sent(generate = respond) {
+async function sent(
+  generate = respond,
+  users: { owner?: string; sender?: string } = {},
+) {
   const t = createTest();
   const threadId = await t.mutation((ctx) =>
-    createThread(ctx, components.agent, {}),
+    createThread(ctx, components.agent, { userId: users.owner }),
   );
   jobs.set(threadId, job);
   const { messageId } = await t.mutation((ctx) =>
-    chat.saveMessage(ctx, { threadId, prompt: "Go.", generate }),
+    chat.saveMessage(ctx, {
+      threadId,
+      userId: users.sender,
+      prompt: "Go.",
+      generate,
+    }),
   );
   const ids = { threadId, promptMessageId: messageId };
   const docs = async () =>
@@ -1279,4 +1326,595 @@ test("each turn at a prompt reads the prompt and its own rows, not an earlier tu
     ["user:Go.", "assistant:l1", "tool:l1"],
     ["user:Go."],
   ]);
+});
+
+const approvalOf = (docs: MessageDoc[]) =>
+  docs
+    .flatMap((m): { type: string; approvalId?: string }[] =>
+      Array.isArray(m.message?.content) ? (m.message.content as never) : [],
+    )
+    .find((p) => p.type === "tool-approval-request")!.approvalId!;
+const asking = toolStep([
+  { id: "a1", tool: "approvedPlace", input: { item: "book" } },
+]);
+async function waiting(
+  generate = respond,
+  users?: { owner?: string; sender?: string },
+) {
+  if (generate === respond) steps.push(asking);
+  const s = await sent(generate, users);
+  await s.drain();
+  return { ...s, approvalId: approvalOf(await s.docs()) };
+}
+
+test("the default job: an approval continues the waiting turn through approveToolCall with the same job", async () => {
+  const s = await waiting();
+  const whileWaiting = await s.retry();
+  await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId: s.approvalId,
+      generate: respond,
+    }),
+  );
+  steps.push(answer("Done."));
+  await s.drain();
+  expect({
+    whileWaiting,
+    orders: (await s.orders()).length,
+    last: (await s.rows()).at(-1),
+    retry: await s.retry(),
+  }).toEqual({
+    whileWaiting: false,
+    orders: 1,
+    last: ["assistant", "success", "Done."],
+    retry: false,
+  });
+});
+
+test("the app's stop of a continuation's stream stops the turn, and its ending goes to the approving Agent's hook", async () => {
+  const s = await waiting();
+  await s.t.mutation((ctx) =>
+    approver.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId: s.approvalId,
+      generate: respond,
+    }),
+  );
+  const began = gate();
+  const release = gate();
+  steps.push({ text: "Half", held: release.opened, began: began.open });
+  const running = s.drain();
+  await began.opened;
+  await wait(30);
+  await s.t.mutation((ctx) =>
+    ctx.runMutation(components.agent.streams.abortByOrder, {
+      threadId: s.ids.threadId,
+      order: 0,
+      reason: "Stopped by user",
+    }),
+  );
+  release.open();
+  await running;
+  const reply = (await s.docs()).at(-1)!;
+  const endings = await s.t.run((ctx) => ctx.db.query("heard").collect());
+  expect({
+    reply: [reply.status, reply.error],
+    endings: endings
+      .filter((h) => h.statuses.includes("failed"))
+      .map((h) => h.hook),
+    retry: await s.retry(),
+  }).toEqual({
+    reply: ["failed", "Stopped by user"],
+    endings: ["approver"],
+    retry: false,
+  });
+});
+
+test("a plain continuation after a durable one crashed past its approved call does not run the call again", async () => {
+  const s = await waiting();
+  steps.push(new Error("socket hang up"));
+  const restore = crashOnce();
+  const { messageId } = await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId: s.approvalId,
+      generate: respond,
+    }),
+  );
+  await s.drain();
+  restore();
+  await s.t.action((ctx) =>
+    text(
+      ctx,
+      { threadId: s.ids.threadId, promptMessageId: messageId },
+      scripted("Done."),
+    ),
+  );
+  expect((await s.orders()).length).toBe(1);
+});
+
+test("approving a stopped turn's request with generate throws: the turn was stopped", async () => {
+  const s = await waiting();
+  await s.t.mutation((ctx) =>
+    abortStream(ctx, components.agent, {
+      threadId: s.ids.threadId,
+      order: 0,
+      reason: "Stopped by user",
+    }),
+  );
+  const error = await s.t
+    .mutation((ctx) =>
+      chat.approveToolCall(ctx, {
+        threadId: s.ids.threadId,
+        approvalId: s.approvalId,
+        generate: respond,
+      }),
+    )
+    .then(
+      () => "approved",
+      (e: Error) => e.message,
+    );
+  await s.drain();
+  expect({ error, orders: (await s.orders()).length }).toEqual({
+    error: expect.stringContaining("The turn was stopped"),
+    orders: 0,
+  });
+});
+
+test("a fork's copy of a waiting turn's request is plain: its approval and its deletion leave the source turn alone", async () => {
+  const s = await waiting();
+  const fork = await s.t.mutation((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  await s.t.action((ctx) =>
+    ctx.runAction(components.agent.messages.cloneThread, {
+      sourceThreadId: s.ids.threadId,
+      targetThreadId: fork,
+    }),
+  );
+  const forkDocs = async () =>
+    (
+      await s.t.query((ctx) =>
+        ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+          threadId: fork,
+          order: "asc",
+        }),
+      )
+    ).page as MessageDoc[];
+  const forkApproval = approvalOf(await forkDocs());
+  const { messageId: decision } = await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, { threadId: fork, approvalId: forkApproval }),
+  );
+  await s.t.action((ctx) =>
+    text(
+      ctx,
+      { threadId: fork, promptMessageId: decision },
+      scripted("Forked."),
+    ),
+  );
+  const request = (await forkDocs()).find((m) =>
+    (m.message?.content as { type: string }[]).some?.(
+      (p) => p.type === "tool-approval-request",
+    ),
+  )!;
+  await s.t.mutation((ctx) =>
+    ctx.runMutation(components.agent.messages.deleteByIds, {
+      messageIds: [request._id],
+    }),
+  );
+  await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId: s.approvalId,
+      generate: respond,
+    }),
+  );
+  steps.push(answer("Done."));
+  await s.drain();
+  expect({
+    last: (await s.rows()).at(-1),
+    orders: (await s.orders()).length,
+  }).toEqual({ last: ["assistant", "success", "Done."], orders: 2 });
+});
+
+test("a continuation's answer saved with the handle at its own prompt answers the turn", async () => {
+  job.push(async (ctx, ids) => {
+    await text(ctx, ids, scripted(asking));
+  });
+  job.push(async (ctx, ids) => {
+    await text(ctx, ids, failing()).catch(() => {});
+    await chat.saveMessage(ctx, {
+      threadId: ids.threadId,
+      promptMessageId: ids.promptMessageId,
+      message: { role: "assistant", content: "Sorry, try later." },
+      turn: ids.turn,
+    });
+  });
+  const s = await waiting(custom);
+  await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId: s.approvalId,
+      generate: custom,
+    }),
+  );
+  await s.drain();
+  expect({
+    retry: await s.retry(),
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    retry: false,
+    last: ["assistant", "success", "Sorry, try later."],
+  });
+});
+
+test("a send at a failed continuation's decision replaces it: the original prompt's retry starts nothing", async () => {
+  const s = await waiting();
+  steps.push(new Error("socket hang up"));
+  const { messageId: decision } = await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId: s.approvalId,
+      generate: respond,
+    }),
+  );
+  await s.drain();
+  await s.t.mutation((ctx) =>
+    chat.saveMessages(ctx, {
+      threadId: s.ids.threadId,
+      promptMessageId: decision,
+      messages: [],
+      generate: respond,
+    }),
+  );
+  steps.push(answer("From the decision."));
+  await s.drain();
+  const again = await s.retry();
+  expect({
+    again,
+    answers: (await s.rows()).filter(
+      (r) => r[0] === "assistant" && r[1] === "success" && r[2],
+    ),
+  }).toEqual({
+    again: false,
+    answers: [["assistant", "success", "From the decision."]],
+  });
+});
+
+const approvalsOf = (docs: MessageDoc[]) =>
+  docs
+    .flatMap((m): { type: string; approvalId?: string }[] =>
+      Array.isArray(m.message?.content) ? (m.message.content as never) : [],
+    )
+    .filter((p) => p.type === "tool-approval-request")
+    .map((p) => p.approvalId!);
+async function askingTwo() {
+  steps.push(
+    toolStep([
+      { id: "a1", tool: "approvedPlace", input: { item: "book" } },
+      { id: "a2", tool: "approvedPlace", input: { item: "pen" } },
+    ]),
+  );
+  const s = await sent();
+  await s.drain();
+  const decide = (approvalId: string, generate?: GenerateAction) =>
+    s.t.mutation((ctx) =>
+      chat.approveToolCall(ctx, {
+        threadId: s.ids.threadId,
+        approvalId,
+        generate,
+      }),
+    );
+  return { ...s, ids: s.ids, approvals: approvalsOf(await s.docs()), decide };
+}
+
+test("deleting a decision leaves its call undecided and the turn waiting on its request", async () => {
+  const s = await askingTwo();
+  const [first, second] = s.approvals;
+  const { messageId } = await s.decide(first);
+  await s.t.mutation((ctx) => chat.deleteMessage(ctx, { messageId }));
+  await s.decide(second, respond);
+  steps.push(answer("Continued."));
+  await s.drain();
+  const before = (await s.rows()).at(-1);
+  await s.decide(first);
+  await s.drain();
+  expect({
+    before,
+    after: (await s.rows()).at(-1),
+    orders: (await s.orders()).length,
+  }).toEqual({
+    before: ["tool", "success", undefined],
+    after: ["assistant", "success", "Continued."],
+    orders: 2,
+  });
+});
+
+test("generate on any decision of the step counts: the last one, without it, continues the turn", async () => {
+  const s = await askingTwo();
+  const [first, second] = s.approvals;
+  await s.decide(first, respond);
+  await s.decide(second);
+  steps.push(answer("Continued."));
+  await s.drain();
+  expect({
+    last: (await s.rows()).at(-1),
+    orders: (await s.orders()).length,
+  }).toEqual({ last: ["assistant", "success", "Continued."], orders: 2 });
+});
+
+test("a continuation gets its own retries after the first segment used them", async () => {
+  const s = await sent();
+  for (let i = 0; i < 2; i++) {
+    steps.push(new Error("socket hang up"));
+    const restore = crashOnce();
+    await s.drain();
+    restore();
+    expect(await s.retry()).toBe(true);
+  }
+  steps.push(asking);
+  await s.drain();
+  const approvalId = approvalOf(await s.docs());
+  await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId,
+      generate: respond,
+    }),
+  );
+  steps.push(new Error("socket hang up"));
+  const restore = crashOnce();
+  await s.drain();
+  restore();
+  const again = await s.retry();
+  steps.push(answer("Done."));
+  await s.drain();
+  expect({ again, last: (await s.rows()).at(-1) }).toEqual({
+    again: true,
+    last: ["assistant", "success", "Done."],
+  });
+});
+
+test("a step ending in a client tool's call answers the turn; addToolOutput with generate starts a new turn at the output", async () => {
+  steps.push(toolStep([{ id: "c1", tool: "ask" }]));
+  const s = await sent();
+  await s.drain();
+  const stopped = await s.t.mutation((ctx) =>
+    ctx.runMutation(components.agent.streams.abortByOrder, {
+      threadId: s.ids.threadId,
+      order: 0,
+      reason: "Stopped by user",
+    }),
+  );
+  await s.t.mutation((ctx) =>
+    chat.addToolOutput(ctx, {
+      threadId: s.ids.threadId,
+      tool: "ask",
+      toolCallId: "c1",
+      output: "yes",
+      generate: respond,
+    }),
+  );
+  const from = calls(chat.options.languageModel as MockModel);
+  steps.push(answer("Thanks."));
+  await s.drain();
+  expect({
+    stopped,
+    last: (await s.rows()).at(-1),
+    request: requests(from),
+  }).toEqual({
+    stopped: false,
+    last: ["assistant", "success", "Thanks."],
+    request: [["user:Go.", "assistant:c1", "tool:c1"]],
+  });
+});
+
+test("a turn's continuations run as its send's userId: an approval's, and a new turn at a client tool's output", async () => {
+  const users = { owner: "alice", sender: "bob" };
+  const replies = async (s: { docs: () => Promise<MessageDoc[]> }) =>
+    (await s.docs())
+      .filter((m) => m.message?.role === "assistant")
+      .map((m) => m.userId);
+  const approved = await waiting(respond, users);
+  await approved.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: approved.ids.threadId,
+      approvalId: approved.approvalId,
+      generate: respond,
+    }),
+  );
+  steps.push(answer("Done."));
+  await approved.drain();
+  steps.push(toolStep([{ id: "c1", tool: "ask" }]));
+  const asked = await sent(respond, users);
+  await asked.drain();
+  await asked.t.mutation((ctx) =>
+    chat.addToolOutput(ctx, {
+      threadId: asked.ids.threadId,
+      tool: "ask",
+      toolCallId: "c1",
+      output: "yes",
+      generate: respond,
+    }),
+  );
+  steps.push(answer("Thanks."));
+  await asked.drain();
+  expect({
+    approved: await replies(approved),
+    asked: await replies(asked),
+  }).toEqual({
+    approved: ["bob", "bob"],
+    asked: ["bob", "bob"],
+  });
+});
+
+const results = async (s: { docs: () => Promise<MessageDoc[]> }) =>
+  (await s.docs()).flatMap((m) =>
+    Array.isArray(m.message?.content)
+      ? m.message.content.filter((p) => p.type === "tool-result")
+      : [],
+  ).length;
+
+/** Races the turn's job, held inside its approved call, with `race`. */
+async function racing(
+  race: (s: Awaited<ReturnType<typeof waiting>>, decision: string) => unknown,
+) {
+  const s = await waiting();
+  const { messageId } = await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId: s.approvalId,
+      generate: respond,
+    }),
+  );
+  const hold = gate();
+  const began = gate();
+  holding = { began: began.open, opened: hold.opened };
+  steps.push(answer("Placed."));
+  const job = s.drain();
+  await began.opened;
+  await s.t.action((ctx) =>
+    text(
+      ctx,
+      { threadId: s.ids.threadId, promptMessageId: messageId },
+      scripted("Placed too."),
+    ),
+  );
+  await race(s, messageId);
+  hold.open();
+  await job;
+  return { orders: (await s.orders()).length, results: await results(s) };
+}
+
+test("an approved mutation tool's call a plain continuation ran while the turn's job waited is saved once", async () => {
+  expect(await racing(() => {})).toEqual({ orders: 1, results: 1 });
+});
+
+test("a save of only an approved call's result another row saved saves nothing", async () => {
+  let saved: unknown;
+  const outcome = await racing(async (s, decision) => {
+    saved = await s.t.mutation(async (ctx) => {
+      const { messages } = await chat.saveMessages(ctx, {
+        threadId: s.ids.threadId,
+        promptMessageId: decision,
+        messages: [
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: "a1",
+                toolName: "approvedPlace",
+                output: { type: "text", value: "placed book" },
+              },
+            ],
+          },
+        ],
+      });
+      return messages.length;
+    });
+  });
+  expect({ saved, ...outcome }).toEqual({ saved: 0, orders: 1, results: 1 });
+});
+
+test("a custom job's own save of its first step after an approval keeps the approved call's result", async () => {
+  const s = await waiting();
+  job.push(async (ctx, { threadId, promptMessageId, turn }) => {
+    const { args, save } = await chat.start(
+      ctx,
+      { promptMessageId, turn, model: scripted("Done.") },
+      { threadId },
+    );
+    await generateText({
+      ...args,
+      onStepFinish: (step: never) => save({ step }),
+    } as never);
+  });
+  const { messageId } = await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId: s.approvalId,
+      generate: custom,
+    }),
+  );
+  await s.drain();
+  const saved = await results(s);
+  await s.t.action((ctx) =>
+    text(
+      ctx,
+      { threadId: s.ids.threadId, promptMessageId: messageId },
+      scripted("Done again."),
+    ),
+  );
+  expect({
+    saved,
+    orders: (await s.orders()).length,
+    results: await results(s),
+  }).toEqual({ saved: 1, orders: 1, results: 1 });
+});
+
+test("a plain agent.start job's own save of its first step after a plain approval saves its step alone, as before", async () => {
+  const t = createTest();
+  const threadId = await t.mutation((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  const { messageId: promptMessageId } = await t.mutation((ctx) =>
+    chat.saveMessage(ctx, { threadId, prompt: "Go." }),
+  );
+  const docs = async () =>
+    (
+      await t.query((ctx) =>
+        ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+          threadId,
+          order: "asc",
+        }),
+      )
+    ).page as MessageDoc[];
+  await t.action((ctx) =>
+    text(
+      ctx,
+      { threadId, promptMessageId },
+      scripted(
+        toolStep([
+          { id: "a1", tool: "approvedPlace", input: { item: "book" } },
+        ]),
+      ),
+    ),
+  );
+  const approvalId = approvalOf(await docs());
+  const { messageId } = await t.mutation((ctx) =>
+    chat.approveToolCall(ctx, { threadId, approvalId }),
+  );
+  await t.action(async (ctx) => {
+    const { args, save } = await chat.start(
+      ctx,
+      {
+        promptMessageId: messageId,
+        model: mockModel({ contentSteps: [[{ type: "text", text: "Done." }]] }),
+      },
+      { threadId },
+    );
+    await generateText({
+      ...args,
+      onStepFinish: (step: never) => save({ step }),
+    } as never);
+  });
+  const rows = (await docs()).map((m) => [
+    m.message?.role,
+    m.status,
+    ...(Array.isArray(m.message?.content)
+      ? m.message.content.map((p) => p.type)
+      : [typeof m.message?.content]),
+  ]);
+  const orders = await t.run((ctx) => ctx.db.query("orders").collect());
+  expect({ orders: orders.length, rows }).toEqual({
+    orders: 1,
+    rows: [
+      ["user", "success", "string"],
+      ["assistant", "success", "tool-call", "tool-approval-request"],
+      ["tool", "success", "tool-approval-response"],
+      ["assistant", "success", "text"],
+    ],
+  });
 });
