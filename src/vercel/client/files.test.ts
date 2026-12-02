@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 
-import { describe, expect, test, vi } from "vitest";
+import { describe, expect, test } from "vitest";
 import { storeFile } from "./files.js";
 import { components, initConvexTest } from "./setup.test.js";
 
@@ -61,13 +61,10 @@ describe("storeFile", () => {
   });
 
   test.each([HELLO_SHA256, HELLO_SHA256.toUpperCase()])(
-    "stores a blob under its sha256 %s and asks storage to verify it",
+    "stores a blob under its sha256 %s",
     async (sha256) => {
       const t = initConvexTest();
-      // convex-test ignores the sha256 option for actions, so a mismatched
-      // blob would store anyway; assert what reaches storage instead.
-      const { text, storeOptions } = await t.action(async (ctx) => {
-        const store = vi.spyOn(ctx.storage, "store");
+      const { text, hash } = await t.action(async (ctx) => {
         const { file } = await storeFile(
           ctx,
           components.agent,
@@ -76,24 +73,27 @@ describe("storeFile", () => {
         );
         return {
           text: await (await ctx.storage.get(file.storageId))?.text(),
-          storeOptions: store.mock.calls[0][1],
+          hash: file.hash,
         };
       });
       expect(text).toBe("hello");
-      expect(storeOptions).toEqual({ sha256: HELLO_SHA256_BASE64 });
+      expect(hash).toBe(HELLO_SHA256);
     },
   );
 
-  test("rejects an empty sha256 instead of storing unverified", async () => {
-    const t = initConvexTest();
-    await expect(
-      t.action(async (ctx) => {
-        await storeFile(ctx, components.agent, new Blob(["hello"]), {
-          sha256: "",
-        });
-      }),
-    ).rejects.toThrow("sha256 must be 64 hex characters");
-  });
+  test.each([HELLO_SHA256_BASE64, ""])(
+    "rejects a blob whose sha256 is %j",
+    async (sha256) => {
+      const t = initConvexTest();
+      await expect(
+        t.action(async (ctx) => {
+          await storeFile(ctx, components.agent, new Blob(["hello"]), {
+            sha256,
+          });
+        }),
+      ).rejects.toThrow("sha256 mismatch");
+    },
+  );
 
   test("rejects a sha256 that names another file instead of handing that file back", async () => {
     const t = initConvexTest();
