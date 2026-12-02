@@ -942,29 +942,25 @@ export async function getStreamingMessagesWithMetadata(
   const streamsToRelease: Id<"streamingMessages">[] = [];
   for (const streamingMessage of streamingMessages) {
     try {
-      // One built-in .paginate() per stream: only mutations allow several per
-      // transaction. A query would need paginator, as listDeltas uses.
-      const deltas = await ctx.db
+      // Iterated, not paginated: finalizeMessage reads these under a
+      // transactionLimits cap, and on Convex cloud a .paginate() whose first
+      // document crosses the cap fails the whole transaction with a system
+      // error instead of throwing a limit error the caller can catch.
+      const deltas: Doc<"streamDeltas">[] = [];
+      for await (const delta of ctx.db
         .query("streamDeltas")
         .withIndex("streamId_start_end", (q) =>
           q.eq("streamId", streamingMessage._id),
-        )
-        .paginate({
-          numItems: rowsRemaining,
-          maximumRowsRead: rowsRemaining,
-          maximumBytesRead: bytesRemaining,
-          cursor: null,
-        });
-      if (!deltas.isDone) {
-        throw new Error(
-          `Delta logs for order ${order} exceed the ${MAX_MATERIALIZATION_BYTES} byte or ${MAX_MATERIALIZATION_ROWS} document recovery budget at stream ${streamingMessage._id}`,
-        );
-      }
-      rowsRemaining -= deltas.page.length;
-      for (const delta of deltas.page) {
+        )) {
         bytesRemaining -= convexValueSize(delta);
+        if (--rowsRemaining < 0 || bytesRemaining < 0) {
+          throw new Error(
+            `Delta logs for order ${order} exceed the ${MAX_MATERIALIZATION_BYTES} byte or ${MAX_MATERIALIZATION_ROWS} document recovery budget at stream ${streamingMessage._id}`,
+          );
+        }
+        deltas.push(delta);
       }
-      const { parts } = getPersistedUIMessageChunkParts(deltas.page);
+      const { parts } = getPersistedUIMessageChunkParts(deltas);
       // We don't save messages that have already been saved
       const numToSkip = stepOrder - streamingMessage.stepOrder;
       messages.push(
