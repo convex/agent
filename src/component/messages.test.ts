@@ -1540,6 +1540,7 @@ describe("ending several streamed replies in one app mutation (issue #552)", () 
   const app = defineTestApp({
     schema: defineSchema({
       reports: defineTable({
+        by: v.optional(v.literal("app")),
         messages: v.array(
           v.object({
             messageId: v.string(),
@@ -1557,25 +1558,27 @@ describe("ending several streamed replies in one app mutation (issue #552)", () 
   const RECOVERY_FAILURE =
     "Failed to recover persisted assistant stream output";
   // Records each onSaveMessages call with the text its messages hold then.
-  const record = app.internalMutation({
-    args: vOnSaveMessagesArgs,
-    handler: async (ctx, { messages }) => {
-      const docs = await ctx.runQuery(agent.messages.getMessagesByIds, {
-        messageIds: messages.map((m) => m.messageId),
-      });
-      await ctx.db.insert("reports", {
-        messages: messages.map((m, i) => ({
-          messageId: m.messageId,
-          kind: m.kind,
-          status: m.status,
-          text: docs[i]?.text?.length ?? 0,
-        })),
-      });
-      return null;
-    },
-  });
+  const recorder = (by?: "app") =>
+    app.internalMutation({
+      args: vOnSaveMessagesArgs,
+      handler: async (ctx, { messages }) => {
+        const docs = await ctx.runQuery(agent.messages.getMessagesByIds, {
+          messageIds: messages.map((m) => m.messageId),
+        });
+        await ctx.db.insert("reports", {
+          by,
+          messages: messages.map((m, i) => ({
+            messageId: m.messageId,
+            kind: m.kind,
+            status: m.status,
+            text: docs[i]?.text?.length ?? 0,
+          })),
+        });
+        return null;
+      },
+    });
   const { internal: hooks, createTest } = app.defineModules({
-    hook: { record },
+    hook: { record: recorder(), recordApp: recorder("app") },
   });
 
   // Main fails at the third of six. Past that, each reply that doesn't fit
@@ -1898,11 +1901,14 @@ describe("ending several streamed replies in one app mutation (issue #552)", () 
   const endAlone = (
     t: Awaited<ReturnType<typeof pendingReplies>>["t"],
     messageId: string,
+    result: { status: "success" } | { status: "failed"; error: string } = {
+      status: "success",
+    },
   ) =>
     t.action(async (ctx) =>
       ctx.runMutation(agent.messages.finalizeMessage, {
         messageId,
-        result: { status: "success" },
+        result,
         onSaveMessages: await createFunctionHandle(hooks.hook.record),
       }),
     );
@@ -1954,6 +1960,68 @@ describe("ending several streamed replies in one app mutation (issue #552)", () 
     await t.finishAllScheduledFunctions(vi.runAllTimers);
     expect(await reportsOf(ids[5]!)).toEqual([[["update", "failed", 5]]]);
   });
+
+  // String content is stored as "" with its text in the row's text, so the
+  // write must survive however the reply's streamed text is recovered.
+  test.each([
+    { ending: { status: "success" as const }, write: "updateMessage" },
+    {
+      ending: { status: "failed" as const, error: "Ended." },
+      write: "updateMessage",
+    },
+    {
+      ending: { status: "failed" as const, error: "Ended." },
+      write: "addMessages",
+    },
+  ])(
+    "keeps the text an app writes with $write into a $ending.status reply whose streamed text is still unsaved",
+    async ({ ending, write }) => {
+      const { t, threadId, ids } = await pendingReplies([7_500_000]);
+      const messageId = ids[0]!;
+      await endAlone(t, messageId, ending);
+      const text = "Rewritten by the app. ".repeat(10);
+      const message = { role: "assistant" as const, content: text };
+      await t.mutation(async (ctx) => {
+        const onSaveMessages = await createFunctionHandle(hooks.hook.recordApp);
+        if (write === "updateMessage") {
+          await ctx.runMutation(agent.messages.updateMessage, {
+            messageId,
+            patch: { message },
+            onSaveMessages,
+          });
+        } else {
+          await ctx.runMutation(agent.messages.addMessages, {
+            threadId,
+            pendingMessageId: messageId,
+            messages: [{ message }],
+            onSaveMessages,
+          });
+        }
+      });
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      const [reply] = await t.query((ctx) =>
+        ctx.runQuery(agent.messages.getMessagesByIds, {
+          messageIds: [messageId],
+        }),
+      );
+      expect(reply).toMatchObject({ status: ending.status, message, text });
+      const named = (
+        await t.run((ctx) => ctx.db.query("reports").collect())
+      ).filter((r) => r.messages.some((m) => m.messageId === messageId));
+      expect(named.filter((r) => r.by === "app")).toHaveLength(1);
+      expect(named.at(-1)).toMatchObject({
+        by: "app",
+        messages: [
+          {
+            messageId,
+            kind: "update",
+            status: ending.status,
+            text: text.length,
+          },
+        ],
+      });
+    },
+  );
 });
 
 describe("late saves racing a failed pending message (issue #320)", () => {
