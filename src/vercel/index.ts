@@ -18,6 +18,7 @@ import type {
   EmbeddingModel,
   GenerateObjectResult,
   GenerateTextResult,
+  InferGenerateOutput,
   LanguageModel,
   Instructions,
   ModelMessage,
@@ -707,6 +708,8 @@ export class Agent<
    * resulting messages to the thread, if specified.
    * Use {@link continueThread} to get a version of this function already scoped
    * to a thread (and optionally userId).
+   * @deprecated Use {@link generateText} with `output`, such as
+   * `Output.object({ schema })`, as the AI SDK deprecated `generateObject`.
    */
   async generateObject<
     SCHEMA extends FlexibleSchema<unknown> = FlexibleSchema<JSONValue>,
@@ -763,6 +766,8 @@ export class Agent<
    * resulting messages to the thread, if specified.
    * Use {@link continueThread} to get a version of this function already scoped
    * to a thread (and optionally userId).
+   * @deprecated Use {@link streamText} with `output`, such as
+   * `Output.object({ schema })`, as the AI SDK deprecated `streamObject`.
    */
   async streamObject<
     SCHEMA extends FlexibleSchema<unknown> = FlexibleSchema<JSONValue>,
@@ -1391,6 +1396,8 @@ export class Agent<
    * from the `thread` object created by {@link continueThread} or {@link createThread}.
    * @param ctx The context passed from the mutation or action function calling this.
    * @param args The arguments to the saveObject function.
+   * @deprecated Use {@link generateText} or {@link streamText} with `output`,
+   * which save their own messages.
    */
   async saveObject(
     ctx: ActionCtx,
@@ -1689,7 +1696,10 @@ export class Agent<
    * @param spec Configuration for the agent acting as an action, including
    *   {@link ContextOptions}, {@link StorageOptions}, and {@link stopWhen}.
    */
-  asTextAction<DataModel extends GenericDataModel>(
+  asTextAction<
+    DataModel extends GenericDataModel,
+    OUTPUT extends AISDKOutput.Output = never,
+  >(
     spec: MaybeCustomCtx<CustomCtx, DataModel, AgentTools> & {
       /**
        * Whether to stream the text.
@@ -1704,6 +1714,11 @@ export class Agent<
        * Defaults to the {@link Agent["options"].stopWhen} option.
        */
       stopWhen?: StopCondition<AgentTools> | Array<StopCondition<AgentTools>>;
+      /**
+       * Structured output, such as `Output.object({ schema })`, which the
+       * action returns as `output`.
+       */
+      output?: OUTPUT;
     } & Options,
     overrides?: AgentCallSettings,
   ) {
@@ -1724,6 +1739,7 @@ export class Agent<
         const targetArgs = { userId, threadId };
         const llmArgs = {
           stopWhen: spec?.stopWhen,
+          output: spec?.output,
           ...overrides,
           ...omit(rest, ["storageOptions", "contextOptions", "stream"]),
           instructions: system,
@@ -1744,6 +1760,12 @@ export class Agent<
             ? { ...ctx_, ...spec.customCtx(ctx_, targetArgs, llmArgs) }
             : ctx_
         ) as GenericActionCtx<GenericDataModel> & CustomCtx;
+        const readOutput = async (output: () => unknown) =>
+          (spec?.output
+            ? convexToJson((await output()) as Value)
+            : undefined) as [OUTPUT] extends [never]
+            ? undefined
+            : InferGenerateOutput<OUTPUT>;
         if (stream) {
           const result = await this.streamText<any>(
             ctx,
@@ -1754,6 +1776,7 @@ export class Agent<
           await result.consumeStream();
           return {
             text: await result.text,
+            output: await readOutput(() => result.output),
             promptMessageId: result.promptMessageId,
             order: result.order,
             finishReason: await result.finishReason,
@@ -1769,6 +1792,7 @@ export class Agent<
           );
           return {
             text: res.text,
+            output: await readOutput(() => res.output),
             promptMessageId: res.promptMessageId,
             order: res.order,
             finishReason: res.finishReason,
@@ -1785,6 +1809,7 @@ export class Agent<
    * @param spec Configuration for the agent acting as an action, including
    * the normal parameters to {@link generateObject}, plus {@link ContextOptions}
    * and stopWhen.
+   * @deprecated Use {@link asTextAction} with `output`.
    */
   asObjectAction<T, DataModel extends GenericDataModel>(
     objectArgs: GenerateObjectArgs<FlexibleSchema<T>> & Partial<AgentPrompt>,
