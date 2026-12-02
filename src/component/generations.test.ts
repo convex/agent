@@ -414,6 +414,43 @@ test("a turn that ran more mutation tool calls than one transaction can read sti
   });
 });
 
+test("a plain continuation that reaches a key after its turn ended runs the mutation no more", async () => {
+  const s = await sent();
+  let key = "";
+  let first: Ids | undefined;
+  jobs.push(async (ctx, ids) => {
+    first = ids;
+    const { messages, resume } = await begin(ctx, ids);
+    key = `${resume.stepKey}:p1:0`;
+    await place(ctx, ids, key);
+    await fill(ctx, ids, messages[0]._id, "Placed.");
+  });
+  await s.drain();
+  // The turn ran p1 before it ended, and never reached p2.
+  const plain = (call: string) =>
+    s.t.mutation(async (ctx) =>
+      ctx.runMutation(agent.generations.runMutation, {
+        threadId: first!.threadId,
+        key: key.replace(/p1:0$/, `${call}:0`),
+        handle: await createFunctionHandle(placeRef),
+        args: { item: "book" },
+        toolCallId: call,
+        toolName: "place",
+        input: { item: "book" },
+      }),
+    );
+  const outputs = [
+    await plain("p1"),
+    await plain("p1"),
+    await plain("p2"),
+    await plain("p2"),
+  ];
+  expect({ outputs, orders: (await s.orders()).length }).toEqual({
+    outputs: Array(4).fill("placed book"),
+    orders: 2,
+  });
+});
+
 test("runMutation runs a key's mutation once, and refuses an earlier attempt's handle or another thread", async () => {
   const outputs: unknown[] = [];
   let stale: Ids | undefined;
