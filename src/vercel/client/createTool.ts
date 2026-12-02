@@ -15,6 +15,8 @@ import { tool } from "ai";
 import type { GenericActionCtx, GenericDataModel } from "convex/server";
 import type { ProviderOptions } from "../../validators.js";
 import type { Agent } from "../index.js";
+import { createFunctionHandle } from "convex/server";
+import { GENERATION, STEP_KEY, type GenerationState } from "./durable.js";
 
 const MIGRATION_URL = "node_modules/@convex-dev/agent/MIGRATION.md";
 const warnedDeprecations = new Set<string>();
@@ -105,6 +107,12 @@ export type ToolOutputPropertiesCtx<
      * @param options.abortSignal - A signal that can be used to abort the tool call.
      */
     execute?: ToolExecuteFunctionCtx<INPUT, OUTPUT, Ctx, TOOL_CONTEXT>;
+    /**
+     * Like `execute`, for a tool whose effect is the mutations it runs with
+     * `ctx.runMutation`. In a durable generation each of them runs once per
+     * call, whichever attempt runs the call.
+     */
+    mutation?: ToolExecuteFunctionCtx<INPUT, OUTPUT, Ctx, TOOL_CONTEXT>;
     outputSchema?: FlexibleSchema<OUTPUT>;
     /**
      * @deprecated Removed in v0.6.0. Use `execute` instead.
@@ -279,7 +287,26 @@ export function createTool<
     );
   }
 
-  const executeHandler = def.execute ?? (def as any).handler;
+  const mutationHandler = def.mutation;
+  const executeHandler:
+    | ToolExecuteFunctionCtx<INPUT, OUTPUT, Ctx, TOOL_CONTEXT>
+    | undefined =
+    def.execute ??
+    (def as any).handler ??
+    (mutationHandler &&
+      function (
+        this: unknown,
+        ctx: Ctx,
+        input: INPUT,
+        options: ToolExecutionOptions<TOOL_CONTEXT>,
+      ) {
+        const toolName = (this as { [TOOL_NAME]?: string })[TOOL_NAME] ?? "";
+        return mutationHandler(
+          recorded(ctx, toolName, input, options),
+          input,
+          options,
+        );
+      });
   if (!executeHandler && def.needsApproval) {
     throw new Error(
       "A client tool (one without execute) cannot need approval." +
@@ -327,7 +354,7 @@ export function createTool<
                   " call it (which injects the ctx, userId and threadId)",
               );
             }
-            return executeHandler(getCtx(this), input, options);
+            return executeHandler!.call(this, getCtx(this), input, options);
           },
         }
       : {}),
@@ -376,6 +403,38 @@ function getCtx<Ctx extends ToolCtx>(tool: any): Ctx {
   return (tool as { ctx: Ctx }).ctx;
 }
 
+const TOOL_NAME = Symbol("toolName");
+
+/**
+ * A mutation tool's ctx: in a generation with a step key, each runMutation
+ * goes through the component, which runs it once per key and records its
+ * result in the same transaction.
+ */
+function recorded<Ctx extends ToolCtx>(
+  ctx: Ctx,
+  toolName: string,
+  input: unknown,
+  options: ToolExecutionOptions<any>,
+): Ctx {
+  const generation = (ctx as { [GENERATION]?: GenerationState })[GENERATION];
+  const stepKey = (ctx as { [STEP_KEY]?: string })[STEP_KEY];
+  if (!generation || !stepKey) return ctx;
+  let n = 0;
+  const runMutation = async (ref: any, args?: any) =>
+    ctx.runMutation(generation.component.generations.runMutation, {
+      threadId: generation.threadId,
+      key: `${stepKey}:${options.toolCallId}:${n++}`,
+      handle: await createFunctionHandle(ref),
+      args: args ?? {},
+      turn: generation.generationId,
+      toolCallId: options.toolCallId,
+      toolName,
+      input,
+      content: generation.content,
+    });
+  return { ...ctx, runMutation } as Ctx;
+}
+
 export function wrapTools(
   ctx: ToolCtx,
   ...toolSets: (ToolSet | undefined)[]
@@ -386,12 +445,62 @@ export function wrapTools(
       continue;
     }
     for (const [name, tool] of Object.entries(toolSet)) {
-      if (tool && !(tool as any).__acceptsCtx) {
-        output[name] = tool;
-      } else {
-        const out = { ...tool, ctx };
-        output[name] = out;
+      const generation = (ctx as { [GENERATION]?: GenerationState })[
+        GENERATION
+      ];
+      const execute = tool?.execute;
+      if (!generation || !execute) {
+        output[name] =
+          tool && !(tool as any).__acceptsCtx
+            ? tool
+            : ({ ...tool, ctx } as unknown as Tool);
+        continue;
       }
+      const out: Tool = (tool as any).__acceptsCtx
+        ? ({ ...tool, ctx, [TOOL_NAME]: name } as unknown as Tool)
+        : ({ ...tool } as Tool);
+      // A replayed step's calls give the model what they gave it, errors
+      // included, with toModelOutput applied once; a crashed step's
+      // unrecorded calls run again.
+      out.execute = function (
+        input: unknown,
+        options: ToolExecutionOptions<any>,
+      ) {
+        const known = generation.known.get(options.toolCallId);
+        if (known?.type === "error-text" || known?.type === "error-json") {
+          return Promise.reject(
+            new Error(
+              typeof known.value === "string"
+                ? known.value
+                : JSON.stringify(known.value),
+            ),
+          );
+        }
+        if (known) {
+          return Promise.resolve("value" in known ? known.value : undefined);
+        }
+        return execute.call(out, input, options);
+      } as typeof execute;
+      const toModelOutput = tool.toModelOutput;
+      if (toModelOutput || generation.known.size > 0) {
+        out.toModelOutput = (options: {
+          toolCallId: string;
+          input: unknown;
+          output: unknown;
+        }) => {
+          const known = generation.known.get(options.toolCallId);
+          if (known) return known;
+          if (toModelOutput) return toModelOutput.call(out, options as never);
+          const { output } = options;
+          return typeof output === "string"
+            ? { type: "text", value: output }
+            : {
+                type: "json",
+                value: JSON.parse(JSON.stringify(output ?? null)),
+              };
+        };
+      }
+      output[name] = out;
     }
   }
   return output;

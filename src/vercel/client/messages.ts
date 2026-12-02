@@ -132,6 +132,8 @@ export async function saveAgentMessages(
     onSaveMessages?: string;
     createStream?: Parameters<typeof addMessages>[2]["createStream"];
     generationId?: string;
+    turn?: string;
+    generate?: string;
   },
 ): ReturnType<typeof addMessages> {
   const serialized = await Promise.all(
@@ -159,6 +161,8 @@ export async function saveAgentMessages(
     onSaveMessages: args.onSaveMessages,
     createStream: args.createStream,
     generationId: args.generationId,
+    turn: args.turn,
+    generate: args.generate,
   });
 }
 

@@ -112,6 +112,16 @@ export type AgentPrompt = {
    */
   promptMessageId?: string | undefined;
   /**
+   * The turn handle a custom `generateAction` handler receives in its args
+   * (the default job passes it itself). Pass it to the
+   * one generation that answers the turn: its reply is the turn's, and a
+   * retry replays what it already did. The handle opens one generation at a
+   * time: a second one is refused while the first is open or after it
+   * answered, and one after it failed takes over its reply (a fallback).
+   * Every other generation in the action is plain: a retry runs it again.
+   */
+  turn?: string;
+  /**
    * The model to use for the LLM calls. This will override the languageModel
    * specified in the Agent config.
    */

@@ -37,6 +37,15 @@ import { assert, omit } from "convex-helpers";
 import { saveInputMessages } from "./saveInputMessages.js";
 import { errorToString } from "./utils.js";
 import {
+  GENERATION,
+  STEP_KEY,
+  replayPlan,
+  failureOf,
+  stepModels,
+  type GenerationState,
+  type Resume,
+} from "./durable.js";
+import {
   encodeToolJsonInMessages,
   sendToolJson,
 } from "../../streaming/toolJson.js";
@@ -103,6 +112,36 @@ async function abortBeforeStart(args: object, callId: string, reason: unknown) {
     .catch(() => {});
 }
 
+type Part = { type: string; toolCallId?: string };
+const partsOf = (m: MessageDoc) =>
+  Array.isArray(m.message?.content) ? (m.message.content as Part[]) : [];
+
+/**
+ * The saved rows a durable retry's replay emits again: its steps' model
+ * output and the results of those steps' own calls. Results answering an
+ * earlier request (approved calls) stay in the context.
+ */
+function reemitted(replay: Resume["replay"]) {
+  const docs = (replay ?? []).flatMap((r) => r.messages);
+  const calls = new Set(
+    docs
+      .flatMap(partsOf)
+      .filter((p) => p.type === "tool-call")
+      .map((p) => p.toolCallId),
+  );
+  return new Set(
+    docs
+      .filter(
+        (m) =>
+          m.message?.role === "assistant" ||
+          (m.message?.role === "tool" &&
+            partsOf(m).every(
+              (p) => p.type !== "tool-result" || calls.has(p.toolCallId),
+            )),
+      )
+      .map((m) => m._id),
+  );
+}
 export async function startGeneration<
   T,
   Tools extends ToolSet = ToolSet,
@@ -229,6 +268,45 @@ export async function startGeneration<
   /** The stream the first save started. */
   streamId: string | undefined;
 }> {
+  const {
+    replayedSteps: _,
+    fail,
+    ...call
+  } = await startTurnGeneration<T, Tools, CustomCtx, RUNTIME_CONTEXT>(
+    ctx,
+    component,
+    args,
+    { threadId, endsFromHooks, ...opts },
+    _operation,
+  );
+  return { ...call, fail: (reason) => fail(reason) };
+}
+export async function startTurnGeneration<
+  T,
+  Tools extends ToolSet = ToolSet,
+  CustomCtx extends object = object,
+  RUNTIME_CONTEXT extends Context = Context,
+>(
+  ...[
+    ctx,
+    component,
+    args,
+    { threadId, endsFromHooks, ...opts },
+    _operation,
+  ]: Parameters<typeof startGeneration<T, Tools, CustomCtx, RUNTIME_CONTEXT>>
+): Promise<
+  Omit<
+    Awaited<
+      ReturnType<typeof startGeneration<T, Tools, CustomCtx, RUNTIME_CONTEXT>>
+    >,
+    "fail"
+  > & {
+    /** Fails the generation, its cause classifying a turn's failure. */
+    fail: (reason: unknown, cause?: unknown) => Promise<void>;
+    /** Steps an earlier attempt completed, which this one replays unsaved. */
+    replayedSteps: number;
+  }
+> {
   const saveMessages = opts.storageOptions?.saveMessages ?? "promptAndOutput";
   // Unless something reads it before the first save, the userId comes back on
   // the pending message that save creates.
@@ -244,7 +322,7 @@ export async function startGeneration<
   const onSaveMessages =
     opts.onSaveMessages && (await createFunctionHandle(opts.onSaveMessages));
 
-  const { savedCalls, ...context } = await fetchPromptContext(ctx, component, {
+  let { savedCalls, ...context } = await fetchPromptContext(ctx, component, {
     ...opts,
     userId,
     threadId,
@@ -271,8 +349,12 @@ export async function startGeneration<
     "providerOptions" in args
       ? (args as Pick<Config, "providerOptions">).providerOptions
       : opts.providerOptions;
-  const generationId = crypto.randomUUID();
-  const { promptMessageId, pendingMessage, savedMessages, streamId } =
+  let generationId: string = crypto.randomUUID();
+  const turnHandle = (args as { turn?: string }).turn;
+  if (turnHandle !== undefined && (!threadId || saveMessages === "none")) {
+    throw new Error("A turn's generation saves its reply in the turn's thread");
+  }
+  const { promptMessageId, pendingMessage, savedMessages, streamId, resume } =
     threadId && saveMessages !== "none"
       ? await saveInputMessages(ctx, component, {
           ...opts,
@@ -284,6 +366,7 @@ export async function startGeneration<
           promptMessageId: args.promptMessageId,
           storageOptions: { saveMessages },
           generationId,
+          turn: turnHandle,
           createStream: opts.createStream && {
             ...opts.createStream,
             agentName: opts.agentName,
@@ -301,7 +384,45 @@ export async function startGeneration<
           pendingMessage: undefined,
           savedMessages: [] as MessageDoc[],
           streamId: undefined,
+          resume: undefined,
         };
+  // The generation holding a turn's handle replays what an earlier attempt of
+  // it did, and records what its mutation tools commit.
+  const turn = resume !== undefined;
+  if (resume) generationId = resume.generationId;
+  const plan = resume ? replayPlan(resume) : undefined;
+  const replayOnly = Boolean(resume?.done);
+  const generation: GenerationState | undefined = plan
+    ? {
+        component,
+        threadId: threadId!,
+        generationId,
+        content: [],
+        known: plan.known,
+      }
+    : undefined;
+  const skipped = reemitted(resume?.replay);
+  for (const id of resume?.hidden ?? []) skipped.add(id);
+  if (skipped.size > 0) {
+    ({ savedCalls, ...context } = await fetchPromptContext(
+      ctx,
+      component,
+      {
+        ...opts,
+        userId,
+        threadId,
+        messages: args.messages,
+        prompt: args.prompt,
+        promptMessageId: args.promptMessageId,
+      },
+      skipped,
+    ));
+  }
+  const turnId = resume?.stepKey?.split(":")[0];
+  let turnStepKey = resume?.stepKey;
+  // A step an earlier attempt saved replays: it is not saved or reported again.
+  const replays = (stepNumber: number) =>
+    replayOnly || (plan !== undefined && stepNumber < plan.saved);
 
   userId ??= pendingMessage?.userId;
 
@@ -321,7 +442,7 @@ export async function startGeneration<
   // message is pending.
   let saving: Promise<unknown> = Promise.resolve();
   // A failed save fails the generation, wherever it ends.
-  let saveFailure: { error: unknown } | undefined;
+  let saveFailure: { error: unknown; cause?: unknown } | undefined;
   // A step save that threw may have committed and made a new pending message.
   let unsureStepSave = false;
   const saveHeld = (createPendingMessage: boolean, finishStreamId?: string) => {
@@ -367,7 +488,10 @@ export async function startGeneration<
   // The generation ends once, where the AI SDK ends it: what it finished is
   // saved, and if it failed, so does what is still pending.
   let ending: Promise<void> | undefined;
-  const settle = (failed?: { error: unknown }, finishStreamId?: string) =>
+  const settle = (
+    failed?: { error: unknown; cause?: unknown },
+    finishStreamId?: string,
+  ) =>
     (ending ??= (async () => {
       await saving.catch(() => {});
       if (!failed && !saveFailure) {
@@ -387,7 +511,23 @@ export async function startGeneration<
         failedBy = now.failedBy;
         const { messageId, byGeneration } = now;
         const result = { status: "failed" as const, error };
-        if (byGeneration) {
+        if (
+          turn &&
+          threadId &&
+          order !== undefined &&
+          (messageId || byGeneration)
+        ) {
+          // The handle is on the turn's open row, whichever row that is.
+          const cause = (failed ?? saveFailure)!;
+          await ctx.runMutation(component.messages.finalizeGeneration, {
+            threadId,
+            order,
+            generationId,
+            result,
+            onSaveMessages,
+            failure: failureOf(cause.cause ?? cause.error),
+          });
+        } else if (byGeneration) {
           await ctx.runMutation(component.messages.finalizeGeneration, {
             ...byGeneration,
             generationId,
@@ -416,13 +556,18 @@ export async function startGeneration<
       { once: true },
     );
   }
+  const keyOf = (stepNumber: number) =>
+    plan && stepNumber < plan.saved
+      ? `${turnId}:${resume!.replay![stepNumber].step}`
+      : turnStepKey;
   const toolCtx = {
     ...(ctx as GenericActionCtx<GenericDataModel> & CustomCtx),
     userId,
     threadId,
     promptMessageId,
     agent: opts.agentForToolCtx,
-  } satisfies ToolCtx;
+    ...(generation ? { [GENERATION]: generation, [STEP_KEY]: keyOf(0) } : {}),
+  } satisfies ToolCtx as ToolCtx & { [STEP_KEY]?: string };
   const tools = wrapTools(toolCtx, args.tools) as Tools;
   const agentPrepareStep = opts.agentForToolCtx?.options.prepareStep;
   const prepareStep =
@@ -443,9 +588,11 @@ export async function startGeneration<
     prompt: _prompt,
     instructions: _instructions,
     onStepFinish: _onStepFinish,
+    turn: _turn,
     ...aiCallArgs
   } = argsWithoutSystem as typeof argsWithoutSystem & {
     onStepFinish?: unknown;
+    turn?: string;
   };
   const include = rawRequestResponseInclude(
     aiCallArgs as {
@@ -455,11 +602,15 @@ export async function startGeneration<
     Boolean(opts.rawRequestResponseHandler),
     _operation,
   );
+  const modelFor =
+    generation && plan ? stepModels(plan, generation, replayOnly) : undefined;
+  const objectCall =
+    _operation === "generateObject" || _operation === "streamObject";
   const aiArgs = {
     ...opts.callSettings,
     providerOptions,
     ...aiCallArgs,
-    model,
+    model: modelFor && objectCall ? modelFor(0, model) : model,
     messages: context.messages,
     instructions: args.instructions ?? args.system,
     allowSystemInMessages,
@@ -470,7 +621,24 @@ export async function startGeneration<
     ],
     tools,
     ...(include ? { include } : {}),
-    ...(prepareStep ? { prepareStep } : {}),
+    ...(modelFor && !objectCall
+      ? {
+          prepareStep: async (
+            step: Parameters<PrepareStepFunction<Tools, RUNTIME_CONTEXT>>[0],
+          ) => {
+            const chosen = await (
+              (aiCallArgs as { prepareStep?: typeof prepareStep })
+                .prepareStep ?? prepareStep
+            )?.(step);
+            return {
+              ...chosen,
+              model: modelFor(step.stepNumber, chosen?.model ?? step.model),
+            };
+          },
+        }
+      : prepareStep
+        ? { prepareStep }
+        : {}),
   } as unknown as WithoutModel<T> & {
     model: AgentLanguageModel;
     messages: ModelMessage[];
@@ -559,6 +727,8 @@ export async function startGeneration<
           }),
       );
       const lastMessage = saved.messages.at(-1);
+      const next = (saved as { resume?: { stepKey?: string } }).resume;
+      if (turn && next?.stepKey) turnStepKey = next.stepKey;
       if (createPendingMessage && lastMessage?.status === "pending") {
         pendingMessageId = lastMessage._id;
         savedMessages.push(...saved.messages.slice(0, -1));
@@ -619,8 +789,9 @@ export async function startGeneration<
         activeModel = model;
       }
     },
-    fail: (reason) => settle({ error: reason }),
+    fail: (reason, cause) => settle({ error: reason, cause }),
     endStep: async (step, error) => {
+      if (replays(step.stepNumber)) return;
       // A step that ends after the generation did is only reported.
       if (!ending) {
         held = {
@@ -638,6 +809,7 @@ export async function startGeneration<
     beforeStep: async ({ stepNumber, responseMessages }) => {
       if (stepNumber === 0) {
         initialResponseMessages = [...responseMessages];
+        if (generation) toolCtx[STEP_KEY] = keyOf(0);
         return;
       }
       if (ending) {
@@ -647,6 +819,7 @@ export async function startGeneration<
       // A failed save rejects prepareStep, which fails the call through the
       // AI SDK.
       await saveHeld(true);
+      if (generation) toolCtx[STEP_KEY] = keyOf(stepNumber);
     },
     // Where the AI SDK finished: throws if a save failed.
     end: ({ finishStreamId } = {}) => settle(undefined, finishStreamId),
@@ -659,9 +832,11 @@ export async function startGeneration<
        */
       finishStreamId?: string,
     ) => {
+      if (replays("step" in toSave ? toSave.step.stepNumber : 0)) return;
       saving = persist(toSave, createPendingMessage, { finishStreamId });
       await saving;
       await report(toSave);
     },
+    replayedSteps: replayOnly ? Infinity : (plan?.saved ?? 0),
   };
 }
