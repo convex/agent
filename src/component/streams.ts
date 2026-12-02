@@ -9,6 +9,8 @@ import {
 } from "../validators.js";
 import { internal } from "./_generated/api.js";
 import { endOrphanedReply, pendingAt } from "./messages.js";
+import * as generations from "./generations.js";
+import { cancelQueued } from "./stamps.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
   internalMutation,
@@ -368,48 +370,19 @@ export async function abortStreamsAtOrder(
         .eq("order", args.order),
     )
     .take(100);
-  const ending = await stopTurnsOf(
-    ctx,
-    streams.filter((stream) => !keep?.has(stream._id)),
-    args.reason,
-  );
+  const ending = streams.filter((stream) => !keep?.has(stream._id));
   for (const stream of ending) {
     await settleStream(ctx, stream, { kind: "aborted", reason: args.reason });
   }
   return ending.length > 0;
 }
 
-/**
- * A stop of a turn's stream stops its turn, which ends the stream as a
- * stop does. Returns the streams, as they are after.
- */
-async function stopTurnsOf(
-  ctx: MutationCtx,
-  streams: Doc<"streamingMessages">[],
-  reason: string,
-) {
-  const turnIds = [
-    ...new Set(streams.flatMap((s) => (s.turnId ? [s.turnId] : []))),
-  ];
-  if (turnIds.length === 0) return streams;
-  await ctx.runMutation(internal.generations.streamStopped, {
-    turnIds,
-    reason,
-  });
-  const after = await Promise.all(
-    streams.map((s) => ctx.db.get("streamingMessages", s._id)),
-  );
-  return after.filter((s) => s !== null);
-}
-
 export const abortByOrder = mutation({
   args: { threadId: v.id("threads"), order: v.number(), reason: v.string() },
   returns: v.boolean(),
   handler: async (ctx, args): Promise<boolean> => {
-    const stopped: boolean = await ctx.runMutation(
-      internal.generations.stop,
-      args,
-    );
+    const turns = await generations.openTurnsAt(ctx, args.threadId, args.order);
+    const stopped = await generations.stop(ctx, turns, args.reason);
     return (await abortStreamsAtOrder(ctx, args)) || stopped;
   },
 });
@@ -430,7 +403,10 @@ export const abort = mutation({
       args.finalDelta,
     );
     // A stream that already ended, like an earlier step's, stops nothing.
-    if (aborted) await stopTurnsOf(ctx, [stream], args.reason);
+    if (aborted && stream.turnId) {
+      const turn = await ctx.db.get("turns", stream.turnId);
+      await generations.stop(ctx, [turn], args.reason);
+    }
     return aborted;
   },
 });
@@ -652,14 +628,8 @@ export async function removeStream(
 ) {
   await releaseStreamFileOwnership(ctx, stream);
   await cleanupTimeoutFn(ctx, stream);
-  if (stream.state.kind !== "streaming" && stream.state.cleanupFnId) {
-    const cleanup = await ctx.db.system.get(
-      "_scheduled_functions",
-      stream.state.cleanupFnId,
-    );
-    if (cleanup?.state.kind === "pending") {
-      await ctx.scheduler.cancel(cleanup._id);
-    }
+  if (stream.state.kind !== "streaming") {
+    await cancelQueued(ctx, stream.state.cleanupFnId);
   }
   await ctx.db.delete("streamingMessages", stream._id);
   await ctx.scheduler.runAfter(0, internal.streams._deleteStreamAsync, {

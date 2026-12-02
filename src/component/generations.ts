@@ -1,11 +1,7 @@
 import { v, type ObjectType } from "convex/values";
 import type { FunctionHandle } from "convex/server";
 import type { Doc, Id } from "./_generated/dataModel.js";
-import {
-  internalMutation,
-  mutation,
-  type MutationCtx,
-} from "./_generated/server.js";
+import { mutation, type MutationCtx } from "./_generated/server.js";
 import {
   addMessagesArgs,
   addMessagesHandler,
@@ -17,6 +13,7 @@ import {
   reportSavedMessages,
   restartPending,
   writeMessage,
+  type Saved,
 } from "./messages.js";
 import {
   convexValueSize,
@@ -24,6 +21,7 @@ import {
   getInScope,
   settleStream,
 } from "./streams.js";
+import { cancelQueued, turnsAt } from "./stamps.js";
 import type { MessageDoc } from "../validators.js";
 
 // The durable module: a turn is answered by the one generation its job hands
@@ -40,66 +38,57 @@ const MAX_RECORD_BYTES_PER_DELETE = 1024 * 1024;
 
 type Args = ObjectType<typeof addMessagesArgs>;
 type Turn = Doc<"turns">;
-type Saved = {
-  messages: MessageDoc[];
-  streamId?: Id<"streamingMessages">;
-  resume?: unknown;
-};
 
 const handleOf = (turnId: Id<"turns">, attempt: number) =>
   `${turnId}#${attempt}`;
 const stepKey = (turnId: Id<"turns">, step: number) => `${turnId}:${step}`;
 
 /**
- * The turn a handle names, read in the caller's thread: another thread's reads
- * as missing. "stale" is an earlier attempt's handle.
+ * The turn a handle names, read in the caller's thread: another thread's, and
+ * an earlier attempt's handle, read as missing.
  */
 async function turnOf(
   ctx: MutationCtx,
   handle: string | undefined,
   threadId: Id<"threads">,
-): Promise<Turn | "stale" | null> {
+): Promise<Turn | null> {
   if (!handle) return null;
   const [id, attempt] = handle.split("#");
   const turnId = ctx.db.normalizeId("turns", id);
   const turn = turnId && (await getInScope(ctx, "turns", turnId, { threadId }));
-  if (!turn) return null;
-  return turn.attempt === Number(attempt) ? turn : "stale";
+  return turn?.attempt === Number(attempt) ? turn : null;
 }
 
-/**
- * The job's state when it never recorded its return. A missing row is
- * crashed: a running job always has its row, and a job that returned
- * recorded so before its row could expire. A job that succeeded without
- * recording (an action that is not a generateAction) returned.
- */
-async function jobState(
+/** The live turns at an order. */
+export async function openTurnsAt(
   ctx: MutationCtx,
-  jobId?: Id<"_scheduled_functions">,
-): Promise<"running" | "returned" | "crashed"> {
-  const job = jobId && (await ctx.db.system.get("_scheduled_functions", jobId));
-  const kind = job ? job.state.kind : "missing";
-  if (kind === "pending" || kind === "inProgress") return "running";
-  return kind === "success" ? "returned" : "crashed";
+  threadId: Id<"threads">,
+  order: number,
+) {
+  return await ctx.db
+    .query("turns")
+    .withIndex("threadId_status_order", (q) =>
+      q.eq("threadId", threadId).eq("status", "live").eq("order", order),
+    )
+    .collect();
 }
 
-/**
- * The rows the turn's generations wrote, in order. Rows saved by hand with the
- * handle have no step: they are never a step's output.
- */
-function rowsAt(ctx: MutationCtx, turn: Turn) {
+/** The rows at a turn's or a message's order, in order. */
+function rowsAt(
+  ctx: MutationCtx,
+  at: Pick<Doc<"messages">, "threadId" | "order">,
+) {
   return orderedMessagesStream(ctx, {
-    threadId: turn.threadId,
+    threadId: at.threadId,
     sortOrder: "asc",
-    startOrder: turn.order,
+    startOrder: at.order,
     startOrderBound: "eq",
   }).collect();
 }
 
+/** The rows the turn's generations wrote, in order. */
 function segmentOf(rows: Doc<"messages">[], turn: Turn) {
-  return rows.filter(
-    (row) => row.turnId === turn._id && row.step !== undefined,
-  );
+  return rows.filter((row) => row.turnId === turn._id);
 }
 
 function schedule(
@@ -163,24 +152,22 @@ async function endTurn(
     outcome: { kind, reason, onSaveMessages: hook },
   });
   // The job's own return needs no cancel. A queued job is no writer.
-  const job =
-    turn.jobId && !how.running
-      ? await ctx.db.system.get("_scheduled_functions", turn.jobId)
-      : null;
-  if (job?.state.kind === "pending") await ctx.scheduler.cancel(job._id);
+  const job = how.running ? null : await cancelQueued(ctx, turn.jobId);
   const stopsWriter = !!how.stop && job?.state.kind === "inProgress";
-  for (const row of await pendingAt(ctx, turn)) {
-    if (row.turnId === turn._id) {
-      await endRow(ctx, row, reason, stopsWriter);
-    }
+  for (const row of await rowsOf(ctx, turn)) {
+    await endRow(ctx, row, reason, stopsWriter);
   }
+}
+
+/** The turn's pending rows. */
+async function rowsOf(ctx: MutationCtx, turn: Turn) {
+  return (await pendingAt(ctx, turn)).filter((row) => row.turnId === turn._id);
 }
 
 /**
  * A generateAction's return, recorded by the action itself. A job that
  * threw leaves a failed turn a retry may run again, unless its generation
- * failed for good. One that returned after a retryable failure is failed,
- * unless something saved with the handle answered after it.
+ * failed for good. One that returned after a retryable failure is failed.
  */
 export const returned = mutation({
   args: {
@@ -191,14 +178,11 @@ export const returned = mutation({
   returns: v.object({ unused: v.boolean() }),
   handler: async (ctx, args): Promise<{ unused: boolean }> => {
     const turn = await turnOf(ctx, args.turn, args.threadId);
-    if (!turn || turn === "stale") return { unused: false };
-    if (turn.status === "ended") {
-      // A stopped reply its writer left: the job is done writing it.
-      await endStopped(ctx, turn);
+    if (turn?.status !== "live") {
+      if (turn?.status === "ended") await writerEnded(ctx, turn);
       return { unused: false };
     }
-    const unused =
-      turn.used !== turn.attempt && turn.handSaved !== turn.attempt;
+    const unused = turn.used !== turn.attempt;
     await endReturned(ctx, turn, args.error);
     return { unused };
   },
@@ -229,75 +213,106 @@ async function writeTurnRow(
   args: Args,
 ): Promise<Saved> {
   const handle = args.generationId;
+  // The turn's own generation saving its step: its handle is on its row,
+  // which only a pending row carries.
+  if (handle !== undefined && handle === row.generationId) {
+    return saveStep(ctx, row, args);
+  }
   const own = handle?.startsWith(`${row.turnId}#`);
   // A pending turn row without a handle is one a stop took off its writer.
   const marked = row.status === "pending" && row.generationId === undefined;
   if (!own && !marked) {
-    return addMessagesHandler(ctx, args, undefined, "plain", row);
+    return addMessagesHandler(ctx, args, undefined, undefined, row);
   }
   const turn = await ctx.db.get("turns", row.turnId!);
-  if (!own && turn && turn.status !== "ended") {
-    return addMessagesHandler(ctx, args, undefined, "plain", row);
-  }
   // A missing turn's rows are refused: its thread is being deleted.
-  const stopped =
-    turn?.status === "ended" &&
-    (!own || handle === handleOf(turn._id, turn.attempt));
-  if (!stopped) throw new Error(REFUSED);
-  // A save into a reply a stop or delete ended while its generation ran
-  // ends that reply, by handle or by hand; after the reply ended, its saves
-  // return the row.
-  if (row.status !== "pending") return { messages: [publicMessage(row)] };
-  const reason = turn.outcome!.reason ?? "Stopped";
-  const hook = turn.outcome!.onSaveMessages;
-  const content = args.messages.filter((m) => m.status !== "pending");
-  // The writer's content is the reply, its unflushed tail included; without
-  // it, what the stream carried is (#531).
-  if (content.length === 0) {
-    await endOrphanedReply(ctx, row, reason);
-    return { messages: [] };
+  if (turn?.status !== "ended") {
+    if (!own && turn) {
+      return addMessagesHandler(ctx, args, undefined, undefined, row);
+    }
+    throw new Error(REFUSED);
   }
-  return addMessagesHandler(
-    ctx,
-    {
-      ...args,
-      createStream: undefined,
-      onSaveMessages: hook,
-      messages: content.map((m) => ({
-        ...m,
-        status: "failed" as const,
-        error: reason,
-      })),
-    },
-    undefined,
-    "plain",
-    row,
-  );
+  if (own && handle !== handleOf(turn._id, turn.attempt)) {
+    throw new Error(REFUSED);
+  }
+  // After the reply ended, its writer's saves return the row.
+  if (row.status !== "pending") return { messages: [publicMessage(row)] };
+  return writerEnded(ctx, turn, { args, row });
 }
 
 /**
- * The turn's replies a stop took off their writer end with the turn's
- * outcome, when their writer reports its end or its job returns.
+ * A stopped or deleted turn's writer reports its end: a save into its reply,
+ * by handle or by hand, its generation's failure, or its job's return. The
+ * replies the stop took off their writer end with the turn's outcome: with
+ * what the save carries, its unflushed tail included, else with what their
+ * stream carried (#531).
  */
-async function endStopped(ctx: MutationCtx, turn: Turn) {
-  for (const row of await pendingAt(ctx, turn)) {
-    if (row.turnId === turn._id && row.generationId === undefined) {
-      await endOrphanedReply(ctx, row, turn.outcome?.reason ?? "Stopped");
-    }
+async function writerEnded(
+  ctx: MutationCtx,
+  turn: Turn,
+  save?: { args: Args; row: Doc<"messages"> },
+): Promise<Saved> {
+  const { reason, onSaveMessages } = turn.outcome!;
+  const content = save?.args.messages.filter((m) => m.status !== "pending");
+  if (save && content!.length > 0) {
+    return addMessagesHandler(
+      ctx,
+      {
+        ...save.args,
+        createStream: undefined,
+        onSaveMessages,
+        messages: content!.map((m) => ({
+          ...m,
+          status: "failed" as const,
+          error: reason,
+        })),
+      },
+      undefined,
+      undefined,
+      save.row,
+    );
   }
+  const rows = save
+    ? [save.row]
+    : (await rowsOf(ctx, turn)).filter((r) => !r.generationId);
+  for (const row of rows) {
+    await endOrphanedReply(ctx, row, reason);
+  }
+  return { messages: [] };
 }
 
-export const endStoppedAt = internalMutation({
-  args: { handle: v.string(), threadId: v.id("threads") },
-  returns: v.null(),
-  handler: async (ctx, { handle, threadId }): Promise<null> => {
-    const turn = await turnOf(ctx, handle, threadId);
-    if (turn && turn !== "stale" && turn.status === "ended") {
-      await endStopped(ctx, turn);
-    }
-    return null;
+/**
+ * A turn generation's failure, reported with its handle: a retryable one a
+ * retry may answer, a final one the turn's answer. A stopped turn's writer
+ * ends with it.
+ */
+export async function generationFailed(
+  ctx: MutationCtx,
+  args: {
+    handle: string;
+    threadId: Id<"threads">;
+    failure: { kind: "retryable" | "final"; reason: string };
   },
-});
+) {
+  const turn = await turnOf(ctx, args.handle, args.threadId);
+  if (turn?.status === "ended") await writerEnded(ctx, turn);
+  else if (turn)
+    await ctx.db.patch("turns", turn._id, { failure: args.failure });
+}
+
+async function saveStep(
+  ctx: MutationCtx,
+  row: Doc<"messages">,
+  args: Args,
+): Promise<Saved> {
+  const stamp = { turnId: row.turnId!, step: row.step! };
+  const saved = await addMessagesHandler(ctx, args, undefined, stamp, row);
+  if (saved.messages.at(-1)?.status === "pending") {
+    const step = stamp.step + 1;
+    return { ...saved, resume: { step, stepKey: stepKey(stamp.turnId, step) } };
+  }
+  return saved;
+}
 
 type Replay = { step: number; messages: MessageDoc[] }[];
 
@@ -317,15 +332,7 @@ function callsAt(ctx: MutationCtx, turnId: Id<"turns">, step: number) {
     .query("records")
     .withIndex("turnId_step", (q) => q.eq("turnId", turnId).eq("step", step))
     .collect()
-    .then((records) =>
-      records.map(({ toolCallId, toolName, input, output, content }) => ({
-        toolCallId,
-        toolName,
-        input,
-        output,
-        content,
-      })),
-    );
+    .then((records) => records.map(({ content }) => ({ content })));
 }
 
 /**
@@ -335,24 +342,19 @@ function callsAt(ctx: MutationCtx, turnId: Id<"turns">, step: number) {
  * handle opens one generation at a time: a later one adopts its failed step
  * (a fallback), and is refused while it is open or after it answered.
  */
-async function begin(ctx: MutationCtx, args: Args): Promise<Saved> {
-  const turn = await turnOf(ctx, args.turn, args.threadId);
-  if (!turn || turn === "stale" || turn.status === "ended") {
-    throw new Error(REFUSED);
-  }
-  const at = turn.promptMessageId;
-  if (
-    (args.promptMessageId !== undefined && args.promptMessageId !== at) ||
-    args.messages.length !== 1
-  ) {
-    throw new Error(
-      "A turn's generation answers the turn's prompt: pass its promptMessageId and no new messages",
-    );
+async function begin(
+  ctx: MutationCtx,
+  args: Args,
+  turn: Turn,
+  at: Id<"messages">,
+  pending: Doc<"messages"> | null,
+): Promise<Saved> {
+  if (args.messages.length !== 1 || args.messages[0].status !== "pending") {
+    throw new Error("A turn's generation saves no new messages");
   }
   const handle = args.turn!;
   const atOrder = await rowsAt(ctx, turn);
-  // A turn's first generation has no rows yet.
-  const rows = turn.used === undefined ? [] : segmentOf(atOrder, turn);
+  const rows = segmentOf(atOrder, turn);
   await ctx.db.patch("turns", turn._id, {
     used: turn.attempt,
     failure: undefined,
@@ -364,112 +366,81 @@ async function begin(ctx: MutationCtx, args: Args): Promise<Saved> {
     replay: replayOf(rows, open),
   });
   const last = rows.at(-1);
-  const open =
-    rows.find((r) => r.status === "pending") ??
-    (last?.status === "failed" ? last : undefined);
+  const open = rows.find(
+    (r) => r.status === "pending" || (r === last && r.status === "failed"),
+  );
   if (turn.used === turn.attempt && open?.status !== "failed") {
     throw new Error(USED);
   }
-  if (last?.status === "success" && !open) {
-    return { messages: [], resume: { ...resume(last.step!), done: true } };
+  if (!open) {
+    if (last) {
+      return { messages: [], resume: { ...resume(last.step!), done: true } };
+    }
+    const step = 0;
+    const saved = await addMessagesHandler(
+      ctx,
+      { ...args, promptMessageId: at, generationId: handle },
+      undefined,
+      { turnId: turn._id, step },
+      pending,
+    );
+    return { ...saved, resume: { ...resume(step, step), calls: [] } };
   }
-  if (open) {
-    // The crashed or failed step: the same row, a new stream, nothing the old
-    // one carried, and what its mutation tools recorded. It continues after
-    // whatever was saved at the order since, so the reply is the order's last.
-    const newest = atOrder.at(-1);
-    const stepOrder =
-      newest && newest._id !== open._id ? newest.stepOrder + 1 : open.stepOrder;
-    const old =
-      open.streamId && (await ctx.db.get("streamingMessages", open.streamId));
-    if (old) {
-      await settleStream(ctx, old, { kind: "aborted", reason: RESTARTING });
-    }
-    const streamId =
-      args.createStream &&
-      (await createStream(ctx, {
-        ...args.createStream,
-        threadId: open.threadId,
-        userId: open.userId,
-        order: open.order,
-        stepOrder,
-        turnId: turn._id,
-      }));
-    if (args.failPendingSteps) {
-      await reportSavedMessages(
-        ctx,
-        args.onSaveMessages,
-        await restartPending(ctx, await pendingAt(ctx, turn), open._id),
-      );
-    }
-    const reopened = {
-      generationId: handle,
+  // The crashed or failed step: the same row, a new stream, nothing the old
+  // one carried, and what its mutation tools recorded. It continues after
+  // whatever was saved at the order since, so the reply is the order's last.
+  const newest = atOrder.at(-1)!;
+  const stepOrder =
+    newest._id !== open._id ? newest.stepOrder + 1 : open.stepOrder;
+  const old =
+    open.streamId && (await ctx.db.get("streamingMessages", open.streamId));
+  if (old) {
+    await settleStream(ctx, old, { kind: "aborted", reason: RESTARTING });
+  }
+  const streamId =
+    args.createStream &&
+    (await createStream(ctx, {
+      ...args.createStream,
+      threadId: open.threadId,
+      userId: open.userId,
+      order: open.order,
       stepOrder,
-      streamId: streamId || undefined,
-      ...(open.status === "failed"
-        ? {
-            status: "pending" as const,
-            error: undefined,
-            message: { role: "assistant" as const, content: [] },
-            text: undefined,
-            textLengths: undefined,
-            usage: undefined,
-            finishReason: undefined,
-            providerMetadata: undefined,
-            reasoning: undefined,
-            reasoningDetails: undefined,
-            sources: undefined,
-            warnings: undefined,
-          }
-        : {}),
-    };
-    await writeMessage(ctx, open, reopened);
-    return {
-      messages: [publicMessage({ ...open, ...reopened })],
-      ...(streamId ? { streamId } : {}),
-      resume: {
-        ...resume(open.step!, open.step),
-        calls: await callsAt(ctx, turn._id, open.step!),
-      },
-    };
-  }
-  const step = 0;
-  const saved = await addMessagesHandler(
-    ctx,
-    { ...args, promptMessageId: at, generationId: handle },
-    undefined,
-    { turnId: turn._id, step },
-  );
-  return { ...saved, resume: { ...resume(step, step), calls: [] } };
-}
-
-/**
- * Messages saved by hand with the turn's handle: they are the turn's, and an
- * answer to any earlier failure of its generation. They are not a step's
- * output, so a retry never replays them.
- */
-async function answer(ctx: MutationCtx, args: Args): Promise<Saved> {
-  const turn = await turnOf(ctx, args.turn, args.threadId);
-  if (!turn || turn === "stale" || turn.status === "ended") {
-    throw new Error(REFUSED);
-  }
-  const at = turn.promptMessageId;
-  if (args.promptMessageId !== undefined && args.promptMessageId !== at) {
-    throw new Error(
-      "A save with a turn's handle answers the turn's prompt: pass its promptMessageId or none",
+      turnId: turn._id,
+    }));
+  if (args.failPendingSteps) {
+    await reportSavedMessages(
+      ctx,
+      args.onSaveMessages,
+      await restartPending(ctx, await pendingAt(ctx, turn), open._id),
     );
   }
-  const saved = await addMessagesHandler(
-    ctx,
-    { ...args, promptMessageId: at },
-    undefined,
-    { turnId: turn._id },
-  );
-  await ctx.db.patch("turns", turn._id, {
-    failure: undefined,
-    handSaved: turn.attempt,
-  });
-  return saved;
+  const reopened = {
+    generationId: handle,
+    stepOrder,
+    streamId,
+    // A failed step's row is pending again; a pending one is already so.
+    status: "pending" as const,
+    error: undefined,
+    message: { role: "assistant" as const, content: [] },
+    text: undefined,
+    textLengths: undefined,
+    usage: undefined,
+    finishReason: undefined,
+    providerMetadata: undefined,
+    reasoning: undefined,
+    reasoningDetails: undefined,
+    sources: undefined,
+    warnings: undefined,
+  };
+  await writeMessage(ctx, open, reopened);
+  return {
+    messages: [publicMessage({ ...open, ...reopened })],
+    streamId,
+    resume: {
+      ...resume(open.step!, open.step),
+      calls: await callsAt(ctx, turn._id, open.step!),
+    },
+  };
 }
 
 /** A send with `generate`. Its turn becomes its prompt's answer. */
@@ -489,18 +460,10 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
   let prompt: Pick<Doc<"messages">, "_id" | "order" | "status">;
   if (rest.messages.length > 0) {
     // A new message is the prompt, at its own order.
-    saved = await addMessagesHandler(
-      ctx,
-      {
-        ...rest,
-        promptMessageId: undefined,
-        messages: rest.messages.map((m, i) =>
-          i === rest.messages.length - 1 ? { ...m, turnPrompt: true } : m,
-        ),
-      },
-      undefined,
-      "plain",
-    );
+    saved = await addMessagesHandler(ctx, {
+      ...rest,
+      promptMessageId: undefined,
+    });
     const last = saved.messages.at(-1)!;
     prompt = {
       _id: last._id as Id<"messages">,
@@ -517,28 +480,14 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
   }
   // A live turn at the prompt's order is replaced, its ending reported to the
   // sending call's hook. No live turn at another order is read.
-  const atOrder = await ctx.db
-    .query("turns")
-    .withIndex("threadId_status_order", (q) =>
-      q
-        .eq("threadId", rest.threadId)
-        .eq("status", "live")
-        .eq("order", prompt.order),
-    )
-    .collect();
-  for (const turn of atOrder) {
+  for (const turn of await openTurnsAt(ctx, rest.threadId, prompt.order)) {
     await endTurn(ctx, turn, "replaced", RESTARTING, {
       hook: rest.onSaveMessages,
     });
   }
-  // A retry reaches only a prompt's newest turn.
-  const failed = await ctx.db
-    .query("turns")
-    .withIndex("promptMessageId_status", (q) =>
-      q.eq("promptMessageId", prompt._id).eq("status", "ended"),
-    )
-    .collect();
-  for (const old of failed) {
+  // A retry reaches only a prompt's newest turn. The prompt's live turns
+  // ended above.
+  for (const old of await turnsAt(ctx, prompt._id)) {
     if (old.outcome?.kind === "failed") {
       await ctx.db.patch("turns", old._id, {
         outcome: { ...old.outcome, kind: "replaced" },
@@ -566,33 +515,33 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
 }
 
 /** The saves addMessages routes here, with what it already read. */
-export const save = internalMutation({
-  args: {
-    args: v.object(addMessagesArgs),
-    pending: v.optional(v.any()),
-  },
-  returns: v.any(),
-  handler: async (ctx, input): Promise<Saved> => {
-    const { args } = input;
-    const pending = (input.pending as Doc<"messages"> | undefined) ?? null;
-    if (args.generate !== undefined) {
-      if (args.turn !== undefined) {
-        throw new Error("A save starts a turn or answers one, not both");
-      }
-      return send(ctx, args);
+export async function save(
+  ctx: MutationCtx,
+  args: Args,
+  pending: Doc<"messages"> | null,
+): Promise<Saved> {
+  if (args.generate !== undefined) {
+    if (args.turn !== undefined) {
+      throw new Error("A save starts a turn or answers one, not both");
     }
-    // Its row is gone: a new answer to its prompt replaced the turn, or a
-    // delete took the row.
-    if (args.pendingMessageId !== undefined && !pending) {
-      throw new Error(REFUSED);
-    }
-    if (pending?.turnId) return writeTurnRow(ctx, pending, args);
-    if (args.messages.every((m) => m.status !== "pending")) {
-      return answer(ctx, args);
-    }
-    return begin(ctx, args);
-  },
-});
+    return send(ctx, args);
+  }
+  // Its row is gone: a new answer to its prompt replaced the turn, or a
+  // delete took the row.
+  if (args.pendingMessageId !== undefined && !pending) {
+    throw new Error(REFUSED);
+  }
+  if (pending?.turnId) return writeTurnRow(ctx, pending, args);
+  const turn = await turnOf(ctx, args.turn, args.threadId);
+  if (!turn || turn.status === "ended") throw new Error(REFUSED);
+  const at = turn.promptMessageId;
+  if (args.promptMessageId !== undefined && args.promptMessageId !== at) {
+    throw new Error(
+      "A save with a turn's handle answers the turn's prompt: pass its promptMessageId or none",
+    );
+  }
+  return begin(ctx, args, turn, at, pending);
+}
 
 async function newestTurn(
   ctx: MutationCtx,
@@ -600,17 +549,9 @@ async function newestTurn(
   promptMessageId?: Id<"messages">,
 ) {
   if (promptMessageId) {
-    const all = await ctx.db
-      .query("turns")
-      .withIndex("promptMessageId_status", (q) =>
-        q.eq("promptMessageId", promptMessageId),
-      )
-      .collect();
-    return (
-      all
-        .filter((turn) => turn.threadId === threadId)
-        .sort((a, b) => b._creationTime - a._creationTime)[0] ?? null
-    );
+    return (await turnsAt(ctx, promptMessageId))
+      .filter((turn) => turn.threadId === threadId)
+      .sort((a, b) => b._creationTime - a._creationTime)[0];
   }
   return ctx.db
     .query("turns")
@@ -624,136 +565,120 @@ async function newestTurn(
  * threw, or it crashed and never recorded its return. True when the turn's
  * job runs after it: scheduled again, or still running.
  */
-export const retry = internalMutation({
+export async function retry(
+  ctx: MutationCtx,
   args: {
-    threadId: v.id("threads"),
-    promptMessageId: v.optional(v.id("messages")),
-    onSaveMessages: v.optional(v.string()),
+    threadId: Id<"threads">;
+    promptMessageId?: Id<"messages">;
+    onSaveMessages?: string;
   },
-  returns: v.boolean(),
-  handler: async (ctx, args): Promise<boolean> => {
-    let turn = await newestTurn(ctx, args.threadId, args.promptMessageId);
-    if (!turn) return false;
-    if (turn.status === "live") {
-      const state = await jobState(ctx, turn.jobId);
-      if (state === "running") return true;
-      // A final failure is the turn's answer, whether or not its job returned.
-      if (state === "returned" || turn.failure?.kind === "final") {
-        await endReturned(ctx, turn);
-        turn = (await ctx.db.get("turns", turn._id))!;
-      }
+): Promise<boolean> {
+  let turn = await newestTurn(ctx, args.threadId, args.promptMessageId);
+  if (!turn) return false;
+  if (turn.status === "live") {
+    // A job that never recorded its return and has no row crashed: a job
+    // that returned recorded so before its row could expire. One that
+    // succeeded without recording (not a generateAction) returned.
+    const kind = (await ctx.db.system.get("_scheduled_functions", turn.jobId!))
+      ?.state.kind;
+    if (kind === "pending" || kind === "inProgress") return true;
+    // A final failure is the turn's answer, whether or not its job returned.
+    if (kind === "success" || turn.failure?.kind === "final") {
+      await endReturned(ctx, turn);
+      turn = (await ctx.db.get("turns", turn._id))!;
     }
-    if (turn.status === "ended" && turn.outcome?.kind !== "failed") {
-      return false;
-    }
-    if (turn.retries >= MAX_RETRIES) {
-      await endTurn(ctx, turn, "exhausted", turn.outcome?.reason ?? "Crashed", {
-        hook: args.onSaveMessages,
-      });
-      return false;
-    }
-    const attempt = turn.attempt + 1;
-    // The earlier attempt's writer, if it still runs, holds no row.
-    for (const row of await pendingAt(ctx, turn)) {
-      if (row.turnId === turn._id && row.generationId !== undefined) {
-        await writeMessage(ctx, row, { generationId: undefined });
-      }
-    }
-    const jobId = await schedule(ctx, turn, turn._id, attempt);
-    await ctx.db.patch("turns", turn._id, {
-      status: "live",
-      outcome: undefined,
-      retries: turn.retries + 1,
-      attempt,
-      jobId,
+  }
+  // A turn that ended other than failed has no job to retry.
+  if (turn.status !== "live" && turn.outcome?.kind !== "failed") {
+    return false;
+  }
+  if (turn.retries >= MAX_RETRIES) {
+    await endTurn(ctx, turn, "exhausted", turn.outcome?.reason ?? "Crashed", {
+      hook: args.onSaveMessages,
     });
-    return true;
-  },
-});
+    return false;
+  }
+  const attempt = turn.attempt + 1;
+  // The earlier attempt's writer, if it still runs, holds no row.
+  for (const row of await rowsOf(ctx, turn)) {
+    if (row.generationId !== undefined) {
+      await writeMessage(ctx, row, { generationId: undefined });
+    }
+  }
+  const jobId = await schedule(ctx, turn, turn._id, attempt);
+  await ctx.db.patch("turns", turn._id, {
+    status: "live",
+    outcome: undefined,
+    retries: turn.retries + 1,
+    attempt,
+    jobId,
+  });
+  return true;
+}
 
 /**
- * A stop by order (abortByOrder) stops the turns at that order, with a stream
- * or without one: a queued job, or a generateText.
+ * A stop: by order (abortByOrder) of the open turns there, with a stream or
+ * without one, like a queued job or a generateText; by stream (abort) of the
+ * stream's turn.
  */
-export const stop = internalMutation({
-  args: { threadId: v.id("threads"), order: v.number(), reason: v.string() },
-  returns: v.boolean(),
-  handler: async (ctx, args): Promise<boolean> => {
-    const turns = await ctx.db
-      .query("turns")
-      .withIndex("threadId_status_order", (q) =>
-        q
-          .eq("threadId", args.threadId)
-          .eq("status", "live")
-          .eq("order", args.order),
-      )
-      .collect();
-    for (const turn of turns) {
-      await endTurn(ctx, turn, "stopped", args.reason, { stop: true });
-    }
-    return turns.length > 0;
-  },
-});
-
-/** A stop of a turn's stream (abort or abortByOrder) stops the turn. */
-export const streamStopped = internalMutation({
-  args: { turnIds: v.array(v.id("turns")), reason: v.string() },
-  returns: v.null(),
-  handler: async (ctx, args): Promise<null> => {
-    for (const turnId of args.turnIds) {
-      const turn = await ctx.db.get("turns", turnId);
-      if (turn && turn.status !== "ended") {
-        await endTurn(ctx, turn, "stopped", args.reason, { stop: true });
-      }
-    }
-    return null;
-  },
-});
+export async function stop(
+  ctx: MutationCtx,
+  turns: (Turn | null)[],
+  reason: string,
+): Promise<boolean> {
+  const open = turns.filter(
+    (turn): turn is Turn => turn !== null && turn.status !== "ended",
+  );
+  for (const turn of open) {
+    await endTurn(ctx, turn, "stopped", reason, { stop: true });
+  }
+  return open.length > 0;
+}
 
 /**
- * A delete ends a turn when it took the turn's prompt or a pending row of
- * its reply, and a failed turn when it took its prompt. Older complete rows
- * leave it alone.
+ * A delete ends a turn when it took the turn's prompt (`prompted`) or a
+ * pending row of its reply, and a failed turn when it took its prompt. Older
+ * complete rows leave it alone. Each turn is read again, so one the delete
+ * ended already is left.
  */
-export const deleted = internalMutation({
-  args: {
-    touched: v.array(
-      v.object({
-        threadId: v.id("threads"),
-        turnId: v.id("turns"),
-        step: v.optional(v.number()),
-        pending: v.optional(v.boolean()),
-      }),
+export async function endTurnsDeleted(
+  ctx: MutationCtx,
+  rows: Doc<"messages">[],
+  prompted: Turn[],
+  onSaveMessages: string | undefined,
+) {
+  const touched: {
+    threadId: Id<"threads">;
+    turnId: Id<"turns">;
+    row?: Doc<"messages">;
+  }[] = [
+    ...rows.flatMap((row) =>
+      row.step !== undefined
+        ? [{ threadId: row.threadId, turnId: row.turnId!, row }]
+        : [],
     ),
-    onSaveMessages: v.optional(v.string()),
-  },
-  returns: v.null(),
-  handler: async (ctx, args): Promise<null> => {
-    const ending = new Set<Id<"turns">>();
-    for (const { threadId, turnId, step, pending } of args.touched) {
-      const turn = await getInScope(ctx, "turns", turnId, { threadId });
-      if (!turn || ending.has(turnId)) continue;
-      if (turn.status === "ended") {
-        // A failed turn whose prompt is gone can't be retried.
-        if (step === undefined && turn.outcome?.kind === "failed") {
-          ending.add(turnId);
-          await ctx.db.patch("turns", turnId, {
-            outcome: { ...turn.outcome, kind: "deleted" },
-          });
-        }
-        continue;
-      }
-      if (step === undefined || pending) {
-        ending.add(turnId);
-        await endTurn(ctx, turn, "deleted", "Message deleted", {
-          stop: true,
-          hook: args.onSaveMessages,
+    ...prompted.map((turn) => ({ threadId: turn.threadId, turnId: turn._id })),
+  ];
+  for (const { threadId, turnId, row } of touched) {
+    const turn = await getInScope(ctx, "turns", turnId, { threadId });
+    if (!turn) continue;
+    if (turn.status === "ended") {
+      // A failed turn whose prompt is gone can't be retried.
+      if (!row && turn.outcome?.kind === "failed") {
+        await ctx.db.patch("turns", turnId, {
+          outcome: { ...turn.outcome, kind: "deleted" },
         });
       }
+      continue;
     }
-    return null;
-  },
-});
+    if (!row || row.status === "pending") {
+      await endTurn(ctx, turn, "deleted", "Message deleted", {
+        stop: true,
+        hook: onSaveMessages,
+      });
+    }
+  }
+}
 
 /**
  * Thread deletion, before its messages: the thread's turns end and go, so no
@@ -774,10 +699,7 @@ export async function deleteTurnsOf(
   let rows = 0;
   let bytes = 0;
   for (const turn of turns) {
-    const job = turn.jobId
-      ? await ctx.db.system.get("_scheduled_functions", turn.jobId)
-      : null;
-    if (job?.state.kind === "pending") await ctx.scheduler.cancel(job._id);
+    await cancelQueued(ctx, turn.jobId);
     const records: Id<"records">[] = [];
     let all = true;
     for await (const record of ctx.db
@@ -820,12 +742,7 @@ export const runMutation = mutation({
   handler: async (ctx, args) => {
     const [turnPart, stepPart] = args.key.split(":");
     const turn = await turnOf(ctx, args.turn, args.threadId);
-    if (
-      !turn ||
-      turn === "stale" ||
-      turn.status === "ended" ||
-      turnPart !== turn._id
-    ) {
+    if (!turn || turn.status === "ended" || turnPart !== turn._id) {
       throw new Error(REFUSED);
     }
     const record = await ctx.db

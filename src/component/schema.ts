@@ -84,7 +84,7 @@ export const schema = defineSchema({
     turnPrompt: v.optional(v.literal(true)),
     // The prompt's answer: the turn that began at it last. A new one replaces
     // it, and the rows that turn wrote leave.
-    answer: v.optional(v.string()),
+    answer: v.optional(v.id("turns")),
   })
     // Allows finding successful visible messages in order
     // Also surface pending messages separately to e.g. stream
@@ -199,8 +199,6 @@ export const schema = defineSchema({
     jobId: v.optional(v.id("_scheduled_functions")),
     // The attempt whose handle opened a generation: one per attempt.
     used: v.optional(v.number()),
-    // The attempt whose handle saved messages by hand.
-    handSaved: v.optional(v.number()),
     // This attempt's generation failed: a retryable failure a retry may
     // answer, a final one is the turn's answer.
     failure: v.optional(
@@ -212,7 +210,7 @@ export const schema = defineSchema({
     outcome: v.optional(
       v.object({
         kind: v.string(),
-        reason: v.optional(v.string()),
+        reason: v.string(),
         // The ending call's hook, for a reply its writer ends later (a stop).
         onSaveMessages: v.optional(v.string()),
       }),

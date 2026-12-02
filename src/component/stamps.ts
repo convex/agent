@@ -1,84 +1,45 @@
 import type { Doc, Id } from "./_generated/dataModel.js";
-import type { MutationCtx } from "./_generated/server.js";
+import type { MutationCtx, QueryCtx } from "./_generated/server.js";
 import { getInScope } from "./streams.js";
 
-// The only durable code plain entry points load. It reads nothing for plain
-// data: a stamp is a field of a doc the caller already read, and the index
-// ranges it reads are empty without turns.
+// Turn reads the plain paths share. They read nothing for plain data: a stamp
+// is a field of a doc the caller already read, and the index ranges they read
+// are empty without turns.
+
+/** A turn row's turn, read in the row's thread. A missing turn reads as null. */
+export async function turnOfRow(ctx: QueryCtx, row: Doc<"messages">) {
+  return row.turnId
+    ? await getInScope(ctx, "turns", row.turnId, { threadId: row.threadId })
+    : null;
+}
 
 /**
  * A plain begin, delete or restart never ends, by position, a row of a
  * turn that is not over. A missing turn reads as over.
  */
-export async function heldFrom(
+export async function heldFrom(ctx: MutationCtx, row: Doc<"messages">) {
+  const turn = await turnOfRow(ctx, row);
+  return turn?.status !== "ended" ? turn : null;
+}
+
+/** The turns a message began as their prompt. */
+export async function turnsAt(ctx: QueryCtx, messageId: Id<"messages">) {
+  return await ctx.db
+    .query("turns")
+    .withIndex("promptMessageId_status", (q) =>
+      q.eq("promptMessageId", messageId),
+    )
+    .collect();
+}
+
+/** Cancels a turn's job if it is still queued. Returns the job. */
+export async function cancelQueued(
   ctx: MutationCtx,
-  row: Doc<"messages">,
-): Promise<Doc<"turns"> | null> {
-  if (!row.turnId) return null;
-  const turn = await getInScope(ctx, "turns", row.turnId, {
-    threadId: row.threadId,
-  });
-  return turn !== null && turn.status !== "ended" ? turn : null;
-}
-
-/**
- * The turns a delete may end, from what it read already: the turns of
- * the turn rows it deleted, and the turns whose prompt it deleted.
- */
-export function turnsTouchedBy(
-  deleted: Doc<"messages">[],
-  open: Doc<"turns">[],
+  jobId: Id<"_scheduled_functions"> | undefined,
 ) {
-  const ids = new Set(deleted.map((row) => row._id));
-  const touched: {
-    threadId: Id<"threads">;
-    turnId: Id<"turns">;
-    step?: number;
-    pending?: boolean;
-  }[] = [];
-  for (const row of deleted) {
-    if (row.turnId && row.step !== undefined) {
-      touched.push({
-        threadId: row.threadId,
-        turnId: row.turnId,
-        step: row.step,
-        pending: row.status === "pending",
-      });
-    }
-  }
-  for (const turn of open) {
-    if (ids.has(turn.promptMessageId)) {
-      touched.push({ threadId: turn.threadId, turnId: turn._id });
-    }
-  }
-  return touched;
-}
-
-/**
- * Where a turn row's ending is reported: the turn's hook, if it has one. And
- * the attempt whose generation had begun when it ended: a recovery after a
- * later attempt's begin, which reopens the row, skips it.
- */
-export async function endingOf(ctx: MutationCtx, row: Doc<"messages">) {
-  const turn = row.turnId
-    ? await getInScope(ctx, "turns", row.turnId, { threadId: row.threadId })
+  const job = jobId
+    ? await ctx.db.system.get("_scheduled_functions", jobId)
     : null;
-  return {
-    hook: turn
-      ? (turn.outcome?.onSaveMessages ?? turn.onSaveMessages)
-      : undefined,
-    begun: turn?.used,
-  };
-}
-
-/** A later attempt's generation began on the row's turn, and reopened it. */
-export async function reopenedSince(
-  ctx: MutationCtx,
-  row: Doc<"messages">,
-  begun: number,
-) {
-  const turn = row.turnId
-    ? await getInScope(ctx, "turns", row.turnId, { threadId: row.threadId })
-    : null;
-  return turn !== null && turn.used !== begun;
+  if (job?.state.kind === "pending") await ctx.scheduler.cancel(job._id);
+  return job;
 }
