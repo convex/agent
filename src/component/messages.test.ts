@@ -1,9 +1,14 @@
 /// <reference types="vite/client" />
 
-import { convexTest } from "convex-test";
-import type { FunctionArgs } from "convex/server";
-import { getConvexSize } from "convex/values";
-import { describe, expect, test, vi } from "vitest";
+import { convexTest, defineTestApp } from "convex-test";
+import {
+  createFunctionHandle,
+  defineSchema,
+  defineTable,
+  type FunctionArgs,
+} from "convex/server";
+import { getConvexSize, v, type GenericId } from "convex/values";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "./_generated/api.js";
 import type { Id } from "./_generated/dataModel.js";
 import { getMaxMessage } from "./messages.js";
@@ -15,8 +20,14 @@ import {
 } from "./streams.js";
 import schema from "./schema.js";
 import { initConvexTest, modules } from "./setup.test.js";
+import agentTest from "../test.js";
+import { vOnSaveMessagesArgs } from "../validators.js";
 
 describe("agent", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
   test("getMaxMessage works for threads", async () => {
     const t = initConvexTest();
     const thread = await t.mutation(api.threads.createThread, {
@@ -1126,6 +1137,8 @@ describe("agent", () => {
         i = end;
       }
     };
+    const reply = () =>
+      t.run((ctx) => ctx.db.get("messages", pending._id as Id<"messages">));
     const finalize = async (
       result: { status: "success" } | { status: "failed"; error: string },
     ) => {
@@ -1133,9 +1146,7 @@ describe("agent", () => {
         messageId: pending._id as Id<"messages">,
         result,
       });
-      return t.run((ctx) =>
-        ctx.db.get("messages", pending._id as Id<"messages">),
-      );
+      return reply();
     };
     const recoveredTexts = async () => {
       const { page } = await t.query(api.messages.listMessagesByThreadId, {
@@ -1146,7 +1157,7 @@ describe("agent", () => {
         .filter((m) => m.order === pending.order)
         .map((m) => m.text ?? "");
     };
-    return { streamIds, addText, finalize, recoveredTexts };
+    return { t, threadId, streamIds, addText, finalize, reply, recoveredTexts };
   }
 
   const fill = (count: number, size: number) =>
@@ -1180,18 +1191,22 @@ describe("agent", () => {
     {
       name: "one stream over the byte budget",
       streams: [fill(10, largeDelta)],
+      ranOut: true,
     },
     {
       name: "streams that fit alone but not together",
       streams: [fill(6, largeDelta), fill(6, largeDelta)],
+      ranOut: true,
     },
     {
       name: "a second stream after the first exhausted the budget",
       streams: [fill(10, largeDelta), fill(10, largeDelta)],
+      ranOut: true,
     },
     {
       name: "one stream over the document budget",
       streams: [fill(MAX_MATERIALIZATION_ROWS + 1, 1)],
+      ranOut: true,
     },
     {
       // convex-test does not enforce the 1 MiB document ceiling, so a write
@@ -1199,6 +1214,7 @@ describe("agent", () => {
       name: "a recovered message the store rejects",
       streams: [fill(4, 300_000)],
       transactionLimits: { bytesWritten: 1024 * 1024 },
+      ranOut: true,
     },
     {
       // Each message fits the write budget alone. The second write fails
@@ -1206,6 +1222,7 @@ describe("agent", () => {
       name: "a second recovered message the store rejects",
       streams: [fill(3, 300_000), fill(3, 300_000)],
       transactionLimits: { bytesWritten: 1024 * 1024 + 300_000 },
+      ranOut: true,
     },
     {
       name: "more streams than recovery will attempt",
@@ -1215,13 +1232,22 @@ describe("agent", () => {
     },
   ])(
     "fails explicitly without a partial write: $name",
-    async ({ streams, transactionLimits }) => {
-      const { streamIds, addText, finalize, recoveredTexts } =
+    async ({ streams, transactionLimits, ranOut }) => {
+      vi.useFakeTimers();
+      const errors = vi.spyOn(console, "error");
+      const { t, streamIds, addText, finalize, reply, recoveredTexts } =
         await pendingWithStreams(streams.length, transactionLimits ?? true);
       for (const [i, deltas] of streams.entries()) {
         await addText(streamIds[i]!, deltas);
       }
-      const finalized = await finalize({ status: "success" });
+      await finalize({ status: "success" });
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      if (ranOut) {
+        expect(String(errors.mock.calls)).toMatch(
+          /don't fit the \d+ bytes of reads, \d+ bytes of writes and \d+ documents left/,
+        );
+      }
+      const finalized = await reply();
       expect(finalized?.status).toBe("failed");
       expect(finalized?.error).toBe(
         "Failed to recover persisted assistant stream output",
@@ -1229,6 +1255,41 @@ describe("agent", () => {
       expect(await recoveredTexts()).toEqual([""]);
     },
   );
+
+  test("fails a deferred reply, keeping none of its text, when releasing its streams' files throws", async () => {
+    vi.useFakeTimers();
+    const { t, streamIds, addText, reply, recoveredTexts } =
+      await pendingWithStreams();
+    // Its stream holds a file whose refcount can't cover that hold, so the
+    // release after the save underflows.
+    const { fileId } = await t.mutation(api.files.addFile, {
+      storageId: "held-storage",
+      hash: "held-hash",
+      filename: "held.txt",
+    });
+    await t.run((ctx) =>
+      ctx.db.patch("streamingMessages", streamIds[0]!, {
+        fileRefs: [{ url: "https://files.example/held", fileId }],
+      }),
+    );
+    // 7.5 MB, after the 2.5 MB the mutation read first: more than this
+    // finalize can recover, less than a transaction of its own can.
+    await addText(streamIds[0]!, fill(15, 500_000));
+    const messageId = (await reply())!._id;
+    await t.run(async (ctx) => {
+      await ctx.db.query("streamDeltas").take(5);
+      await ctx.runMutation(api.messages.finalizeMessage, {
+        messageId,
+        result: { status: "success" },
+      });
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await reply()).toMatchObject({
+      status: "failed",
+      error: "Failed to recover persisted assistant stream output",
+    });
+    expect(await recoveredTexts()).toEqual([""]);
+  });
 
   test("finalizeMessage commits a failed pending message when stream recovery is malformed", async () => {
     const t = initConvexTest();
@@ -1471,6 +1532,427 @@ describe("agent", () => {
     ).resolves.toMatchObject({
       refcount: 0,
     });
+  });
+});
+
+describe("ending several streamed replies in one app mutation (issue #552)", () => {
+  afterEach(() => vi.useRealTimers());
+  const app = defineTestApp({
+    schema: defineSchema({
+      reports: defineTable({
+        messages: v.array(
+          v.object({
+            messageId: v.string(),
+            kind: v.string(),
+            status: v.string(),
+            text: v.number(),
+          }),
+        ),
+      }),
+      ballast: defineTable({ blob: v.string() }),
+    }),
+    components: { agent: agentTest },
+  });
+  const agent = app.components.agent;
+  const RECOVERY_FAILURE =
+    "Failed to recover persisted assistant stream output";
+  // Records each onSaveMessages call with the text its messages hold then.
+  const record = app.internalMutation({
+    args: vOnSaveMessagesArgs,
+    handler: async (ctx, { messages }) => {
+      const docs = await ctx.runQuery(agent.messages.getMessagesByIds, {
+        messageIds: messages.map((m) => m.messageId),
+      });
+      await ctx.db.insert("reports", {
+        messages: messages.map((m, i) => ({
+          messageId: m.messageId,
+          kind: m.kind,
+          status: m.status,
+          text: docs[i]?.text?.length ?? 0,
+        })),
+      });
+      return null;
+    },
+  });
+  const { internal: hooks, createTest } = app.defineModules({
+    hook: { record },
+  });
+
+  // Main fails at the third of six. Past that, each reply that doesn't fit
+  // must also leave room for the next one's ending.
+  async function pendingReplies(sizes = Array<number>(6).fill(3_000_000)) {
+    vi.useFakeTimers();
+    const t = createTest({ transactionLimits: true });
+    const thread = await t.mutation((ctx) =>
+      ctx.runMutation(agent.threads.createThread, {}),
+    );
+    const ids: string[] = [];
+    const streamIds: string[] = [];
+    for (const size of sizes) {
+      const { messages } = await t.mutation((ctx) =>
+        ctx.runMutation(agent.messages.addMessages, {
+          threadId: thread._id,
+          messages: [
+            { message: { role: "user", content: "Go." } },
+            { message: { role: "assistant", content: [] }, status: "pending" },
+          ],
+        }),
+      );
+      const reply = messages[1]!;
+      ids.push(reply._id);
+      const streamId = await t.mutation((ctx) =>
+        ctx.runMutation(agent.streams.create, {
+          threadId: thread._id,
+          order: reply.order,
+          stepOrder: reply.stepOrder,
+          format: "UIMessageChunk",
+        }),
+      );
+      streamIds.push(streamId);
+      // Steps of up to 500 KB, as one row holds at most 1 MiB.
+      for (let j = 0; j * 500_000 < size; j++) {
+        const step = Math.min(500_000, size - j * 500_000);
+        await t.mutation((ctx) =>
+          ctx.runMutation(agent.streams.addDelta, {
+            streamId,
+            start: j,
+            end: j + 1,
+            parts: [
+              { type: "start-step" },
+              { type: "text-start", id: `t${j}` },
+              { type: "text-delta", id: `t${j}`, delta: "x".repeat(step) },
+              { type: "text-end", id: `t${j}` },
+              { type: "finish-step" },
+            ],
+          }),
+        );
+      }
+    }
+    const endAll = (
+      result: { status: "success" } | { status: "failed"; error: string },
+      around: { writeFirst?: number; readAfter?: GenericId<"ballast"> } = {},
+    ) =>
+      t.mutation(async (ctx) => {
+        for (let i = 0; i < (around.writeFirst ?? 0); i++) {
+          await ctx.db.insert("ballast", { blob: "x".repeat(1_000_000) });
+        }
+        const onSaveMessages = await createFunctionHandle(hooks.hook.record);
+        for (const messageId of ids) {
+          await ctx.runMutation(agent.messages.finalizeMessage, {
+            messageId,
+            result,
+            onSaveMessages,
+          });
+        }
+        if (around.readAfter) await ctx.db.get("ballast", around.readAfter);
+      });
+    const statuses = async () =>
+      (
+        await t.query((ctx) =>
+          ctx.runQuery(agent.messages.getMessagesByIds, { messageIds: ids }),
+        )
+      ).map((m) => m?.status);
+    const replies = async () => {
+      const byOrder = new Map<
+        number,
+        [string | undefined, string | undefined, number][]
+      >();
+      let cursor: string | null = null;
+      for (;;) {
+        const { page, isDone, continueCursor } = await t.query((ctx) =>
+          ctx.runQuery(agent.messages.listMessagesByThreadId, {
+            threadId: thread._id,
+            order: "asc",
+            paginationOpts: { cursor, numItems: 100 },
+          }),
+        );
+        for (const m of page.filter((m) => m.message?.role === "assistant")) {
+          byOrder.set(m.order, [
+            ...(byOrder.get(m.order) ?? []),
+            [m.status, m.error, m.text?.length ?? 0],
+          ]);
+        }
+        if (isDone) return [...byOrder.values()];
+        cursor = continueCursor;
+      }
+    };
+    // Each onSaveMessages call that names the message, as [kind, status, text].
+    const reportsOf = async (messageId: string) =>
+      (await t.run((ctx) => ctx.db.query("reports").collect()))
+        .filter((r) => r.messages.some((m) => m.messageId === messageId))
+        .map((r) => r.messages.map((m) => [m.kind, m.status, m.text]));
+    return {
+      t,
+      threadId: thread._id,
+      ids,
+      streamIds,
+      endAll,
+      statuses,
+      replies,
+      reportsOf,
+    };
+  }
+
+  test("ends every reply failed with all the text it streamed", async () => {
+    const { t, ids, endAll, replies } = await pendingReplies();
+    await endAll({ status: "failed", error: "Ended." });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await replies()).toEqual(
+      ids.map(() => Array(6).fill(["failed", "Ended.", 500_000])),
+    );
+  });
+
+  const allSucceeded = (ids: string[]) =>
+    ids.map(() => Array(6).fill(["success", undefined, 500_000]));
+
+  test("ends every successful reply a success, with its text after", async () => {
+    const { t, ids, endAll, statuses, replies } = await pendingReplies();
+    await endAll({ status: "success" });
+    expect(await statuses()).toEqual(ids.map(() => "success"));
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await replies()).toEqual(allSucceeded(ids));
+  });
+
+  test("keeps a successful reply a success when a new prompt restarts the thread before its text lands", async () => {
+    const { t, threadId, ids, endAll, replies } = await pendingReplies();
+    await endAll({ status: "success" });
+    await t.mutation((ctx) =>
+      ctx.runMutation(agent.messages.addMessages, {
+        threadId,
+        messages: [{ message: { role: "user", content: "Next." } }],
+        failPendingSteps: true,
+      }),
+    );
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await replies()).toEqual(allSucceeded(ids));
+  });
+
+  test("refuses a late save into a successful reply before its text lands", async () => {
+    const { t, threadId, ids, endAll, replies } = await pendingReplies();
+    await endAll({ status: "success" });
+    for (const pendingMessageId of ids) {
+      await expect(
+        t.mutation((ctx) =>
+          ctx.runMutation(agent.messages.addMessages, {
+            threadId,
+            pendingMessageId,
+            messages: [{ message: { role: "assistant", content: "Late." } }],
+          }),
+        ),
+      ).rejects.toThrow(/can't be filled/);
+    }
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await replies()).toEqual(allSucceeded(ids));
+  });
+
+  // onSaveMessages hears each reply's ending once, with whatever text it has.
+  // Main and the two replies that fit report as they end; the four deferred
+  // ones (ids 2 to 5) report from the transaction that writes their text.
+  test.each([
+    { status: "success" as const, error: undefined },
+    { status: "failed" as const, error: "Ended." },
+  ])("reports every $status reply once, with its text", async (ending) => {
+    const { t, ids, endAll, reportsOf } = await pendingReplies();
+    await endAll(
+      ending.status === "success"
+        ? { status: "success" }
+        : { status: "failed", error: ending.error! },
+    );
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    for (const id of ids) {
+      expect(await reportsOf(id)).toEqual([
+        [
+          ["update", ending.status, 500_000],
+          ...Array(5).fill(["insert", ending.status, 500_000]),
+        ],
+      ]);
+    }
+  });
+
+  test("fails a reply, and reports it once, when its stream is gone before the text lands", async () => {
+    const { t, ids, streamIds, endAll, reportsOf, replies } =
+      await pendingReplies();
+    await endAll({ status: "success" });
+    for (const streamId of streamIds.slice(2)) {
+      await t.mutation((ctx) =>
+        ctx.runMutation(agent.streams.deleteStreamSync, { streamId }),
+      );
+    }
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    for (const id of ids.slice(2)) {
+      expect(await reportsOf(id)).toEqual([[["update", "failed", 0]]]);
+    }
+    expect((await replies()).slice(2)).toEqual(
+      ids.slice(2).map(() => [["failed", RECOVERY_FAILURE, 0]]),
+    );
+  });
+
+  test.each([
+    { ending: { status: "success" as const }, error: RECOVERY_FAILURE },
+    { ending: { status: "failed" as const, error: "Ended." }, error: "Ended." },
+  ])(
+    "fails a $ending.status reply, and reports it once, when its stream outgrows recovery before the text lands",
+    async ({ ending, error }) => {
+      const { t, ids, streamIds, endAll, reportsOf, replies } =
+        await pendingReplies();
+      await endAll(ending);
+      // 17 steps of 500 KB are more than a transaction can recover.
+      for (let j = 6; j < 17; j++) {
+        await t.mutation((ctx) =>
+          ctx.runMutation(agent.streams.addDelta, {
+            streamId: streamIds[5]!,
+            start: j,
+            end: j + 1,
+            parts: [
+              { type: "start-step" },
+              { type: "text-start", id: `t${j}` },
+              { type: "text-delta", id: `t${j}`, delta: "x".repeat(500_000) },
+              { type: "text-end", id: `t${j}` },
+              { type: "finish-step" },
+            ],
+          }),
+        );
+      }
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      expect(await reportsOf(ids[5]!)).toEqual([[["update", "failed", 0]]]);
+      expect((await replies())[5]).toEqual([["failed", error, 0]]);
+    },
+  );
+
+  test("fails a reply, reports it once, and writes none of its text, when saving its text throws", async () => {
+    const { t, ids, streamIds, endAll, reportsOf, replies } =
+      await pendingReplies();
+    const { fileId } = await t.mutation((ctx) =>
+      ctx.runMutation(agent.files.addFile, {
+        storageId: "gone-storage",
+        hash: "gone-hash",
+        filename: "gone.txt",
+      }),
+    );
+    // A last step that refers to a file, after six steps the save writes first.
+    await t.mutation((ctx) =>
+      ctx.runMutation(agent.streams.addDelta, {
+        streamId: streamIds[5]!,
+        start: 6,
+        end: 7,
+        parts: [
+          { type: "start-step" },
+          {
+            type: "file",
+            url: "https://files.example/gone",
+            mediaType: "text/plain",
+          },
+          { type: "finish-step" },
+        ],
+        fileRefs: [{ url: "https://files.example/gone", fileId }],
+      }),
+    );
+    await endAll({ status: "success" });
+    await t.mutation((ctx) =>
+      ctx.runMutation(agent.files.deleteFiles, {
+        fileIds: [fileId],
+        force: true,
+      }),
+    );
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await reportsOf(ids[5]!)).toEqual([[["update", "failed", 0]]]);
+    expect((await replies())[5]).toEqual([["failed", RECOVERY_FAILURE, 0]]);
+  });
+
+  const steps = (n: number) => Array(n).fill(["success", undefined, 500_000]);
+
+  test("keeps the app mutation within its reads when its first reply's text nearly fills a transaction", async () => {
+    // 8 MB, recovered and saved, would leave the mutation less than 1 MB.
+    const { t, ids, endAll, replies, reportsOf } = await pendingReplies([
+      8_000_000, 3_000_000, 3_000_000,
+    ]);
+    const ballast = await t.run((ctx) =>
+      ctx.db.insert("ballast", { blob: "x".repeat(1_000_000) }),
+    );
+    await endAll({ status: "success" }, { readAfter: ballast });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await replies()).toEqual([
+      [["failed", RECOVERY_FAILURE, 0]],
+      steps(6),
+      steps(6),
+    ]);
+    for (const id of ids) {
+      expect((await reportsOf(id)).length).toBe(1);
+    }
+  });
+
+  test("recovers a reply after a mutation that wrote most of what a transaction can", async () => {
+    const { t, ids, endAll, replies, reportsOf } = await pendingReplies([
+      3_000_000,
+    ]);
+    await endAll({ status: "success" }, { writeFirst: 14 });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await replies()).toEqual([steps(6)]);
+    expect((await reportsOf(ids[0]!))[0]?.[0]).toEqual([
+      "update",
+      "success",
+      500_000,
+    ]);
+  });
+
+  const endAlone = (
+    t: Awaited<ReturnType<typeof pendingReplies>>["t"],
+    messageId: string,
+  ) =>
+    t.action(async (ctx) =>
+      ctx.runMutation(agent.messages.finalizeMessage, {
+        messageId,
+        result: { status: "success" },
+        onSaveMessages: await createFunctionHandle(hooks.hook.record),
+      }),
+    );
+
+  test("recovers a reply ended in a transaction of its own whose text fits one", async () => {
+    const { t, ids, replies, reportsOf } = await pendingReplies([7_500_000]);
+    await endAlone(t, ids[0]!);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await replies()).toEqual([steps(15)]);
+    expect(await reportsOf(ids[0]!)).toEqual([
+      [
+        ["update", "success", 500_000],
+        ...Array(14).fill(["insert", "success", 500_000]),
+      ],
+    ]);
+  });
+
+  test("fails a reply ended in a transaction of its own whose text leaves its save no room to read it back", async () => {
+    // Just under half a transaction's reads: read once to recover and again
+    // by the save, it passes the limit.
+    const { t, ids, replies, reportsOf } = await pendingReplies([8_383_500]);
+    await endAlone(t, ids[0]!);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await replies()).toEqual([[["failed", RECOVERY_FAILURE, 0]]]);
+    expect(await reportsOf(ids[0]!)).toEqual([[["update", "failed", 0]]]);
+  });
+
+  test("reports nothing for a reply deleted before its text lands", async () => {
+    const { t, ids, endAll, reportsOf } = await pendingReplies();
+    await endAll({ status: "success" });
+    await t.mutation((ctx) =>
+      ctx.runMutation(agent.messages.deleteByIds, { messageIds: [ids[5]!] }),
+    );
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await reportsOf(ids[5]!)).toEqual([]);
+  });
+
+  test("leaves the report to a late save that fills a failed reply before its text lands", async () => {
+    const { t, threadId, ids, endAll, reportsOf } = await pendingReplies();
+    await endAll({ status: "failed", error: "Ended." });
+    await t.mutation(async (ctx) =>
+      ctx.runMutation(agent.messages.addMessages, {
+        threadId,
+        pendingMessageId: ids[5]!,
+        messages: [{ message: { role: "assistant", content: "Late." } }],
+        onSaveMessages: await createFunctionHandle(hooks.hook.record),
+      }),
+    );
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await reportsOf(ids[5]!)).toEqual([[["update", "failed", 5]]]);
   });
 });
 

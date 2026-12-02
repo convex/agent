@@ -5,7 +5,7 @@ import {
   type FunctionHandle,
   type WithoutSystemFields,
 } from "convex/server";
-import { ConvexError, type ObjectType } from "convex/values";
+import { ConvexError, type Infer, type ObjectType } from "convex/values";
 import {
   DEFAULT_MESSAGE_RANGE,
   DEFAULT_RECENT_MESSAGES,
@@ -320,6 +320,8 @@ async function addMessagesHandler(
   args: ObjectType<typeof addMessagesArgs>,
   // For a caller that already read the prompt and its order's last step.
   prompt?: { message: Doc<"messages">; lastStepOrder: number },
+  // The ended reply _recoverInto fills, under the ending it already has.
+  recovering?: Id<"messages">,
 ) {
   const threadId = args.threadId;
   const thread = await ctx.db.get("threads", threadId);
@@ -484,7 +486,10 @@ async function addMessagesHandler(
         threadId,
       });
       assert(pendingMessage, `Pending msg ${pendingMessageId} not found`);
-      if (pendingMessage.status === "success") {
+      if (
+        pendingMessage.status === "success" &&
+        pendingMessage._id !== recovering
+      ) {
         throw new ConvexError(
           `Message ${pendingMessageId} can't be filled: its status is "success", not "pending"`,
         );
@@ -713,13 +718,15 @@ function orderedMessagesStream(
   );
 }
 
+const vEnding = v.union(
+  v.object({ status: v.literal("success") }),
+  v.object({ status: v.literal("failed"), error: v.string() }),
+);
+
 export const finalizeMessage = mutation({
   args: {
     messageId: v.id("messages"),
-    result: v.union(
-      v.object({ status: v.literal("success") }),
-      v.object({ status: v.literal("failed"), error: v.string() }),
-    ),
+    result: vEnding,
     onSaveMessages: vOnSaveMessages,
   },
   returns: v.null(),
@@ -734,79 +741,214 @@ export const finalizeMessage = mutation({
       );
       return;
     }
+    if (message.message?.content.length) {
+      await endReply(ctx, message, result, onSaveMessages);
+      return;
+    }
     // See if we can add any in-progress data
-    if (!message.message?.content.length) {
-      const { messages, materializationFailures, streamsToRelease } =
-        await getStreamingMessagesWithMetadata(ctx, message, result);
-      if (materializationFailures.length > 0) {
-        console.error(
-          "Failed to materialize persisted assistant streams",
-          materializationFailures,
-        );
-        await markPendingMessageFailed(
-          ctx,
-          message,
-          result.status === "failed" ? result.error : STREAM_RECOVERY_FAILURE,
-          onSaveMessages,
-        );
-        return;
-      }
-      if (messages.length > 0) {
-        // Nested so an oversized recovered message rolls back on its own and
-        // the pending message is marked failed instead of stuck.
-        let recovered;
-        try {
-          ({ messages: recovered } = await ctx.runMutation(
-            api.messages.addMessages,
-            {
-              messages,
-              threadId: message.threadId,
-              agentName: message.agentName,
-              failPendingSteps: false,
-              pendingMessageId: messageId,
-              userId: message.userId,
-              embeddings: undefined,
-            },
-          ));
-        } catch (error) {
-          console.error("Failed to persist recovered assistant streams", error);
-          await markPendingMessageFailed(
-            ctx,
-            message,
-            result.status === "failed" ? result.error : STREAM_RECOVERY_FAILURE,
-            onSaveMessages,
-          );
-          return;
-        }
-        await releaseStreamFileOwnershipByIds(ctx, streamsToRelease);
-        // Reported here, not by the nested save, so a report that can't be
-        // scheduled fails the finalize instead of reading as failed recovery.
-        await reportSavedMessages(
-          ctx,
-          onSaveMessages,
-          recovered.map((doc) => ({
-            kind: doc._id === messageId ? "update" : "insert",
-            doc,
-          })),
-        );
-        return;
-      }
-    }
-    if (result.status === "failed") {
-      await markPendingMessageFailed(
-        ctx,
-        message,
-        result.error,
+    const { messages, materializationFailures, streamsToRelease, deferred } =
+      await getStreamingMessagesWithMetadata(ctx, message, result);
+    if (deferred) {
+      // Reported once, with its text, by the transaction that writes it.
+      await endReply(ctx, message, result, undefined);
+      await recoverLater(ctx, {
+        messageId,
+        streamIds: deferred,
+        result,
         onSaveMessages,
-      );
-    } else {
-      await ctx.db.patch("messages", messageId, { status: "success" });
-      await reportSavedMessages(ctx, onSaveMessages, [
-        { kind: "update", doc: { ...message, status: "success" } },
-      ]);
+      });
+      return;
     }
+    const unrecovered = {
+      status: "failed" as const,
+      error:
+        result.status === "failed" ? result.error : STREAM_RECOVERY_FAILURE,
+    };
+    if (materializationFailures.length > 0) {
+      console.error(
+        "Failed to materialize persisted assistant streams",
+        materializationFailures,
+      );
+      await endReply(ctx, message, unrecovered, onSaveMessages);
+      return;
+    }
+    if (messages.length === 0) {
+      await endReply(ctx, message, result, onSaveMessages);
+      return;
+    }
+    // Nested so an oversized recovered message rolls back on its own and
+    // the pending message is marked failed instead of stuck.
+    let saved;
+    try {
+      ({ messages: saved } = await ctx.runMutation(api.messages.addMessages, {
+        messages,
+        threadId: message.threadId,
+        agentName: message.agentName,
+        failPendingSteps: false,
+        pendingMessageId: messageId,
+        userId: message.userId,
+        embeddings: undefined,
+      }));
+    } catch (error) {
+      console.error("Failed to persist recovered assistant streams", error);
+      await endReply(ctx, message, unrecovered, onSaveMessages);
+      return;
+    }
+    // Reported here, not by the nested save, so a report that can't be
+    // scheduled fails the finalize instead of reading as failed recovery.
+    await settleRecovered(
+      ctx,
+      messageId,
+      streamsToRelease,
+      saved,
+      onSaveMessages,
+    );
   },
 });
+
+/**
+ * Writes the streamed text of a reply whose ending the caller already wrote,
+ * in a transaction of its own, so the caller reads none of its delta log.
+ */
+export async function recoverLater(
+  ctx: MutationCtx,
+  args: {
+    messageId: Id<"messages">;
+    streamIds: Id<"streamingMessages">[];
+    result: Infer<typeof vEnding>;
+    onSaveMessages: string | undefined;
+  },
+) {
+  await ctx.scheduler.runAfter(0, internal.messages._recoverInto, args);
+}
+
+/**
+ * Fills an ended reply with what its streams carried, under the ending it was
+ * given, and reports it once. A reply that is gone, or that already has
+ * content and so was reported, is left alone. If any part of the recovery
+ * fails, none of it is kept: the reply ends failed, as finalizeMessage ends
+ * one it can't recover, and is reported once as that.
+ */
+export const _recoverInto = internalMutation({
+  args: {
+    messageId: v.id("messages"),
+    streamIds: v.array(v.id("streamingMessages")),
+    result: vEnding,
+    onSaveMessages: vOnSaveMessages,
+  },
+  returns: v.null(),
+  handler: async (ctx, { messageId, streamIds, result, onSaveMessages }) => {
+    const reply = await ctx.db.get("messages", messageId);
+    if (!reply || reply.message?.content.length) return null;
+    let saved: SavedMessage["doc"][];
+    try {
+      const { messages, materializationFailures, streamsToRelease } =
+        await getStreamingMessagesWithMetadata(ctx, reply, result, streamIds);
+      if (materializationFailures.length > 0) {
+        throw new Error(
+          `Failed to materialize persisted assistant streams: ${materializationFailures
+            .map(({ streamId, reason }) => `${streamId}: ${reason}`)
+            .join("; ")}`,
+        );
+      }
+      // Nested so a save that throws, like one over the document size limit,
+      // rolls back with its file releases.
+      saved =
+        messages.length > 0
+          ? (
+              await ctx.runMutation(internal.messages._fillRecovered, {
+                messageId,
+                messages,
+                streamsToRelease,
+              })
+            ).messages
+          : [reply];
+    } catch (error) {
+      console.error("Failed to recover persisted assistant streams", error);
+      await markPendingMessageFailed(
+        ctx,
+        reply,
+        result.status === "failed" ? result.error : STREAM_RECOVERY_FAILURE,
+        onSaveMessages,
+      );
+      return null;
+    }
+    // Outside the catch: a report that can't be scheduled fails this whole
+    // mutation, so the reply keeps the ending its finalize wrote.
+    await reportSavedMessages(
+      ctx,
+      onSaveMessages,
+      saved.map((doc) => ({
+        kind: doc._id === messageId ? "update" : "insert",
+        doc,
+      })),
+    );
+    return null;
+  },
+});
+
+export const _fillRecovered = internalMutation({
+  args: {
+    messageId: v.id("messages"),
+    messages: v.array(vMessageWithMetadataInternal),
+    streamsToRelease: v.array(v.id("streamingMessages")),
+  },
+  returns: v.object({ messages: v.array(vMessageDoc) }),
+  handler: async (ctx, { messageId, messages, streamsToRelease }) => {
+    const reply = await ctx.db.get("messages", messageId);
+    assert(reply, `Message ${messageId} not found`);
+    const saved = await addMessagesHandler(
+      ctx,
+      {
+        messages,
+        threadId: reply.threadId,
+        agentName: reply.agentName,
+        failPendingSteps: false,
+        pendingMessageId: messageId,
+        userId: reply.userId,
+      },
+      undefined,
+      messageId,
+    );
+    await releaseStreamFileOwnershipByIds(ctx, streamsToRelease);
+    return saved;
+  },
+});
+
+async function settleRecovered(
+  ctx: MutationCtx,
+  messageId: Id<"messages">,
+  streamsToRelease: Id<"streamingMessages">[],
+  saved: SavedMessage["doc"][],
+  onSaveMessages: string | undefined,
+) {
+  await releaseStreamFileOwnershipByIds(ctx, streamsToRelease);
+  await reportSavedMessages(
+    ctx,
+    onSaveMessages,
+    saved.map((doc) => ({
+      kind: doc._id === messageId ? "update" : "insert",
+      doc,
+    })),
+  );
+}
+
+/** Ends a pending reply as it is. A failed one keeps its own error. */
+async function endReply(
+  ctx: MutationCtx,
+  message: Doc<"messages">,
+  result: Infer<typeof vEnding>,
+  onSaveMessages: string | undefined,
+) {
+  if (result.status === "failed") {
+    await markPendingMessageFailed(ctx, message, result.error, onSaveMessages);
+  } else {
+    await ctx.db.patch("messages", message._id, { status: "success" });
+    await reportSavedMessages(ctx, onSaveMessages, [
+      { kind: "update", doc: { ...message, status: "success" } },
+    ]);
+  }
+}
 
 export const updateMessage = mutation({
   args: {
