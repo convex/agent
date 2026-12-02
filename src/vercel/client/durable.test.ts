@@ -2236,3 +2236,75 @@ test("a custom start() continuation: a crash after its first step's mutation too
     orders: (await s.orders()).map((o) => o.item).sort(),
   }).toEqual({ retried: true, secondModelCalls: 1, orders: ["book", "pen"] });
 });
+
+test("calls approved one at a time with generate keep their request's step, and a later step's call reusing an id runs", async () => {
+  const seen: [string, string | undefined][] = [];
+  const keyed = (needsApproval: boolean) =>
+    createTool({
+      inputSchema: z.object({ item: z.string() }),
+      needsApproval,
+      mutation: async (ctx, { item }): Promise<string> => {
+        const generation = (ctx as { [GENERATION]?: GenerationState })[
+          GENERATION
+        ];
+        seen.push([item, generation?.stepKey]);
+        return ctx.runMutation(placeRef, { item });
+      },
+    });
+  const own = { approvedPlace: keyed(true), place: keyed(false) };
+  const attempt = (model: MockModel) => async (ctx: ActionCtx, ids: Ids) => {
+    const r = await chat.streamText(
+      ctx,
+      { threadId: ids.threadId },
+      {
+        promptMessageId: ids.promptMessageId,
+        turn: ids.turn,
+        tools: own,
+        model,
+      },
+    );
+    await r.consumeStream();
+  };
+  job.push(
+    attempt(
+      scripted(
+        toolStep([
+          { id: "a1", tool: "approvedPlace", input: { item: "book" } },
+          { id: "a2", tool: "approvedPlace", input: { item: "pen" } },
+        ]),
+      ),
+    ),
+    attempt(
+      scripted(
+        toolStep([{ id: "a1", tool: "place", input: { item: "cup" } }]),
+        "Done.",
+      ),
+    ),
+  );
+  const s = await sent(custom);
+  await s.drain();
+  for (const approvalId of approvalsOf(await s.docs())) {
+    await s.t.mutation((ctx) =>
+      chat.approveToolCall(ctx, {
+        threadId: s.ids.threadId,
+        approvalId,
+        generate: custom,
+      }),
+    );
+  }
+  await s.drain();
+  const [book, pen, cup] = seen;
+  expect({
+    items: seen.map(([item]) => item),
+    keyed: book?.[1] !== undefined,
+    sameStep: book?.[1] === pen?.[1],
+    laterStep: cup?.[1] !== book?.[1],
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    items: ["book", "pen", "cup"],
+    keyed: true,
+    sameStep: true,
+    laterStep: true,
+    last: ["assistant", "success", "Done."],
+  });
+});

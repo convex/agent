@@ -855,10 +855,13 @@ export async function respond(
       )
       .map((p) => p.toolCallId),
   ]);
-  // Every call the step left open has its decision or its output.
-  const allAnswered = parts
-    .filter((p) => p.type === "tool-call" && !p.providerExecuted)
-    .every((p) => settled.has(p.toolCallId));
+  // Every call the step left open has its decision or its output, and every
+  // approval it asked for has its decision, a provider-executed call's too.
+  const allAnswered = parts.every((p) =>
+    p.type === "tool-call" && !p.providerExecuted
+      ? settled.has(p.toolCallId)
+      : p.type !== "tool-approval-request" || decided.has(p.approvalId),
+  );
   const continuation = args.generate
     ? { action: args.generate, onSaveMessages: args.onSaveMessages }
     : turn?.continuation;

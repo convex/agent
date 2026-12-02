@@ -1454,9 +1454,7 @@ export class Agent<
       agentName: this.options.name,
       decisions: args.decisions,
       onSaveMessages: await this.onSaveMessagesHandle(),
-      ...(args.generate
-        ? { generate: await createFunctionHandle(args.generate) }
-        : {}),
+      generate: await jobHandle(args.generate),
     });
   }
 
@@ -1537,7 +1535,7 @@ export class Agent<
         },
       ],
       onSaveMessages: await this.onSaveMessagesHandle(),
-      generate: generate && (await createFunctionHandle(generate)),
+      generate: await jobHandle(generate),
     });
   }
 

@@ -172,22 +172,8 @@ the stream and by `result.text`, which rejects. To fall back on a failure, read
 `result.text` (or `consumeStream` with an `onError`) rather than wrapping the
 `streamText` call alone in `try`/`catch`.
 
-### Answering by hand
-
-A message the job saves itself counts for the turn only when it's saved with the
-handle:
-
-```ts
-await agent.saveMessage(ctx, {
-  threadId,
-  message: { role: "assistant", content: "Sorry, try again later." },
-  turn,
-});
-```
-
-Saved with the handle after the generation failed, it answers the turn, so a
-retry won't run it again. Saved before the failure, or without the handle, it
-doesn't. A message saved this way is never replayed as model output.
+A message the job saves itself with `saveMessage` is plain: it doesn't answer
+the turn, and a retry runs the job again, saving it again.
 
 ## Approvals
 
@@ -211,6 +197,10 @@ continuation crashes and is retried, or if the app answers the decision with a
 plain generation instead. A turn whose decisions carried no `generate` ends, and
 you continue it as you would without durability. With `generate`, a decision on
 a stopped turn's request throws.
+
+A plain (not durable) step with several approvals has no turn to remember
+`generate`: pass it with the step's last decision. A waiting durable turn
+continues if any of its decisions carried it.
 
 A step that ends with a client tool's call (a tool with no `execute`), like an
 answer tool with `stopWhen: hasToolCall`, answers the turn. `addToolOutput` with
