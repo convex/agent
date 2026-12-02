@@ -950,16 +950,21 @@ function allAnswered(stepRows: Doc<"messages">[]) {
 }
 
 /**
- * The rows of a request's step when no turn waits on it: the request and the
- * tool rows saved after it at its order (its executed tools' results, then
- * decisions and outputs), up to the next step's row.
+ * The rows of a request's step when no turn waits on it: the request and
+ * every tool row saved after it at its order (its executed tools' results,
+ * then decisions and outputs). It doesn't stop at a later assistant row:
+ * addMessagesHandler saves a decision after the order's last row, so a reply
+ * another turn or a plain generation wrote at the order first (a regenerate
+ * at the prompt, a continuation of earlier decisions) sits between the
+ * request and the decision. allAnswered reads only the request's calls, so
+ * other steps' tool rows change nothing.
  */
 async function requestStepRows(ctx: MutationCtx, request: Doc<"messages">) {
-  const rows = (await rowsAt(ctx, request)).filter(
-    (r) => r._id === request._id || r.stepOrder > request.stepOrder,
+  return (await rowsAt(ctx, request)).filter(
+    (r) =>
+      r._id === request._id ||
+      (r.stepOrder > request.stepOrder && r.message?.role === "tool"),
   );
-  const next = rows.findIndex((r, i) => i > 0 && r.message?.role !== "tool");
-  return next === -1 ? rows : rows.slice(0, next);
 }
 
 /**

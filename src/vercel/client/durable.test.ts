@@ -2102,3 +2102,33 @@ test("two client tool calls answered one at a time with generate: the last outpu
     last: ["assistant", "success", "Placed."],
   });
 });
+
+test("a decision with generate on a request a regenerate at the prompt replaced starts the turn, though the new reply sits between them", async () => {
+  const s = await waiting();
+  await s.t.mutation((ctx) =>
+    chat.saveMessages(ctx, {
+      threadId: s.ids.threadId,
+      promptMessageId: s.ids.promptMessageId,
+      messages: [],
+      generate: respond,
+    }),
+  );
+  steps.push(answer("Regenerated."));
+  await s.drain();
+  await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId: s.approvalId,
+      generate: respond,
+    }),
+  );
+  steps.push(answer("Placed."));
+  await s.drain();
+  expect({
+    orders: (await s.orders()).map((o) => o.item),
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    orders: ["book"],
+    last: ["assistant", "success", "Placed."],
+  });
+});
