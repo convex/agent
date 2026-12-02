@@ -589,10 +589,18 @@ export async function deriveUIMessagesFromDeltas(
         `deriveUIMessagesFromDeltas: unsupported stream format "${streamMessage.format ?? "text"}" for stream ${streamMessage.streamId}`,
       );
     }
-    const { parts } = collectContiguousStreamParts<UIMessageChunk>(
-      allDeltas.filter((d) => d.streamId === streamMessage.streamId),
+    const deltas = allDeltas.filter(
+      (d) => d.streamId === streamMessage.streamId,
+    );
+    const { parts, cursor } = collectContiguousStreamParts<UIMessageChunk>(
+      deltas,
       0,
     );
+    if (deltas.some((d) => d.start > cursor)) {
+      console.warn(
+        `deriveUIMessagesFromDeltas: stream ${streamMessage.streamId} has a gap at ${cursor}, so its message ends there`,
+      );
+    }
     const uiMessage = applyUIMessageChunksIncremental(
       blankUIMessage(streamMessage, threadId),
       parts,

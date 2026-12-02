@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import {
   applyUIMessageChunksIncremental,
   blankUIMessage,
+  deriveUIMessagesFromDeltas,
   emptyIncrementalStreamState,
 } from "./deltas.js";
 import { collectContiguousStreamParts } from "../streaming/persistedUIMessageChunks.js";
@@ -930,4 +931,38 @@ describe("mergeDeltas", () => {
     expect(incMsg.parts).toEqual(sdkMsg.parts);
     expect(incMsg.text).toBe(sdkMsg.text);
   });
+});
+
+it("deriveUIMessagesFromDeltas warns when a gap ends a stream's message early", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const delta = (start: number, parts: UIMessageChunk[]): StreamDelta => ({
+    streamId: "s-gap",
+    start,
+    end: start + parts.length,
+    parts,
+  });
+  const [message] = await deriveUIMessagesFromDeltas(
+    "thread1",
+    [
+      {
+        streamId: "s-gap",
+        status: "streaming",
+        order: 0,
+        stepOrder: 0,
+        format: "UIMessageChunk",
+      },
+    ],
+    [
+      delta(0, [
+        { type: "text-start", id: "t" },
+        { type: "text-delta", id: "t", delta: "Hi" },
+      ]),
+      delta(3, [{ type: "text-delta", id: "t", delta: " there" }]),
+    ],
+  );
+  expect({ text: message.text, warned: warn.mock.calls.length }).toEqual({
+    text: "Hi",
+    warned: 1,
+  });
+  warn.mockRestore();
 });
