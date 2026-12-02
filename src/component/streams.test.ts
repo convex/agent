@@ -4,6 +4,8 @@ import { convexTest } from "convex-test";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { FunctionArgs } from "convex/server";
 import { getConvexSize } from "convex/values";
+import { defineSchema, defineTable } from "convex/server";
+import { omit } from "convex-helpers";
 import { convexValueSize } from "./streams.js";
 import { api, internal } from "./_generated/api.js";
 import type { Id } from "./_generated/dataModel.js";
@@ -843,3 +845,750 @@ describe("streams", () => {
     expect([...cursors.values()]).toEqual([15, 15]);
   });
 });
+
+describe("plain streams with their pending message", () => {
+  test("addMessages createStream starts the pending message's stream, which a plain fill leaves streaming", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const saved = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [
+        { message: { role: "user", content: "Hi." } },
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+      createStream: { format: "UIMessageChunk" },
+    });
+    const pending = saved.messages[1];
+    const [stream] = await t.query(api.streams.list, { threadId });
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      pendingMessageId: pending._id as Id<"messages">,
+      messages: [{ message: { role: "assistant", content: "Hello." } }],
+    });
+    expect({
+      stream: [
+        stream.streamId === saved.streamId,
+        stream.order,
+        stream.stepOrder,
+      ],
+      after: (await t.query(api.streams.list, { threadId })).map(
+        (s) => s.status,
+      ),
+    }).toEqual({
+      stream: [true, pending.order, pending.stepOrder],
+      after: ["streaming"],
+    });
+  });
+
+  test("streams.fail throws for a missing stream, as streams.abort does", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const streamId = await t.mutation(api.streams.create, {
+      threadId: thread._id as Id<"threads">,
+      order: 0,
+      stepOrder: 0,
+      format: "UIMessageChunk",
+    });
+    await t.mutation(api.streams.deleteStreamSync, { streamId });
+    await expect(
+      t.mutation(api.streams.fail, { streamId, reason: "Broke." }),
+    ).rejects.toThrow(`Stream not found: ${streamId}`);
+  });
+
+  test("streams.fail ends the stream as aborted with its reason, after its final delta", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const streamId = await t.mutation(api.streams.create, {
+      threadId,
+      order: 0,
+      stepOrder: 0,
+      format: "UIMessageChunk",
+    });
+    const failed = await t.mutation(api.streams.fail, {
+      streamId,
+      reason: "Broke.",
+      finalDelta: {
+        streamId,
+        start: 0,
+        end: 1,
+        parts: [{ type: "text-delta", id: "a", delta: "Half." }],
+      },
+    });
+    const [stream] = await t.query(api.streams.list, {
+      threadId,
+      statuses: ["aborted"],
+    });
+    const deltas = await t.query(api.streams.listDeltas, {
+      threadId,
+      cursors: [{ streamId, cursor: 0 }],
+    });
+    const state = await t.run(
+      async (ctx) => (await ctx.db.get("streamingMessages", streamId))?.state,
+    );
+    expect({
+      failed,
+      status: stream.status,
+      reason: state?.kind === "aborted" && state.reason,
+      deltas: deltas.length,
+    }).toEqual({
+      failed: true,
+      status: "aborted",
+      reason: "Broke.",
+      deltas: 1,
+    });
+  });
+
+  test("a stream is only created with a new pending message last, else nothing is written", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [
+        { message: { role: "user", content: "hi" } },
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+    });
+    const rows = () =>
+      t.run(async (ctx) => ({
+        messages: await ctx.db.query("messages").collect(),
+        streams: await ctx.db.query("streamingMessages").collect(),
+      }));
+    const before = await rows();
+    for (const args of [
+      { messages: [{ message: { role: "user" as const, content: "again" } }] },
+      {
+        pendingMessageId: messages[1]._id as Id<"messages">,
+        messages: [
+          {
+            message: { role: "assistant" as const, content: [] },
+            status: "pending" as const,
+          },
+        ],
+      },
+    ]) {
+      await expect(
+        t.mutation(api.messages.addMessages, {
+          threadId,
+          createStream: { format: "UIMessageChunk" },
+          ...args,
+        }),
+      ).rejects.toThrow("createStream needs a new pending message last");
+    }
+    expect(await rows()).toEqual(before);
+  });
+
+  test("the app failing a plain streaming reply leaves its stream to its writer, as main does", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const reply = (text: string) =>
+      t.mutation(api.messages.addMessages, {
+        threadId,
+        messages: [
+          { message: { role: "user", content: text } },
+          { message: { role: "assistant", content: [] }, status: "pending" },
+        ],
+        createStream: { format: "UIMessageChunk" },
+      });
+    const updated = await reply("Go.");
+    await t.mutation(api.messages.updateMessage, {
+      messageId: updated.messages[1]._id as Id<"messages">,
+      patch: { status: "failed", error: "Failed by the app." },
+    });
+    const finalized = await reply("Again.");
+    await t.mutation(api.messages.finalizeMessage, {
+      messageId: finalized.messages[1]._id as Id<"messages">,
+      result: { status: "failed", error: "Stopped" },
+    });
+    const streams = await t.query(api.streams.list, {
+      threadId,
+      statuses: ["streaming", "aborted"],
+    });
+    expect(
+      [updated, finalized].map(
+        (r) => streams.find((s) => s.streamId === r.streamId)?.status,
+      ),
+    ).toEqual(["streaming", "aborted"]);
+    expect(
+      await t.mutation(api.streams.addDelta, {
+        streamId: updated.streamId!,
+        start: 0,
+        end: 1,
+        parts: [{ type: "text-start", id: "t" }],
+      }),
+    ).toBe(true);
+  });
+
+  test("finalizing a plain streaming reply whose recovery fails aborts its stream", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const saved = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [
+        { message: { role: "user", content: "Go." } },
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+      createStream: { format: "UIMessageChunk" },
+    });
+    const reply = saved.messages[1];
+    // A delta for a text part that never started, so recovery fails.
+    await t.run((ctx) =>
+      ctx.db.insert("streamDeltas", {
+        streamId: saved.streamId as Id<"streamingMessages">,
+        start: 0,
+        end: 1,
+        parts: [{ type: "text-delta", id: "missing", delta: "partial" }],
+      }),
+    );
+    await t.mutation(api.messages.finalizeMessage, {
+      messageId: reply._id as Id<"messages">,
+      result: { status: "success" },
+    });
+    const [after] = await t.query(api.messages.getMessagesByIds, {
+      messageIds: [reply._id as Id<"messages">],
+    });
+    const linked = (
+      await t.query(api.streams.list, {
+        threadId,
+        statuses: ["streaming", "aborted"],
+      })
+    ).find((s) => s.streamId === saved.streamId);
+    expect([after?.status, linked?.status]).toEqual(["failed", "aborted"]);
+  });
+
+  test("a plain retry aborts the replaced attempt's stream, and its row gets what it streamed after the retry's save, which reads no live stream (#432)", async () => {
+    vi.useFakeTimers();
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "Go." } }],
+    });
+    const promptMessageId = messages[0]._id as Id<"messages">;
+    const attempt = (failPendingSteps: boolean) =>
+      t.mutation(api.messages.addMessages, {
+        threadId,
+        promptMessageId,
+        failPendingSteps,
+        messages: [
+          { message: { role: "assistant", content: [] }, status: "pending" },
+        ],
+        createStream: { format: "UIMessageChunk" },
+      });
+    const first = await attempt(false);
+    await t.mutation(api.streams.addDelta, {
+      streamId: first.streamId!,
+      start: 0,
+      end: 1,
+      parts: [
+        { type: "start-step" },
+        { type: "text-start", id: "t" },
+        { type: "text-delta", id: "t", delta: "Half." },
+      ],
+    });
+    const retry = await attempt(true);
+    const rows = async () =>
+      (
+        await t.query(api.messages.listMessagesByThreadId, {
+          threadId,
+          order: "asc",
+          statuses: ["pending", "failed"],
+        })
+      ).page.map((m) => [m.status, m.error, m.text]);
+    const streams = await t.query(api.streams.list, {
+      threadId,
+      statuses: ["streaming", "aborted"],
+    });
+    expect({
+      rows: await rows(),
+      streams: Object.fromEntries(
+        streams.map((s) => [
+          s.streamId === retry.streamId ? "retry" : "replaced",
+          s.status,
+        ]),
+      ),
+    }).toEqual({
+      rows: [
+        ["failed", "Restarting", undefined],
+        ["pending", undefined, undefined],
+      ],
+      streams: { replaced: "aborted", retry: "streaming" },
+    });
+    vi.advanceTimersByTime(1);
+    await t.finishInProgressScheduledFunctions();
+    expect(await rows()).toEqual([
+      ["failed", "Restarting", "Half."],
+      ["pending", undefined, undefined],
+    ]);
+  });
+
+  test("a settled plain reply has only fields older component versions accept", async () => {
+    vi.useFakeTimers();
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const reply = () =>
+      t.mutation(api.messages.addMessages, {
+        threadId,
+        messages: [
+          { message: { role: "user", content: "Go." } },
+          { message: { role: "assistant", content: [] }, status: "pending" },
+        ],
+        createStream: { format: "UIMessageChunk" },
+      });
+    const filled = await reply();
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      pendingMessageId: filled.messages[1]._id as Id<"messages">,
+      messages: [{ message: { role: "assistant", content: "Done." } }],
+      finishStreamId: filled.streamId,
+    });
+    const failed = await reply();
+    await t.mutation(api.messages.finalizeMessage, {
+      messageId: failed.messages[1]._id as Id<"messages">,
+      result: { status: "failed", error: "Broke." },
+    });
+    const orphaned = await reply();
+    await t.mutation(internal.streams.timeoutStream, {
+      streamId: orphaned.streamId!,
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const older = convexTest(
+      defineSchema({
+        ...schema.tables,
+        messages: defineTable(
+          omit(schema.tables.messages.validator.fields, [
+            "streamId",
+            "fillFrom",
+          ]),
+        ),
+      }),
+      modules,
+    );
+    const docs = await t.run((ctx) => ctx.db.query("messages").collect());
+    for (const { _id, _creationTime, ...doc } of docs) {
+      await older.run((ctx) => ctx.db.insert("messages", doc));
+    }
+  });
+
+  test("a retry replacing several streamed attempts stays within one transaction's reads", async () => {
+    const t = convexTest({ schema, modules, transactionLimits: true });
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "go" } }],
+    });
+    const promptMessageId = messages[0]._id as Id<"messages">;
+    const attempt = () =>
+      t.mutation(api.messages.addMessages, {
+        threadId,
+        promptMessageId,
+        messages: [
+          { message: { role: "assistant", content: [] }, status: "pending" },
+        ],
+        createStream: { format: "UIMessageChunk" },
+      });
+    for (let i = 0; i < 3; i++) {
+      const streamId = (await attempt()).streamId as Id<"streamingMessages">;
+      for (let step = 0; step < 10; step++) {
+        const id = `t${step}`;
+        await t.run((ctx) =>
+          ctx.db.insert("streamDeltas", {
+            streamId,
+            start: step,
+            end: step + 1,
+            parts: [
+              { type: "start-step" },
+              { type: "text-start", id },
+              { type: "text-delta", id, delta: "x".repeat(500_000) },
+              { type: "text-end", id },
+              { type: "finish-step" },
+            ],
+          }),
+        );
+      }
+    }
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      promptMessageId,
+      failPendingSteps: true,
+      messages: [
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+      createStream: { format: "UIMessageChunk" },
+    });
+    const assistants = await t.run(async (ctx) =>
+      (await ctx.db.query("messages").collect())
+        .filter((m) => m.message?.role === "assistant")
+        .map((m) => m.status),
+    );
+    expect(assistants.filter((status) => status !== "failed")).toEqual([
+      "pending",
+    ]);
+  });
+  // Another generation's reply at the order, which streamed two steps.
+  const twoSteps = [
+    { type: "start-step" },
+    { type: "text-start", id: "t" },
+    { type: "text-delta", id: "t", delta: "Theirs." },
+    { type: "text-end", id: "t" },
+    { type: "finish-step" },
+    { type: "start-step" },
+    { type: "text-start", id: "u" },
+    { type: "text-delta", id: "u", delta: "Theirs too." },
+  ];
+  // A step cut off mid-text: what follows its last save is its own row's.
+  const cutStep = twoSteps.slice(0, 3);
+  async function streamedReply(
+    t: ReturnType<typeof initConvexTest>,
+    parts = twoSteps,
+  ) {
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const saved = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [
+        { message: { role: "user", content: "Go." } },
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+      createStream: { format: "UIMessageChunk" },
+    });
+    const streamId = saved.streamId as Id<"streamingMessages">;
+    await t.mutation(api.streams.addDelta, {
+      streamId,
+      start: 0,
+      end: 1,
+      parts,
+    });
+    return {
+      threadId,
+      prompt: saved.messages[0],
+      reply: saved.messages[1],
+      streamId,
+    };
+  }
+
+  test("a generateText reply at another generation's order recovers none of its stream", async () => {
+    const t = initConvexTest();
+    const { threadId, prompt } = await streamedReply(t);
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      promptMessageId: prompt._id as Id<"messages">,
+      messages: [
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+      generationId: "plain",
+    });
+    const messageId = messages[0]._id as Id<"messages">;
+    await t.mutation(api.messages.finalizeMessage, {
+      messageId,
+      result: { status: "failed", error: "Ended." },
+    });
+    const [ours] = await t.query(api.messages.getMessagesByIds, {
+      messageIds: [messageId],
+    });
+    expect([ours?.status, ours?.text ?? ""]).toEqual(["failed", ""]);
+  });
+
+  test("a reply recovers its own stream, however many other streams share its order", async () => {
+    const t = initConvexTest();
+    const { threadId, reply } = await streamedReply(t);
+    for (let i = 0; i < 11; i++) {
+      await t.mutation(api.streams.create, {
+        threadId,
+        order: reply.order,
+        stepOrder: reply.stepOrder,
+        format: "UIMessageChunk",
+      });
+    }
+    await t.mutation(api.messages.finalizeMessage, {
+      messageId: reply._id as Id<"messages">,
+      result: { status: "success" },
+    });
+    const [row] = await t.query(api.messages.getMessagesByIds, {
+      messageIds: [reply._id as Id<"messages">],
+    });
+    expect([row?.status, row?.text]).toEqual(["success", "Theirs."]);
+  });
+  test("a plain stream that times out fails the pending reply it carries, with what it streamed", async () => {
+    vi.useFakeTimers();
+    const t = initConvexTest();
+    const { reply, streamId } = await streamedReply(t, cutStep);
+    await t.mutation(internal.streams.timeoutStream, { streamId });
+    vi.advanceTimersByTime(1);
+    await t.finishInProgressScheduledFunctions();
+    const [row] = await t.query(api.messages.getMessagesByIds, {
+      messageIds: [reply._id as Id<"messages">],
+    });
+    const stream = await t.run((ctx) =>
+      ctx.db.get("streamingMessages", streamId),
+    );
+    expect([row?.status, row?.text, stream?.state.kind]).toEqual([
+      "failed",
+      "Theirs.",
+      "aborted",
+    ]);
+  });
+  test("deleting a live plain stream whose reply is pending reads none of its deltas, which its writer may still be adding", async () => {
+    const t = initConvexTest();
+    const { streamId } = await streamedReply(t);
+    const ranges = await rangesRead(() =>
+      t.mutation(api.streams.deleteStreamSync, { streamId }),
+    );
+    expect(ranges.some((r) => r.includes("messages"))).toBe(true);
+    expect(ranges.filter((r) => r.includes("streamDeltas"))).toEqual([]);
+  });
+  test.each([
+    ["a stop aborted", "by its cleanup", internal.streams._deleteStreamAsync],
+    ["a stop aborted", "at once", api.streams.deleteStreamSync],
+    ["is still live", "in batches", api.streams.deleteStreamAsync],
+    ["is still live", "at once", api.streams.deleteStreamSync],
+  ] as const)(
+    "a plain reply whose stream %s, and whose writer never saves again, ends with what it streamed when the stream is deleted %s, which deletes the stream after",
+    async (state, _, deleteStream) => {
+      vi.useFakeTimers();
+      const t = initConvexTest();
+      const { reply, streamId } = await streamedReply(t, cutStep);
+      if (state === "a stop aborted") {
+        await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+      }
+      await t.mutation(deleteStream, { streamId });
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      const [row] = await t.query(api.messages.getMessagesByIds, {
+        messageIds: [reply._id as Id<"messages">],
+      });
+      const stream = await t.run((ctx) =>
+        ctx.db.get("streamingMessages", streamId),
+      );
+      expect([row?.status, row?.error, row?.text, stream]).toEqual([
+        "failed",
+        state === "a stop aborted" ? "Stopped" : "Stream deleted",
+        "Theirs.",
+        null,
+      ]);
+    },
+  );
+  test.each(["is still live", "a stop aborted"] as const)(
+    "an orphan's stream that %s is deleted only after its fill read it, however late the fill runs",
+    async (state) => {
+      vi.useFakeTimers();
+      const t = initConvexTest();
+      const { threadId, prompt, reply, streamId } = await streamedReply(
+        t,
+        cutStep,
+      );
+      if (state === "a stop aborted") {
+        await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+      }
+      await t.mutation(api.messages.addMessages, {
+        threadId,
+        promptMessageId: prompt._id as Id<"messages">,
+        failPendingSteps: true,
+        messages: [
+          { message: { role: "assistant", content: [] }, status: "pending" },
+        ],
+      });
+      // A scheduler running behind runs any deletion due before the fill.
+      const due = await t.run(async (ctx) => {
+        const stream = await ctx.db.get("streamingMessages", streamId);
+        const id =
+          stream?.state.kind !== "streaming" && stream?.state.cleanupFnId;
+        const fn = id
+          ? await ctx.db.system.get("_scheduled_functions", id)
+          : null;
+        return fn?.state.kind === "pending";
+      });
+      if (due) {
+        await t.mutation(internal.streams._deleteStreamAsync, { streamId });
+      }
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      const [row] = await t.query(api.messages.getMessagesByIds, {
+        messageIds: [reply._id as Id<"messages">],
+      });
+      const stream = await t.run((ctx) =>
+        ctx.db.get("streamingMessages", streamId),
+      );
+      expect([row?.status, row?.text, stream]).toEqual([
+        "failed",
+        "Theirs.",
+        null,
+      ]);
+    },
+  );
+  test.each(["an orphan's ending", "its own writer"] as const)(
+    "a reply filled by %s keeps no vector it had before, as none is orphaned",
+    async (by) => {
+      vi.useFakeTimers();
+      const t = initConvexTest();
+      const { threadId, reply, streamId } = await streamedReply(t, cutStep);
+      const messageId = reply._id as Id<"messages">;
+      if (by === "an orphan's ending") {
+        await t.mutation(internal.streams.timeoutStream, { streamId });
+      }
+      await t.mutation(api.vector.index.insertBatch, {
+        vectorDimension: 128,
+        vectors: [
+          {
+            model: "m",
+            table: "messages",
+            threadId,
+            vector: Array.from({ length: 128 }, () => 0),
+            messageId,
+          },
+        ],
+      });
+      if (by === "its own writer") {
+        await t.mutation(api.messages.addMessages, {
+          threadId,
+          pendingMessageId: messageId,
+          messages: [{ message: { role: "assistant", content: "Mine." } }],
+          finishStreamId: streamId,
+        });
+      }
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      const [row] = await t.query(api.messages.getMessagesByIds, {
+        messageIds: [messageId],
+      });
+      const vectors = await t.run((ctx) =>
+        ctx.db.query("embeddings_128").collect(),
+      );
+      expect([row?.text, row?.embeddingId, vectors]).toEqual([
+        by === "its own writer" ? "Mine." : "Theirs.",
+        undefined,
+        [],
+      ]);
+    },
+  );
+  test("a plain reply's own save after a stop aborted its stream ends what it saves with the stop's reason, keeping what it carried", async () => {
+    const t = initConvexTest();
+    const { threadId, reply, streamId } = await streamedReply(t);
+    await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      pendingMessageId: reply._id as Id<"messages">,
+      messages: [
+        { message: { role: "assistant", content: "Theirs." } },
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+      finishStreamId: streamId,
+    });
+    expect(messages.map((m) => [m.status, m.error, m.text])).toEqual([
+      ["failed", "Stopped", "Theirs."],
+      ["failed", "Stopped", undefined],
+    ]);
+  });
+  test("a listed aborted stream carries the reason it was aborted with", async () => {
+    const t = initConvexTest();
+    const { threadId, streamId } = await streamedReply(t);
+    await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+    const listed = await t.query(api.streams.list, {
+      threadId,
+      statuses: ["streaming", "aborted"],
+    });
+    expect(listed.map((s) => [s.status, s.abortReason])).toEqual([
+      ["aborted", "Stopped"],
+    ]);
+  });
+  test("deleting a plain reply's prompt aborts the stream its save started, and fails the reply unlinked", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const saved = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [
+        { message: { role: "user", content: "Hi." } },
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+      createStream: { format: "UIMessageChunk" },
+      generationId: "g",
+    });
+    await t.mutation(api.messages.deleteByIds, {
+      messageIds: [saved.messages[0]._id as Id<"messages">],
+    });
+    const listed = await t.query(api.streams.list, {
+      threadId,
+      statuses: ["streaming", "aborted"],
+    });
+    const reply = await t.run((ctx) =>
+      ctx.db.get("messages", saved.messages[1]._id as Id<"messages">),
+    );
+    expect({
+      streams: listed.map((s) => [s.status, s.abortReason]),
+      reply: [
+        reply?.status,
+        reply?.error,
+        reply?.streamId,
+        reply?.generationId,
+      ],
+    }).toEqual({
+      streams: [["aborted", "Message deleted"]],
+      reply: ["failed", "Message deleted", undefined, undefined],
+    });
+  });
+  test("a final delta lands only in the stream it ends, and only while that stream streams", async () => {
+    const t = initConvexTest();
+    const { threadId, streamId: theirs } = await streamedReply(t);
+    const mine = await t.mutation(api.streams.create, {
+      threadId,
+      order: 0,
+      stepOrder: 5,
+      format: "UIMessageChunk",
+    });
+    const late = {
+      streamId: theirs,
+      start: 1,
+      end: 2,
+      parts: [{ type: "text-delta", id: "u", delta: " late" }],
+    };
+    await expect(
+      t.mutation(api.streams.finish, { streamId: mine, finalDelta: late }),
+    ).rejects.toThrow(`Final delta is for stream ${theirs}, not ${mine}`);
+    await t.mutation(api.streams.abort, { streamId: theirs, reason: "Stop" });
+    await t.mutation(api.streams.finish, {
+      streamId: theirs,
+      finalDelta: late,
+    });
+    expect(await countDeltas(t, theirs)).toBe(1);
+  });
+});
+
+// The query sources a call reads, from the syscalls every ctx.db query goes
+// through.
+async function rangesRead(call: () => Promise<unknown>) {
+  const g = globalThis as unknown as { Convex: Record<string, unknown> };
+  const inner = g.Convex;
+  const ranges: string[] = [];
+  const note = (json: string) =>
+    ranges.push(JSON.stringify(JSON.parse(json).query?.source ?? {}));
+  g.Convex = {
+    get syscall() {
+      const f = inner.syscall as (op: string, json: string) => string;
+      return (op: string, json: string) => {
+        if (op === "1.0/queryStream") note(json);
+        return f(op, json);
+      };
+    },
+    get jsSyscall() {
+      return inner.jsSyscall;
+    },
+    get asyncSyscall() {
+      const f = inner.asyncSyscall as (op: string, json: string) => unknown;
+      return (op: string, json: string) => {
+        if (op === "1.0/queryPage") note(json);
+        return f(op, json);
+      };
+    },
+  };
+  try {
+    await call();
+  } finally {
+    g.Convex = inner;
+  }
+  return ranges;
+}
