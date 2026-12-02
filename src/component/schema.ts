@@ -186,6 +186,16 @@ export const schema = defineSchema({
     .index("hash", ["hash"])
     .index("refcount_lastTouchedAt", ["refcount", "lastTouchedAt"]),
   ...vectorTables,
+  // An approved call a generation started, written before its tool runs, so
+  // it runs at most once per approval. Its result goes in the row holding the
+  // approval's decision (messageId). Kept until its thread is deleted.
+  approvalClaims: defineTable({
+    threadId: v.id("threads"),
+    approvalId: v.string(),
+    messageId: v.id("messages"),
+    // The generation that claimed it: only its result replaces another.
+    generationId: v.string(),
+  }).index("threadId_approvalId", ["threadId", "approvalId"]),
   // To authenticate playground usage
   // Delete a key to invalidate it
   // Provide a name to easily identify it / invalidate by name

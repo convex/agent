@@ -260,12 +260,14 @@ export async function deleteThreadStep(
         streamOrder: args.streamOrder,
         deltaCursor: args.deltaCursor,
       };
-  if (streams.isDone && (await ctx.db.get("threads", args.threadId))) {
+  const isDone =
+    streams.isDone && (await deleteClaimsPageForThreadId(ctx, args));
+  if (isDone && (await ctx.db.get("threads", args.threadId))) {
     await ctx.db.delete("threads", args.threadId);
     await deleteThreadOrder(ctx, args.threadId);
   }
   return {
-    isDone: streams.isDone,
+    isDone,
     next: {
       threadId: args.threadId,
       limit: args.limit,
@@ -275,6 +277,21 @@ export async function deleteThreadStep(
       onSaveMessages: args.onSaveMessages,
     },
   };
+}
+
+async function deleteClaimsPageForThreadId(
+  ctx: MutationCtx,
+  args: DeleteThreadArgs,
+): Promise<boolean> {
+  const limit = args.limit ?? 100;
+  const claims = await ctx.db
+    .query("approvalClaims")
+    .withIndex("threadId_approvalId", (q) => q.eq("threadId", args.threadId))
+    .take(limit);
+  await Promise.all(
+    claims.map((claim) => ctx.db.delete("approvalClaims", claim._id)),
+  );
+  return claims.length < limit;
 }
 
 async function deletePageForThreadIdHandler(

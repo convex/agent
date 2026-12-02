@@ -661,17 +661,21 @@ export async function fetchContextWithPrompt(
   order: number | undefined;
   stepOrder: number | undefined;
 }> {
-  const { savedCalls: _, ...context } = await fetchPromptContext(
-    ctx,
-    component,
-    args,
-  );
+  const {
+    savedCalls: _,
+    decisions: __,
+    ...context
+  } = await fetchPromptContext(ctx, component, args);
   return context;
 }
 
+/** The row holding an approval's decision, which its result is put in. */
+export type ApprovalDecision = { approvalId: string; messageId: string };
+
 /**
  * The context `fetchContextWithPrompt` returns, and the saved calls an
- * approval continuation answers, whose results are saved on their parts.
+ * approval continuation answers, whose results are saved on their parts, with
+ * their decisions by call.
  */
 export async function fetchPromptContext(
   ctx: ActionCtx,
@@ -682,6 +686,7 @@ export async function fetchPromptContext(
   order: number | undefined;
   stepOrder: number | undefined;
   savedCalls?: Map<string, ToolDetails>;
+  decisions?: Map<string, ApprovalDecision>;
 }> {
   const { threadId, userId, textEmbeddingModel, embeddingModel } = args;
   const effectiveEmbeddingModel = embeddingModel ?? textEmbeddingModel;
@@ -789,10 +794,13 @@ export async function fetchPromptContext(
       })
     : allMessages;
 
+  // A generation that saves nothing could not keep an approved call's result,
+  // so it leaves the approvals to one that does, as if still undecided.
+  const keepsResults = args.storageOptions?.saveMessages !== "none";
   if (continuation) {
     processedMessages = prepareApprovalContext(
       processedMessages,
-      continuation.approvalIds,
+      keepsResults ? continuation.approvalIds : new Set(),
       continuation.storedContext,
     );
   }
@@ -813,6 +821,7 @@ export async function fetchPromptContext(
     order: promptMessage?.order,
     stepOrder: promptMessage?.stepOrder,
     savedCalls: continuation?.savedCalls,
+    decisions: keepsResults ? continuation?.decisions : undefined,
   };
 }
 
@@ -825,6 +834,7 @@ function approvalContinuation(
 ):
   | {
       approvalIds: Set<string>;
+      decisions: Map<string, ApprovalDecision>;
       storedContext: ModelMessage[];
       savedCalls: Map<string, ToolDetails>;
     }
@@ -874,8 +884,34 @@ function approvalContinuation(
       "Approval continuation requires one complete request message",
     );
   }
+  const decisions = new Map<string, string>();
+  for (const doc of recentMessages) {
+    if (doc.order !== promptMessage.order || doc.message?.role !== "tool") {
+      continue;
+    }
+    for (const part of doc.message.content) {
+      if (part.type === "tool-approval-response") {
+        decisions.set(part.approvalId, doc._id);
+      }
+    }
+  }
   return {
     approvalIds,
+    decisions: new Map(
+      requestContents[0].flatMap((part) =>
+        part.type === "tool-approval-request" && decisions.has(part.approvalId)
+          ? [
+              [
+                part.toolCallId,
+                {
+                  approvalId: part.approvalId,
+                  messageId: decisions.get(part.approvalId)!,
+                },
+              ] as const,
+            ]
+          : [],
+      ),
+    ),
     storedContext: docsToModelMessages(
       structuredClone([...searchMessages, ...recentMessages]),
     ),
