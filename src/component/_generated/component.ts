@@ -1743,7 +1743,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       getMessagesByIds: FunctionReference<
         "query",
         "internal",
-        { messageIds: Array<string>; threadId?: string },
+        { messageIds: Array<string>; threadId?: string; userId?: string },
         Array<null | {
           _creationTime: number;
           _id: string;

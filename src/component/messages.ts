@@ -1252,11 +1252,14 @@ export const getMessagesByIds = query({
   args: {
     messageIds: v.array(v.id("messages")),
     threadId: v.optional(v.id("threads")),
+    userId: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     return (
       await Promise.all(
-        args.messageIds.map((id) => getMessage(ctx, id, args.threadId)),
+        args.messageIds.map((id) =>
+          getMessage(ctx, id, args.threadId, args.userId),
+        ),
       )
     ).map((m) => (m ? publicMessage(m) : null));
   },
