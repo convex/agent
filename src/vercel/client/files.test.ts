@@ -94,4 +94,39 @@ describe("storeFile", () => {
       }),
     ).rejects.toThrow("sha256 must be 64 hex characters");
   });
+
+  test("rejects a sha256 that names another file instead of handing that file back", async () => {
+    const t = initConvexTest();
+    const outcome = await t.action(async (ctx) => {
+      const { file: existing } = await storeFile(
+        ctx,
+        components.agent,
+        new Blob(["private contents"], { type: "text/plain" }),
+        { filename: "notes.txt" },
+      );
+      const store = (contents: string, sha256: string) =>
+        storeFile(
+          ctx,
+          components.agent,
+          new Blob([contents], { type: "text/plain" }),
+          { filename: "notes.txt", sha256 },
+        );
+      let forged;
+      try {
+        const { file } = await store("anything", existing.hash);
+        forged = {
+          sameFile: file.fileId === existing.fileId,
+          text: await (await ctx.storage.get(file.storageId))?.text(),
+        };
+      } catch (error) {
+        forged = { error: (error as Error).message };
+      }
+      const { file: honest } = await store("private contents", existing.hash);
+      return { forged, honestReuse: honest.fileId === existing.fileId };
+    });
+    expect(outcome).toEqual({
+      forged: { error: expect.stringContaining("sha256 mismatch") },
+      honestReuse: true,
+    });
+  });
 });
