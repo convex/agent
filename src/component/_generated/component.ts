@@ -142,6 +142,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           abandonIfPromptMissing?: boolean;
           agentName?: string;
+          createStream?: {
+            agentName?: string;
+            format?: "UIMessageChunk" | "TextStreamPart";
+            model?: string;
+            provider?: string;
+            providerOptions?: Record<string, Record<string, any>>;
+          };
           embeddings?: {
             dimension:
               | 128
@@ -160,6 +167,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           };
           failPendingSteps?: boolean;
           finishStreamId?: string;
+          generationId?: string;
           hideFromUserIdSearch?: boolean;
           messages: Array<{
             error?: string;
@@ -1688,6 +1696,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               | { message: string; type: "other" }
             >;
           }>;
+          streamId?: string;
         },
         Name
       >;
@@ -1727,6 +1736,19 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           threadId: string;
         },
         { isDone: boolean; lastOrder?: number; lastStepOrder?: number },
+        Name
+      >;
+      finalizeGeneration: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          generationId: string;
+          onSaveMessages?: string;
+          order: number;
+          result: { status: "success" } | { error: string; status: "failed" };
+          threadId: string;
+        },
+        null,
         Name
       >;
       finalizeMessage: FunctionReference<
@@ -6231,6 +6253,22 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      fail: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          finalDelta?: {
+            end: number;
+            parts: Array<any>;
+            start: number;
+            streamId: string;
+          };
+          reason: string;
+          streamId: string;
+        },
+        boolean,
+        Name
+      >;
       finish: FunctionReference<
         "mutation",
         "internal",
@@ -6262,6 +6300,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           threadId: string;
         },
         Array<{
+          abortReason?: string;
           agentName?: string;
           format?: "UIMessageChunk" | "TextStreamPart";
           model?: string;

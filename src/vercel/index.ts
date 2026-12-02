@@ -15,6 +15,7 @@ import type {
   InferSchema,
 } from "@ai-sdk/provider-utils";
 import type {
+  AsyncIterableStream,
   EmbeddingModel,
   GenerateObjectResult,
   GenerateTextResult,
@@ -840,6 +841,72 @@ export class Agent<
         return args.onFinish?.(result);
       },
     });
+    // The AI SDK rejects these and errors its streams as the error arrives,
+    // before onError's fail can end the reply: an action that returns then
+    // would drop that ending.
+    const failFirst = async (error: unknown): Promise<never> => {
+      await fail(errorToString(error));
+      throw error;
+    };
+    for (const key of [
+      "object",
+      "usage",
+      "providerMetadata",
+      "warnings",
+      "request",
+      "response",
+      "finishReason",
+    ] as const) {
+      const ended = (stream[key] as Promise<unknown>).catch(failFirst);
+      ended.catch(() => {});
+      Object.defineProperty(stream, key, { value: ended });
+    }
+    for (const key of [
+      "partialObjectStream",
+      "elementStream",
+      "textStream",
+      "fullStream",
+    ] as const) {
+      Object.defineProperty(stream, key, {
+        get: () => {
+          const source: AsyncIterableStream<unknown> = Reflect.get(
+            Object.getPrototypeOf(stream),
+            key,
+            stream,
+          );
+          const reader = source.getReader();
+          return Object.assign(
+            new ReadableStream({
+              async pull(controller) {
+                let next;
+                try {
+                  next = await reader.read();
+                } catch (error) {
+                  await failFirst(error).catch((e) => controller.error(e));
+                  return;
+                }
+                if (next.done) controller.close();
+                else controller.enqueue(next.value);
+              },
+              // A reader that stops leaves nothing to end the reply.
+              cancel: async (reason) => {
+                try {
+                  await reader.cancel(reason);
+                } finally {
+                  await fail(
+                    reason === undefined
+                      ? "The stream was cancelled"
+                      : errorToString(reason),
+                  );
+                }
+              },
+            }),
+            // The AI SDK's own iterator, for runtimes without a native one.
+            { [Symbol.asyncIterator]: source[Symbol.asyncIterator] },
+          );
+        },
+      });
+    }
     const metadata: GenerationOutputMetadata = {
       promptMessageId,
       order,

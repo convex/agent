@@ -61,6 +61,24 @@ deltas to prevent excessive bandwidth usage. You can pass more options to
   ([single-flighted](https://stack.convex.dev/throttling-requests-by-single-flighting)
   ).
 
+### When a reply's writer is gone
+
+A streamed reply still ends when its writer never finishes it. If its stream
+times out, is deleted, or is stopped with no writer left to save, or a retry
+replaces it, the reply ends `failed` at once. What it streamed is written into
+it shortly after, in a transaction of its own, and `onSaveMessages` hears the
+reply once, with that text. If your app writes to the reply before that, for
+example with `updateMessage`, the reply keeps what your app wrote, the streamed
+text is not added, and the ending is heard only through the `onSaveMessages`
+handle given to that write, or not at all if it has none.
+
+The AI SDK waits for each step's save before it streams the next step, so what
+follows the last save is normally the reply's own row. The reply ends with no
+streamed text when what follows its last save is more than its own row, as when
+a step's save threw or in the one round trip between a tool's result and its
+step's save, or when that text is more than one transaction can read and write.
+It is still heard once.
+
 ## Retrieving streamed deltas
 
 For clients to stream messages, you need to expose a query that returns the

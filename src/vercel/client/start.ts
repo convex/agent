@@ -87,6 +87,22 @@ function rawRequestResponseInclude(
   };
 }
 
+// A stream that fails to start stops the generation before the AI SDK starts
+// it, so the generation's onAbort is called here, and as the AI SDK calls it,
+// a throwing one doesn't change the failure.
+async function abortBeforeStart(args: object, callId: string, reason: unknown) {
+  const { onAbort } = args as {
+    onAbort?: (event: {
+      callId: string;
+      steps: never[];
+      reason?: unknown;
+    }) => unknown;
+  };
+  await Promise.resolve()
+    .then(() => onAbort?.({ callId, steps: [], reason }))
+    .catch(() => {});
+}
+
 export async function startGeneration<
   T,
   Tools extends ToolSet = ToolSet,
@@ -167,6 +183,8 @@ export async function startGeneration<
        * AI SDK's hooks, after the steps it finishes.
        */
       endsFromHooks?: boolean;
+      /** Starts the generation's stream with its first save. */
+      createStream?: { format: "UIMessageChunk" | "TextStreamPart" };
     },
   _operation?:
     | "generateText"
@@ -208,6 +226,8 @@ export async function startGeneration<
   }) => Promise<void>;
   end: (options?: { finishStreamId?: string }) => Promise<void>;
   getSavedMessages: () => MessageDoc[];
+  /** The stream the first save started. */
+  streamId: string | undefined;
 }> {
   const saveMessages = opts.storageOptions?.saveMessages ?? "promptAndOutput";
   // Unless something reads it before the first save, the userId comes back on
@@ -246,7 +266,13 @@ export async function startGeneration<
   assert(model, "model is required");
   let activeModel: ModelOrMetadata = model;
 
-  const { promptMessageId, pendingMessage, savedMessages } =
+  // The call's providerOptions over the Agent's, for the model and its stream.
+  const providerOptions =
+    "providerOptions" in args
+      ? (args as Pick<Config, "providerOptions">).providerOptions
+      : opts.providerOptions;
+  const generationId = crypto.randomUUID();
+  const { promptMessageId, pendingMessage, savedMessages, streamId } =
     threadId && saveMessages !== "none"
       ? await saveInputMessages(ctx, component, {
           ...opts,
@@ -257,11 +283,24 @@ export async function startGeneration<
           messages: args.messages,
           promptMessageId: args.promptMessageId,
           storageOptions: { saveMessages },
+          generationId,
+          createStream: opts.createStream && {
+            ...opts.createStream,
+            agentName: opts.agentName,
+            model: getModelName(model),
+            provider: getProviderName(model),
+            providerOptions,
+          },
+        }).catch(async (error: unknown) => {
+          if (opts.createStream)
+            await abortBeforeStart(args, generationId, error);
+          throw error;
         })
       : {
           promptMessageId: args.promptMessageId,
           pendingMessage: undefined,
           savedMessages: [] as MessageDoc[],
+          streamId: undefined,
         };
 
   userId ??= pendingMessage?.userId;
@@ -283,6 +322,8 @@ export async function startGeneration<
   let saving: Promise<unknown> = Promise.resolve();
   // A failed save fails the generation, wherever it ends.
   let saveFailure: { error: unknown } | undefined;
+  // A step save that threw may have committed and made a new pending message.
+  let unsureStepSave = false;
   const saveHeld = (createPendingMessage: boolean, finishStreamId?: string) => {
     const toSave = held;
     held = undefined;
@@ -296,10 +337,32 @@ export async function startGeneration<
       })
       .catch((error: unknown) => {
         saveFailure ??= { error };
+        unsureStepSave ||= createPendingMessage;
         throw error;
       });
     saving = saved;
     return saved;
+  };
+  const pendingMessageNow = async (): Promise<{
+    messageId?: string;
+    failedBy?: string;
+    byGeneration?: { threadId: string; order: number };
+  }> => {
+    if (!pendingMessageId) return {};
+    const [replaced] = await ctx.runQuery(component.messages.getMessagesByIds, {
+      messageIds: [pendingMessageId],
+      threadId,
+    });
+    // Something else failed it, like a retry: the generation fails with its
+    // error, as a save into it would.
+    if (replaced?.status === "failed") {
+      return { failedBy: replaced.error ?? "The pending message failed" };
+    }
+    if (replaced?.status !== "success" || !unsureStepSave || !threadId) {
+      return { messageId: pendingMessageId };
+    }
+    // The lost save made a pending message of this generation (#498).
+    return { byGeneration: { threadId, order: replaced.order } };
   };
   // The generation ends once, where the AI SDK ends it: what it finished is
   // saved, and if it failed, so does what is still pending.
@@ -315,19 +378,32 @@ export async function startGeneration<
         }
       }
       const error = errorToString((failed ?? saveFailure)!.error);
+      let failedBy: string | undefined;
       try {
         // A step that ended keeps its messages, ahead of the failed one.
         if (held) await saveHeld(held.error === undefined);
       } finally {
-        if (pendingMessageId) {
+        const now = await pendingMessageNow();
+        failedBy = now.failedBy;
+        const { messageId, byGeneration } = now;
+        const result = { status: "failed" as const, error };
+        if (byGeneration) {
+          await ctx.runMutation(component.messages.finalizeGeneration, {
+            ...byGeneration,
+            generationId,
+            result,
+            onSaveMessages,
+          });
+        } else if (messageId) {
           await ctx.runMutation(component.messages.finalizeMessage, {
-            messageId: pendingMessageId,
-            result: { status: "failed", error },
+            messageId,
+            result,
             onSaveMessages,
           });
         }
       }
       if (saveFailure) throw saveFailure.error;
+      if (failedBy !== undefined) throw new Error(failedBy);
     })());
   // Unless the AI SDK's hooks end the generation, an abort ends it here.
   const abortSignal = args.abortSignal;
@@ -381,7 +457,7 @@ export async function startGeneration<
   );
   const aiArgs = {
     ...opts.callSettings,
-    providerOptions: opts.providerOptions,
+    providerOptions,
     ...aiCallArgs,
     model,
     messages: context.messages,
@@ -479,6 +555,7 @@ export async function startGeneration<
             failPendingSteps: false,
             finishStreamId,
             onSaveMessages,
+            generationId,
           }),
       );
       const lastMessage = saved.messages.at(-1);
@@ -535,6 +612,7 @@ export async function startGeneration<
     stepOrder: stepOrder ?? 0,
     userId,
     promptMessageId,
+    streamId,
     getSavedMessages: () => savedMessages,
     updateModel: (model: ModelOrMetadata | undefined) => {
       if (model) {

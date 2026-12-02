@@ -68,6 +68,15 @@ export const schema = defineSchema({
     // Set when the message's text parts are stored empty, as `text` holds
     // their text: the length of each text part's text, or of a string content.
     textLengths: v.optional(v.array(v.number())),
+
+    // The stream this row's text comes from while it is pending.
+    streamId: v.optional(v.id("streamingMessages")),
+    // While pending: the plain generation writing it, so it finds its own row
+    // after a save whose reply it lost.
+    generationId: v.optional(v.string()),
+    // Set by an orphan's ending until its fill writes what this stream
+    // carried: any other write clears it, and the fill then writes nothing.
+    fillFrom: v.optional(v.id("streamingMessages")),
   })
     // Allows finding successful visible messages in order
     // Also surface pending messages separately to e.g. stream
@@ -111,6 +120,9 @@ export const schema = defineSchema({
 
     threadId: v.id("threads"),
     order: v.number(),
+    // The hook of the call whose save started the stream, which hears its
+    // reply when something other than its writer ends it.
+    onSaveMessages: v.optional(v.string()),
     /** Internal ownership sidecar for files materialized in stream deltas. */
     fileRefs: v.optional(
       v.array(
