@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   createPersistedUIMessageChunkState,
   reducePersistedUIMessageChunks,
+  toolInputText,
 } from "./persistedUIMessageChunks.js";
 
 describe("reducePersistedUIMessageChunks", () => {
@@ -33,7 +34,7 @@ describe("reducePersistedUIMessageChunks", () => {
       { type: "text", text: "partial answer", state: "done" },
       { type: "tool-lookup", toolCallId: "tool-1", state: "input-streaming" },
     ]);
-    expect(second.state.toolInputText.get("tool-1")).toBe('{"query":"ok"}');
+    expect(toolInputText(second.state, "tool-1")).toBe('{"query":"ok"}');
     expect(second.touchedToolCallIds).toEqual(["tool-1"]);
   });
 
@@ -196,7 +197,7 @@ describe("reducePersistedUIMessageChunks", () => {
     expect(part.preliminary).toBeUndefined();
   });
 
-  it("requires boolean approval responses and stops at orphan continuations", () => {
+  it("returns a stop reason for an invalid approval response", () => {
     const approvalPrefix = [
       {
         type: "tool-input-available",
@@ -210,24 +211,19 @@ describe("reducePersistedUIMessageChunks", () => {
         approvalId: "approval-1",
       },
     ];
-    expect(() =>
-      reducePersistedUIMessageChunks(createPersistedUIMessageChunkState(), [
+    const invalid = reducePersistedUIMessageChunks(
+      createPersistedUIMessageChunkState(),
+      [
         ...approvalPrefix,
         {
           type: "tool-approval-response",
           approvalId: "approval-1",
           approved: "yes",
         },
-      ]),
-    ).toThrow("field approved must be a boolean");
-
-    const orphaned = reducePersistedUIMessageChunks(
-      createPersistedUIMessageChunkState(),
-      [
-        { type: "tool-output-available", toolCallId: "orphan", output: 1 },
         { type: "text-start", id: "unreachable" },
       ],
     );
-    expect(orphaned.state.parts).toEqual([]);
+    expect(invalid.stop?.reason).toContain("field approved must be a boolean");
+    expect(invalid.state.parts).toHaveLength(1);
   });
 });

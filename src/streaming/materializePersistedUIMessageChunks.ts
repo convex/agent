@@ -19,9 +19,10 @@ import {
 } from "./toolDetails.js";
 import {
   createPersistedUIMessageChunkState,
-  PersistedUIMessageChunkError,
+  isSupportedUIMessageChunkType,
   reducePersistedUIMessageChunks,
   setParsedToolInput,
+  toolInputText,
   type PersistedSourcePart,
   type PersistedToolPart,
   type PersistedUIMessagePart,
@@ -49,21 +50,19 @@ export function projectPersistedUIMessageChunks(
       `projectPersistedUIMessageChunks: unsupported stream format "${stream.format ?? "text"}" for stream ${stream.streamId}`,
     );
   }
-  validatePersistedUIMessageChunkIds(stream.streamId, chunks);
-  let reduced;
-  try {
-    reduced = reducePersistedUIMessageChunks(
-      createPersistedUIMessageChunkState(),
-      chunks,
-    );
-  } catch (error) {
-    throw persistedProjectionError(error);
+  validatePersistedUIMessageChunks(stream.streamId, chunks);
+  const reduced = reducePersistedUIMessageChunks(
+    createPersistedUIMessageChunkState(),
+    chunks,
+  );
+  if (reduced.stop) {
+    throw new Error(reduced.stop.reason);
   }
   for (const toolCallId of reduced.touchedToolCallIds) {
     setParsedToolInput(
       reduced.state,
       toolCallId,
-      parseCompleteJson(reduced.state.toolInputText.get(toolCallId) ?? ""),
+      parseCompleteJson(toolInputText(reduced.state, toolCallId)),
     );
   }
   return projectPersistedUIMessageChunkParts(
@@ -74,13 +73,21 @@ export function projectPersistedUIMessageChunks(
   );
 }
 
-export function validatePersistedUIMessageChunkIds(
+export function validatePersistedUIMessageChunks(
   streamId: string,
   chunks: readonly unknown[],
 ) {
   for (const value of chunks) {
     if (!value || typeof value !== "object" || Array.isArray(value)) continue;
     const chunk = value as Record<string, unknown>;
+    if (
+      typeof chunk.type === "string" &&
+      !isSupportedUIMessageChunkType(chunk.type)
+    ) {
+      throw new Error(
+        `persisted chunk type "${chunk.type}" is not part of the supported UIMessageChunk wire format`,
+      );
+    }
     if (
       chunk.type === "start" &&
       typeof chunk.messageId === "string" &&
@@ -423,21 +430,4 @@ function parseCompleteJson(value: string): unknown {
   } catch {
     return undefined;
   }
-}
-
-export function persistedProjectionError(error: unknown): Error {
-  if (!(error instanceof PersistedUIMessageChunkError)) {
-    return error instanceof Error ? error : new Error(String(error));
-  }
-  if (error.code === "missing-approval") {
-    return new Error(
-      `Persisted tool-output-denied for tool call "${error.id}" requires a preceding approval request.`,
-    );
-  }
-  if (error.code === "unsupported-chunk") {
-    return new Error(`unsupported durable chunk type "${error.chunkType}"`);
-  }
-  return new Error(
-    `Received ${error.chunkType} for missing ${error.partType} part with ID "${error.id}".`,
-  );
 }
