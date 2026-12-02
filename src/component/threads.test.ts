@@ -413,6 +413,55 @@ describe("threads", () => {
     expect(result.cursor).toBeTruthy();
   });
 
+  test("deleting a thread drops its turns' records within each transaction's limit", async () => {
+    vi.useFakeTimers();
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "Go." } }],
+    });
+    await t.run(async (ctx) => {
+      const turnId = await ctx.db.insert("turns", {
+        threadId,
+        order: 0,
+        promptMessageId: messages[0]._id as Id<"messages">,
+        action: "generate",
+        retries: 0,
+        status: "ended",
+        attempt: 1,
+      });
+      for (let i = 0; i < 30; i++) {
+        await ctx.db.insert("records", {
+          key: `${turnId}:0:${i}`,
+          turnId,
+          step: 0,
+          toolCallId: `call-${i}`,
+          toolName: "tool",
+          input: {},
+          output: i,
+        });
+      }
+    });
+    const left = () =>
+      t.run(async (ctx) => ({
+        records: (await ctx.db.query("records").collect()).length,
+        turns: (await ctx.db.query("turns").collect()).length,
+      }));
+    await t.mutation(api.threads.deleteAllForThreadIdAsync, {
+      threadId,
+      limit: 10,
+    });
+    const first = await left();
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect({ first, last: await left() }).toEqual({
+      first: { records: 20, turns: 1 },
+      last: { records: 0, turns: 0 },
+    });
+    vi.useRealTimers();
+  });
+
   test("deleteAllForThreadIdAsync with multiple scheduled iterations", async () => {
     // Enable fake timers for scheduled function testing
     vi.useFakeTimers();
