@@ -1150,6 +1150,111 @@ describe("search.ts", () => {
       ]);
     });
 
+    it("reads the prompt's turn without recent messages, once beside search (#559)", async () => {
+      const threadId = await createTestThread("user559");
+      const vector = Array.from({ length: 128 }, (_, i) => (i === 0 ? 1 : 0));
+      const save = (
+        messages: { role: "user" | "assistant"; content: string }[],
+        vectors: (number[] | null)[],
+      ) =>
+        t.run((mutCtx) =>
+          saveMessages(mutCtx, components.agent, {
+            threadId,
+            userId: "user559",
+            messages,
+            embeddings: { model: "test-embedding", vectors },
+          }),
+        );
+      await save(
+        [
+          { role: "user", content: "The keyword is mango" },
+          { role: "assistant", content: "Noted" },
+        ],
+        [vector, null],
+      );
+      const { messages: saved } = await save(
+        [
+          { role: "user", content: "What was the keyword?" },
+          { role: "assistant", content: "Checking" },
+        ],
+        [null, null],
+      );
+
+      const result = await fetchContextWithPrompt(ctx, components.agent, {
+        ...baseArgs,
+        userId: "user559",
+        threadId,
+        prompt: undefined,
+        messages: undefined,
+        promptMessageId: saved[0]._id,
+        embeddingModel: new MockEmbeddingModelV4({
+          modelId: "test-embedding",
+          doEmbed: async ({ values }) => ({
+            embeddings: values.map(() => vector),
+            warnings: [],
+          }),
+        }),
+        contextOptions: {
+          recentMessages: 0,
+          searchOptions: {
+            vectorSearch: true,
+            limit: 1,
+            // Reaches the prompt's turn from the search hit before it.
+            messageRange: { before: 0, after: 2 },
+          },
+        },
+      });
+
+      expect(result.messages.map((m) => m.content)).toEqual([
+        "The keyword is mango",
+        "What was the keyword?",
+        "Checking",
+      ]);
+      expect([result.order, result.stepOrder]).toEqual([saved[0].order, 0]);
+    });
+
+    it("reads no history without recent messages when the prompt is pending or another thread's", async () => {
+      const threadId = await createTestThread("user559-guard");
+      const otherThreadId = await createTestThread("user559-guard");
+      const save = (
+        id: string,
+        messages: { role: "user" | "assistant"; content: string }[],
+        status: "pending" | "success" = "success",
+      ) =>
+        t.run((mutCtx) =>
+          saveMessages(mutCtx, components.agent, {
+            threadId: id,
+            userId: "user559-guard",
+            messages,
+            metadata: messages.map(() => ({ status })),
+          }),
+        );
+      await save(threadId, [
+        { role: "user", content: "Earlier question" },
+        { role: "assistant", content: "Earlier answer" },
+      ]);
+      const prompt = [{ role: "user" as const, content: "Prompt" }];
+      const { messages: pending } = await save(threadId, prompt, "pending");
+      const { messages: foreign } = await save(otherThreadId, prompt);
+
+      for (const prompt of [pending[0], foreign[0]]) {
+        const result = await fetchContextWithPrompt(ctx, components.agent, {
+          ...baseArgs,
+          userId: "user559-guard",
+          threadId,
+          prompt: undefined,
+          messages: undefined,
+          promptMessageId: prompt._id,
+          contextOptions: { recentMessages: 0 },
+        });
+        expect(result).toEqual({
+          messages: [],
+          order: undefined,
+          stepOrder: undefined,
+        });
+      }
+    });
+
     it("fills the recent window past a page the byte cap cut short", async () => {
       const threadId = await createTestThread("userBig");
       const big = "x".repeat(400_000);
