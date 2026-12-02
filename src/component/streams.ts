@@ -37,8 +37,10 @@ const MINUTE = 60 * SECOND;
 
 const MAX_DELTAS_PER_REQUEST = 1000;
 const MAX_DELTAS_PER_STREAM = 100;
-// Half the 16 MiB read and 32,000 document transaction limits, shared across a
-// step's streams, leaving room for the rest of finalizeMessage.
+// A backstop shared across a step's streams. finalizeMessage recovers under
+// transactionLimits of half of each limit's remaining room less one document,
+// at most 7 MiB and 15,999 documents, so those trip first where Convex
+// enforces transaction limits.
 export const MAX_MATERIALIZATION_BYTES = 8 * 1024 * 1024;
 export const MAX_MATERIALIZATION_ROWS = 16_000;
 export const MAX_MATERIALIZATION_STREAMS = 10;
@@ -955,7 +957,7 @@ export async function getStreamingMessagesWithMetadata(
         bytesRemaining -= convexValueSize(delta);
         if (--rowsRemaining < 0 || bytesRemaining < 0) {
           throw new Error(
-            `Delta logs for order ${order} exceed the ${MAX_MATERIALIZATION_BYTES} byte or ${MAX_MATERIALIZATION_ROWS} document recovery budget at stream ${streamingMessage._id}`,
+            `Delta logs for order ${order} exceed ${MAX_MATERIALIZATION_BYTES} bytes or ${MAX_MATERIALIZATION_ROWS} documents at stream ${streamingMessage._id}`,
           );
         }
         deltas.push(delta);

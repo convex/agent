@@ -1903,6 +1903,54 @@ describe("recovering an ended reply's streamed text", () => {
     );
     expect(page[0]?.message).toEqual({ role: "user", content: "Next." });
   });
+
+  test.each([
+    {
+      name: "no streams",
+      streamed: false,
+      ended: [["success", undefined, 0]],
+      reported: [["update", "success", 0]],
+    },
+    {
+      name: "streams",
+      streamed: true,
+      ended: failedEmpty(),
+      reported: [["update", "failed", 0]],
+    },
+  ])(
+    "ends a reply with $name in a mutation that has read nearly all it can",
+    async ({ streamed, ended, reported }) => {
+      const { t, ids, streamIds, replies, reportsOf } = await pendingReplies([
+        500_000,
+      ]);
+      if (!streamed) {
+        await t.mutation((ctx) =>
+          ctx.runMutation(agent.streams.deleteStreamSync, {
+            streamId: streamIds[0]!,
+          }),
+        );
+      }
+      const ballast: GenericId<"ballast">[] = [];
+      for (let i = 0; i < 15; i++) {
+        ballast.push(
+          await t.run((ctx) =>
+            ctx.db.insert("ballast", { blob: "x".repeat(1_000_000) }),
+          ),
+        );
+      }
+      await t.mutation(async (ctx) => {
+        for (const id of ballast) await ctx.db.get("ballast", id);
+        await ctx.runMutation(agent.messages.finalizeMessage, {
+          messageId: ids[0]!,
+          result: { status: "success" },
+          onSaveMessages: await createFunctionHandle(hooks.hook.record),
+        });
+      });
+      expect(await replies()).toEqual([ended]);
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      expect(await reportsOf(ids[0]!)).toEqual([reported]);
+    },
+  );
 });
 
 describe("late saves racing a failed pending message (issue #320)", () => {
