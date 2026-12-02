@@ -3,6 +3,7 @@ import { mergedStream, stream } from "convex-helpers/server/stream";
 import {
   paginationOptsValidator,
   type FunctionHandle,
+  type TransactionLimits,
   type WithoutSystemFields,
 } from "convex/server";
 import { ConvexError, type ObjectType } from "convex/values";
@@ -734,15 +735,17 @@ export const finalizeMessage = mutation({
       );
       return;
     }
-    // See if we can add any in-progress data
     if (!message.message?.content.length) {
-      const { messages, materializationFailures, streamsToRelease } =
-        await getStreamingMessagesWithMetadata(ctx, message, result);
-      if (materializationFailures.length > 0) {
-        console.error(
-          "Failed to materialize persisted assistant streams",
-          materializationFailures,
+      let recovered;
+      try {
+        const transactionLimits = await recoveryLimits(ctx);
+        recovered = await ctx.runMutation(
+          internal.messages._recoverReply,
+          { messageId, result },
+          { transactionLimits },
         );
+      } catch (error) {
+        console.error("Failed to recover persisted assistant streams", error);
         await markPendingMessageFailed(
           ctx,
           message,
@@ -751,34 +754,7 @@ export const finalizeMessage = mutation({
         );
         return;
       }
-      if (messages.length > 0) {
-        // Nested so an oversized recovered message rolls back on its own and
-        // the pending message is marked failed instead of stuck.
-        let recovered;
-        try {
-          ({ messages: recovered } = await ctx.runMutation(
-            api.messages.addMessages,
-            {
-              messages,
-              threadId: message.threadId,
-              agentName: message.agentName,
-              failPendingSteps: false,
-              pendingMessageId: messageId,
-              userId: message.userId,
-              embeddings: undefined,
-            },
-          ));
-        } catch (error) {
-          console.error("Failed to persist recovered assistant streams", error);
-          await markPendingMessageFailed(
-            ctx,
-            message,
-            result.status === "failed" ? result.error : STREAM_RECOVERY_FAILURE,
-            onSaveMessages,
-          );
-          return;
-        }
-        await releaseStreamFileOwnershipByIds(ctx, streamsToRelease);
+      if (recovered) {
         // Reported here, not by the nested save, so a report that can't be
         // scheduled fails the finalize instead of reading as failed recovery.
         await reportSavedMessages(
@@ -805,6 +781,69 @@ export const finalizeMessage = mutation({
         { kind: "update", doc: { ...message, status: "success" } },
       ]);
     }
+  },
+});
+
+/**
+ * A recovery may use half of what each of the transaction's limits has left,
+ * so the app mutation that called finalizeMessage keeps the other half
+ * however many replies it ends. A limit trips on the read or write that
+ * crosses it, so each cap leaves room for one more document.
+ */
+async function recoveryLimits(ctx: MutationCtx): Promise<TransactionLimits> {
+  const metrics = await ctx.meta.getTransactionMetrics();
+  const limits: TransactionLimits = {};
+  for (const key of RECOVERY_METRICS) {
+    const crossing = key.startsWith("bytes") ? MAX_DOCUMENT_BYTES : 1;
+    const limit = Math.floor(metrics[key].remaining / 2) - crossing;
+    if (limit <= 0) throw new Error(`No ${key} left to recover streams`);
+    limits[key] = limit;
+  }
+  return limits;
+}
+const MAX_DOCUMENT_BYTES = 1024 * 1024;
+const RECOVERY_METRICS = [
+  "bytesRead",
+  "bytesWritten",
+  "databaseQueries",
+  "documentsRead",
+  "documentsWritten",
+] as const;
+
+/**
+ * Writes what a pending reply's streams carried into it, or throws and
+ * writes nothing. Null when its streams carried nothing.
+ */
+export const _recoverReply = internalMutation({
+  args: {
+    messageId: v.id("messages"),
+    result: v.union(
+      v.object({ status: v.literal("success") }),
+      v.object({ status: v.literal("failed"), error: v.string() }),
+    ),
+  },
+  returns: v.union(v.null(), v.array(vMessageDoc)),
+  handler: async (ctx, { messageId, result }) => {
+    const message = await ctx.db.get("messages", messageId);
+    assert(message, `Message ${messageId} not found`);
+    const { messages, materializationFailures, streamsToRelease } =
+      await getStreamingMessagesWithMetadata(ctx, message, result);
+    if (materializationFailures.length > 0) {
+      throw new Error(
+        `Failed to materialize persisted assistant streams: ${JSON.stringify(materializationFailures)}`,
+      );
+    }
+    if (messages.length === 0) return null;
+    const saved = await addMessagesHandler(ctx, {
+      messages,
+      threadId: message.threadId,
+      agentName: message.agentName,
+      failPendingSteps: false,
+      pendingMessageId: messageId,
+      userId: message.userId,
+    });
+    await releaseStreamFileOwnershipByIds(ctx, streamsToRelease);
+    return saved.messages;
   },
 });
 

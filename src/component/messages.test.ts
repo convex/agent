@@ -1167,7 +1167,10 @@ describe("agent", () => {
     },
     {
       name: "several streams recovered in order",
-      streams: [fill(2, largeDelta), fill(2, largeDelta)],
+      streams: [
+        fill(2, Math.floor(largeDelta / 2)),
+        fill(2, Math.floor(largeDelta / 2)),
+      ],
     },
   ])("recovers every accepted delta: $name", async ({ streams }) => {
     const { streamIds, addText, finalize, recoveredTexts } =
@@ -1672,20 +1675,21 @@ describe("recovering an ended reply's streamed text", () => {
     );
 
   test("recovers a reply ended in a transaction of its own whose text fits one", async () => {
-    const { t, ids, replies, reportsOf } = await pendingReplies([7_500_000]);
+    const { t, ids, replies, reportsOf } = await pendingReplies([3_000_000]);
     await endAlone(t, ids[0]!);
     await t.finishAllScheduledFunctions(vi.runAllTimers);
-    expect(await replies()).toEqual([steps(15)]);
+    expect(await replies()).toEqual([steps(6)]);
     expect(await reportsOf(ids[0]!)).toEqual([
       [
         ["update", "success", 500_000],
-        ...Array(14).fill(["insert", "success", 500_000]),
+        ...Array(5).fill(["insert", "success", 500_000]),
       ],
     ]);
   });
 
   // String content is stored as "" with its text in the row's text, so the
-  // write must survive however the reply's streamed text is recovered.
+  // write must survive however the reply's streamed text is recovered. A
+  // 7.5 MB reply doesn't fit half a transaction, so every ending fails it.
   test.each([
     { ending: { status: "success" as const }, write: "updateMessage" },
     {
@@ -1727,7 +1731,7 @@ describe("recovering an ended reply's streamed text", () => {
           messageIds: [messageId],
         }),
       );
-      expect(reply).toMatchObject({ status: ending.status, message, text });
+      expect(reply).toMatchObject({ status: "failed", message, text });
       const named = (
         await t.run((ctx) => ctx.db.query("reports").collect())
       ).filter((r) => r.messages.some((m) => m.messageId === messageId));
@@ -1738,7 +1742,7 @@ describe("recovering an ended reply's streamed text", () => {
           {
             messageId,
             kind: "update",
-            status: ending.status,
+            status: "failed",
             text: text.length,
           },
         ],
