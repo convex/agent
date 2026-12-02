@@ -631,8 +631,8 @@ export async function generateAndSaveEmbeddings(
  * with search context, recent messages, input messages, then prompt messages.
  * If there is a promptMessageId and prompt message(s) provided, it will splice
  * the prompt messages into the history to replace the promptMessageId message,
- * but still be followed by any existing messages that were in response to the
- * promptMessageId message.
+ * but still be followed by the response to it that the generation continues:
+ * through its last tool step, without the answer generating again replaces.
  */
 export async function fetchContextWithPrompt(
   ctx: ActionCtx,
@@ -725,7 +725,9 @@ export async function fetchPromptContext(
   let existingResponseDocs: MessageDoc[] = [];
   if (promptMessage) {
     prePromptDocs = recentMessages.slice(0, promptMessageIndex);
-    existingResponseDocs = recentMessages.slice(promptMessageIndex + 1);
+    existingResponseDocs = unansweredResponse(
+      recentMessages.slice(promptMessageIndex + 1),
+    );
     if (promptArray.length === 0) {
       // If they didn't override the prompt, use the existing prompt message.
       if (promptMessage.message) {
@@ -804,6 +806,29 @@ export async function fetchPromptContext(
     stepOrder: promptMessage?.stepOrder,
     savedCalls: continuation?.savedCalls,
   };
+}
+
+// A response is continued from its last unanswered message: tool results the
+// model has not answered, or tool calls still waiting on theirs. The assistant
+// messages after it are the prompt's answer, which generating again replaces,
+// as the AI SDK's regenerate does, or they would be sent as a prefill (#562).
+function unansweredResponse(docs: MessageDoc[]) {
+  let end = docs.length;
+  while (end > 0 && !isUnanswered(docs[end - 1].message)) end--;
+  return docs.slice(0, end);
+}
+
+function isUnanswered(message: MessageDoc["message"]) {
+  return (
+    message?.role === "tool" ||
+    (message?.role === "assistant" &&
+      Array.isArray(message.content) &&
+      message.content.some(
+        (part) =>
+          part.type === "tool-approval-request" ||
+          (part.type === "tool-call" && !part.providerExecuted),
+      ))
+  );
 }
 
 // Read before the context handler runs and from copies, since the messages

@@ -13,7 +13,7 @@ import {
   type StorageActionWriter,
   type StorageReader,
 } from "convex/server";
-import type { MessageDoc } from "../../validators.js";
+import type { Message, MessageDoc } from "../../validators.js";
 import type { ActionCtx, QueryCtx } from "./types.js";
 import {
   embedMany,
@@ -827,13 +827,12 @@ describe("search.ts", () => {
         contextOptions: { recentMessages: 10 },
       });
 
-      expect(result.messages).toHaveLength(3);
+      expect(result.messages).toHaveLength(2);
       expect(result.messages[0].content).toBe("Before prompt");
       expect(result.messages[1]).toEqual({
         role: "user",
         content: "New replacement prompt",
       });
-      expect(result.messages[2].content).toBe("After prompt");
       expect(result.order).toBe(2);
     });
 
@@ -871,10 +870,9 @@ describe("search.ts", () => {
         contextOptions: { recentMessages: 10 },
       });
 
-      expect(result.messages).toHaveLength(3);
+      expect(result.messages).toHaveLength(2);
       expect(result.messages[0].content).toBe("Before prompt");
       expect(result.messages[1].content).toBe("Original prompt");
-      expect(result.messages[2].content).toBe("After prompt");
     });
 
     it("should handle complex message ordering correctly", async () => {
@@ -915,11 +913,10 @@ describe("search.ts", () => {
         contextOptions: { recentMessages: 10 },
       });
 
-      expect(result.messages).toHaveLength(4);
+      expect(result.messages).toHaveLength(3);
       expect(result.messages[0].content).toBe("Context 1"); // Pre-prompt
       expect(result.messages[1].content).toBe("Input message"); // Input messages
       expect(result.messages[2].content).toBe("New prompt"); // New prompt
-      expect(result.messages[3].content).toBe("Context 2"); // Post-prompt
     });
 
     it("should handle empty context and messages", async () => {
@@ -1008,13 +1005,12 @@ describe("search.ts", () => {
         contextOptions: { recentMessages: 10 },
       });
 
-      expect(result.messages).toHaveLength(3);
+      expect(result.messages).toHaveLength(2);
       expect(result.messages[0].content).toBe("Before prompt");
       expect(result.messages[1]).toEqual({
         role: "user",
         content: "New replacement prompt",
       });
-      expect(result.messages[2].content).toBe("Assistant response");
       // The prompt is the second user message, each on a new order.
       expect(result.order).toBe(1);
       expect(result.stepOrder).toBe(0);
@@ -1111,9 +1107,7 @@ describe("search.ts", () => {
     });
     it("keeps the whole order being continued when it is longer than the window (#433)", async () => {
       const threadId = await createTestThread("user433");
-      const save = (
-        messages: { role: "user" | "assistant"; content: string }[],
-      ) =>
+      const save = (messages: Message[]) =>
         t.run((mutCtx) =>
           saveMessages(mutCtx, components.agent, {
             threadId,
@@ -1126,13 +1120,31 @@ describe("search.ts", () => {
         { role: "user", content: "Earlier question" },
         { role: "assistant", content: "Earlier answer" },
       ]);
-      const steps = Array.from({ length: 1_103 }, (_, i) => ({
-        role: "assistant" as const,
-        content: `Step ${i + 1}`,
-      }));
+      const steps = Array.from({ length: 1_102 }, (_, i): Message => {
+        const toolCallId = `call-${i >> 1}`;
+        return i % 2
+          ? {
+              role: "tool",
+              content: [
+                {
+                  type: "tool-result",
+                  toolCallId,
+                  toolName: "step",
+                  output: { type: "text", value: `Step ${i}` },
+                },
+              ],
+            }
+          : {
+              role: "assistant",
+              content: [
+                { type: "tool-call", toolCallId, toolName: "step", input: {} },
+              ],
+            };
+      });
       const { messages: saved } = await save([
         { role: "user", content: "Prompt" },
         ...steps,
+        { role: "assistant", content: "Answer" },
       ]);
 
       const result = await fetchContextWithPrompt(ctx, components.agent, {
@@ -1144,19 +1156,16 @@ describe("search.ts", () => {
         promptMessageId: saved[0]._id,
       });
 
-      expect(result.messages.map((m) => m.content)).toEqual([
-        "Prompt",
-        ...steps.map((s) => s.content),
+      expect(result.messages).toMatchObject([
+        { role: "user", content: "Prompt" },
+        ...steps,
       ]);
     });
 
     it("reads the prompt's turn without recent messages, once beside search (#559)", async () => {
       const threadId = await createTestThread("user559");
       const vector = Array.from({ length: 128 }, (_, i) => (i === 0 ? 1 : 0));
-      const save = (
-        messages: { role: "user" | "assistant"; content: string }[],
-        vectors: (number[] | null)[],
-      ) =>
+      const save = (messages: Message[], vectors: (number[] | null)[]) =>
         t.run((mutCtx) =>
           saveMessages(mutCtx, components.agent, {
             threadId,
@@ -1175,9 +1184,30 @@ describe("search.ts", () => {
       const { messages: saved } = await save(
         [
           { role: "user", content: "What was the keyword?" },
-          { role: "assistant", content: "Checking" },
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "tool-call",
+                toolCallId: "c1",
+                toolName: "lookup",
+                input: {},
+              },
+            ],
+          },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: "c1",
+                toolName: "lookup",
+                output: { type: "text", value: "Checking" },
+              },
+            ],
+          },
         ],
-        [null, null],
+        [null, null, null],
       );
 
       const result = await fetchContextWithPrompt(ctx, components.agent, {
@@ -1205,10 +1235,11 @@ describe("search.ts", () => {
         },
       });
 
-      expect(result.messages.map((m) => m.content)).toEqual([
-        "The keyword is mango",
-        "What was the keyword?",
-        "Checking",
+      expect(result.messages).toMatchObject([
+        { content: "The keyword is mango" },
+        { content: "What was the keyword?" },
+        { role: "assistant", content: [{ toolCallId: "c1" }] },
+        { role: "tool", content: [{ toolCallId: "c1" }] },
       ]);
       expect([result.order, result.stepOrder]).toEqual([saved[0].order, 0]);
     });
@@ -1531,8 +1562,28 @@ describe("search.ts", () => {
           messages: [
             { role: "user", content: "Before prompt" },
             { role: "user", content: "Original prompt" },
-            { role: "assistant", content: "Existing response 1" },
-            { role: "assistant", content: "Existing response 2" },
+            {
+              role: "assistant",
+              content: [
+                {
+                  type: "tool-call",
+                  toolCallId: "c1",
+                  toolName: "lookup",
+                  input: {},
+                },
+              ],
+            },
+            {
+              role: "tool",
+              content: [
+                {
+                  type: "tool-result",
+                  toolCallId: "c1",
+                  toolName: "lookup",
+                  output: { type: "text", value: "Existing result" },
+                },
+              ],
+            },
           ],
           metadata: [{}, {}, {}, {}],
         });
@@ -1562,20 +1613,23 @@ describe("search.ts", () => {
           recent: expect.arrayContaining([
             expect.objectContaining({ content: "Before prompt" }),
           ]),
-          existingResponses: expect.arrayContaining([
-            expect.objectContaining({ content: "Existing response 1" }),
-            expect.objectContaining({ content: "Existing response 2" }),
-          ]),
+          existingResponses: [
+            expect.objectContaining({ role: "assistant" }),
+            expect.objectContaining({ role: "tool" }),
+          ],
           inputPrompt: expect.arrayContaining([
             expect.objectContaining({ content: "New replacement prompt" }),
           ]),
         }),
       );
 
-      expect(result.messages).toHaveLength(4);
+      expect(result.messages.map((m) => m.role)).toEqual([
+        "user",
+        "assistant",
+        "tool",
+        "user",
+      ]);
       expect(result.messages[0].content).toBe("Before prompt");
-      expect(result.messages[1].content).toBe("Existing response 1");
-      expect(result.messages[2].content).toBe("Existing response 2");
       expect(result.messages[3].content).toBe("New replacement prompt");
     });
 
