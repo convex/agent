@@ -401,6 +401,9 @@ export async function startTurnGeneration<
         generationId,
         content: [],
         known: plan.known,
+        // Approved calls an approval continuation runs before step 0's
+        // prepareStep were saved with step 0, so they look up step 0's.
+        step: 0,
       }
     : undefined;
   const skipped = reemitted(turnResume?.replay);

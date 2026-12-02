@@ -2418,3 +2418,29 @@ test("a custom start() continuation: a crash after its first step's mutation too
     orders: (await s.orders()).map((o) => o.item).sort(),
   }).toEqual({ retried: true, secondModelCalls: 1, orders: ["book", "pen"] });
 });
+
+test.each(["call_0", "call_1"])(
+  "after a retry replays step 0, a real step 1 call with id %s runs its mutation tool",
+  async (stepOneId) => {
+    const s = await sent();
+    steps.push(
+      toolStep([{ id: "call_0", tool: "lookup" }]),
+      new Error("socket hang up"),
+    );
+    const restore = crashOnce();
+    await s.drain();
+    restore();
+    const retried = await s.retry();
+    // Step 0 replays from its rows; step 1 is a real model call, which may
+    // reuse step 0's id, as providers that number calls per step do.
+    steps.push(
+      toolStep([{ id: stepOneId, tool: "place", input: { item: "book" } }]),
+      answer("Placed."),
+    );
+    await s.drain();
+    expect({ retried, orders: (await s.orders()).length }).toEqual({
+      retried: true,
+      orders: 1,
+    });
+  },
+);

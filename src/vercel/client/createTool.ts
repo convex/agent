@@ -471,12 +471,14 @@ export function wrapTools(
         : ({ ...tool } as Tool);
       // A replayed step's calls give the model what they gave it, errors
       // included, with toModelOutput applied once; a crashed step's
-      // unrecorded calls run again.
+      // unrecorded calls and a real step's calls run, whatever their ids.
       out.execute = function (
         input: unknown,
         options: ToolExecutionOptions<any>,
       ) {
-        const known = generation.known.get(options.toolCallId);
+        const known = generation.known[generation.step]?.get(
+          options.toolCallId,
+        );
         if (known?.type === "error-text" || known?.type === "error-json") {
           return Promise.reject(
             new Error(
@@ -492,13 +494,15 @@ export function wrapTools(
         return execute.call(out, input, options);
       } as typeof execute;
       const toModelOutput = tool.toModelOutput;
-      if (toModelOutput || generation.known.size > 0) {
+      if (toModelOutput || generation.known.length > 0) {
         out.toModelOutput = (options: {
           toolCallId: string;
           input: unknown;
           output: unknown;
         }) => {
-          const known = generation.known.get(options.toolCallId);
+          const known = generation.known[generation.step]?.get(
+            options.toolCallId,
+          );
           if (known) return known;
           if (toModelOutput) return toModelOutput.call(out, options as never);
           const { output } = options;

@@ -76,8 +76,13 @@ export type GenerationState = {
   generationId: string;
   /** The content the model has produced in the current step so far. */
   content: LanguageModelV4Content[];
-  /** What the replayed steps' calls gave the model, by call. */
-  known: Map<string, ToolResultOutput>;
+  /**
+   * What the replayed steps' calls gave the model, by step index, then by
+   * call: a real later step may reuse a replayed call's id.
+   */
+  known: Map<string, ToolResultOutput>[];
+  /** The step index stepModels last handed a model for: the running step. */
+  step: number;
 };
 
 type Step = {
@@ -214,12 +219,10 @@ function outputsOf(messages: ModelMessage[]) {
  */
 export function replayPlan(resume: TurnResume) {
   const steps: Step[] = [];
-  const known = new Map<string, ToolResultOutput>();
+  const known: Map<string, ToolResultOutput>[] = [];
   for (const { messages } of resume.replay ?? []) {
     steps.push(stepOf(messages));
-    for (const [id, output] of outputsOf(docsToModelMessages(messages))) {
-      known.set(id, output);
-    }
+    known.push(outputsOf(docsToModelMessages(messages)));
   }
   const saved = steps.length;
   const recorded = (resume.calls ?? [])
@@ -384,6 +387,9 @@ export function stepModels(
 ) {
   return (stepNumber: number, chosen: LanguageModel): LanguageModelV4 => {
     const model = resolveLanguageModel(chosen);
+    // wrapTools' execute and toModelOutput read state.step to look up only
+    // this step's replayed results.
+    state.step = stepNumber;
     const step = plan.steps[stepNumber];
     if (step) return replayed(model, step, state);
     if (replayOnly) {
