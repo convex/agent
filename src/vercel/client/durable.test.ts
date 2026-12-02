@@ -2204,3 +2204,115 @@ test("a plain generation's step with a local and a provider-executed approval: t
     last: "Done.",
   });
 });
+
+/** A turn waiting on its request, then replaced by a send at a new prompt. */
+async function replacedWhileWaiting() {
+  const s = await waiting();
+  await s.t.mutation((ctx) =>
+    chat.saveMessage(ctx, {
+      threadId: s.ids.threadId,
+      prompt: "Something else.",
+      generate: respond,
+    }),
+  );
+  steps.push(answer("Other."));
+  await s.drain();
+  return s;
+}
+
+test("a plain generation at a replaced turn's request's decision, after the decision's turn crashed past its approved call, does not run the call again", async () => {
+  const s = await replacedWhileWaiting();
+  steps.push(new Error("socket hang up"));
+  const restore = crashOnce();
+  const { messageId } = await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId: s.approvalId,
+      generate: respond,
+    }),
+  );
+  await s.drain();
+  restore();
+  await s.t.action((ctx) =>
+    text(
+      ctx,
+      { threadId: s.ids.threadId, promptMessageId: messageId },
+      scripted("Done."),
+    ),
+  );
+  expect({
+    orders: (await s.orders()).length,
+    results: await results(s),
+  }).toEqual({ orders: 1, results: 1 });
+});
+
+test("a send at a replaced turn's request's decision, after the decision's turn failed, answers it and runs the approved call once", async () => {
+  const s = await replacedWhileWaiting();
+  steps.push(new Error("socket hang up"));
+  const { messageId } = await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId: s.approvalId,
+      generate: respond,
+    }),
+  );
+  await s.drain();
+  await s.t.mutation((ctx) =>
+    chat.saveMessages(ctx, {
+      threadId: s.ids.threadId,
+      promptMessageId: messageId,
+      messages: [],
+      generate: respond,
+    }),
+  );
+  steps.push(answer("From the decision."));
+  await s.drain();
+  expect({
+    orders: (await s.orders()).length,
+    results: await results(s),
+    answers: (await s.rows()).filter(
+      (r) => r[0] === "assistant" && r[1] === "success" && r[2],
+    ),
+  }).toEqual({
+    orders: 1,
+    results: 1,
+    answers: [
+      ["assistant", "success", "From the decision."],
+      ["assistant", "success", "Other."],
+    ],
+  });
+});
+
+test("a send at a replaced turn's request's decision, after the decision's turn answered, saves the approved call's result once", async () => {
+  const s = await replacedWhileWaiting();
+  const { messageId } = await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId: s.approvalId,
+      generate: respond,
+    }),
+  );
+  steps.push(answer("Placed."));
+  await s.drain();
+  await s.t.mutation((ctx) =>
+    chat.saveMessages(ctx, {
+      threadId: s.ids.threadId,
+      promptMessageId: messageId,
+      messages: [],
+      generate: respond,
+    }),
+  );
+  steps.push(answer("Again."));
+  await s.drain();
+  expect({
+    orders: (await s.orders()).length,
+    results: await results(s),
+    // The order's newest reply: rows are listed by order, so "Other." at the
+    // later order comes last.
+    reply: (await s.rows()).filter((r) => r[0] === "assistant" && r[2]).at(-2),
+  }).toEqual({
+    orders: 1,
+    results: 1,
+    reply: ["assistant", "success", "Again."],
+  });
+});

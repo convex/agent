@@ -64,6 +64,7 @@ import {
   endingOf,
   heldFrom,
   reopenedSince,
+  requestOf,
   turnsTouchedBy,
 } from "./stamps.js";
 import {
@@ -612,9 +613,10 @@ export async function addMessagesHandler(
     prompt?.message ??
     (promptMessageId &&
       (await getInScope(ctx, "messages", promptMessageId, { threadId })));
+  const requestStep = await requestStepOf(ctx, promptMessage || undefined);
   const { messages, vectors, claims } = await claimResults(
     ctx,
-    promptMessage,
+    requestStep,
     given,
     givenEmbeddings?.vectors,
     pendingMessageId !== undefined || finishStreamId !== undefined,
@@ -929,14 +931,39 @@ export async function addMessagesHandler(
     messages: toReturn.map(publicMessage),
     ...(streamId ? { streamId } : {}),
     // A decision on a turn's request: its approved calls are that step's.
-    ...(promptMessage?.turnId && promptMessage.step !== undefined
+    ...(requestStep
       ? {
           resume: {
-            requestStepKey: `${promptMessage.turnId}:${promptMessage.step}`,
+            requestStepKey: `${requestStep.turnId}:${requestStep.step}`,
           },
         }
       : {}),
   };
+}
+
+/**
+ * The turn step whose records a save at `prompt` claims, and whose key a
+ * plain generation at it runs approved calls under: the prompt row's own
+ * stamp, or, for a decision or tool output respond saved plain (its
+ * request's turn no longer waited), the stamp of the request it answers
+ * (stamps.ts's requestOf). A plain decision on a plain request has neither.
+ */
+async function requestStepOf(ctx: MutationCtx, prompt?: Doc<"messages">) {
+  if (!prompt) return undefined;
+  if (prompt.turnId && prompt.step !== undefined) {
+    return { turnId: prompt.turnId, step: prompt.step };
+  }
+  if (prompt.message?.role !== "tool") return undefined;
+  const rows = await orderedMessagesStream(ctx, {
+    threadId: prompt.threadId,
+    sortOrder: "asc",
+    startOrder: prompt.order,
+    startOrderBound: "eq",
+  }).collect();
+  const request = requestOf(rows, prompt);
+  return request?.turnId && request.step !== undefined
+    ? { turnId: request.turnId, step: request.step }
+    : undefined;
 }
 
 /** The pending messages at an order: few, as each generation has one. */

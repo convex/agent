@@ -115,6 +115,48 @@ export async function reopenedSince(
 type Message = { message: { role: string; content: unknown } };
 
 /**
+ * The row at a decision's or tool output's order that asked for those
+ * approvals or made those calls, found as search.ts's approvalContinuation
+ * finds it: the last assistant row before the prompt that has them. Its turn
+ * and step are where the approved calls record, whether or not the decision
+ * row carries them (respond saves a decision plain once its request's turn
+ * no longer waits).
+ */
+export function requestOf(rows: Doc<"messages">[], prompt: Doc<"messages">) {
+  type Part = {
+    type: string;
+    approvalId?: string;
+    toolCallId?: string;
+  };
+  const partsOf = (row: Doc<"messages">) =>
+    Array.isArray(row.message?.content) ? (row.message.content as Part[]) : [];
+  if (prompt.message?.role !== "tool") return undefined;
+  const answered = new Set(
+    partsOf(prompt).flatMap((p) =>
+      p.type === "tool-approval-response" ? [p.approvalId] : [],
+    ),
+  );
+  const outputs = new Set(
+    partsOf(prompt).flatMap((p) =>
+      p.type === "tool-result" ? [p.toolCallId] : [],
+    ),
+  );
+  return rows
+    .filter(
+      (row) =>
+        row.stepOrder < prompt.stepOrder &&
+        row.message?.role === "assistant" &&
+        partsOf(row).some(
+          (p) =>
+            (p.type === "tool-approval-request" &&
+              answered.has(p.approvalId)) ||
+            (p.type === "tool-call" && outputs.has(p.toolCallId)),
+        ),
+    )
+    .at(-1);
+}
+
+/**
  * A save's results of the calls a turn's request step recorded. A result
  * another row already saved is left out, and a row left with no content is
  * not saved. The rest claim their records once saved. A save left with
@@ -123,20 +165,19 @@ type Message = { message: { role: string; content: unknown } };
  */
 export async function claimResults<M extends Message>(
   ctx: MutationCtx,
-  prompt: Doc<"messages"> | null | undefined | "",
+  requestStep: { turnId: Id<"turns">; step: number } | undefined,
   messages: M[],
   vectors: (number[] | null)[] | undefined,
   ends: boolean,
 ) {
-  const records =
-    prompt && prompt.turnId && prompt.step !== undefined
-      ? await ctx.db
-          .query("records")
-          .withIndex("turnId_step", (q) =>
-            q.eq("turnId", prompt.turnId!).eq("step", prompt.step!),
-          )
-          .collect()
-      : [];
+  const records = requestStep
+    ? await ctx.db
+        .query("records")
+        .withIndex("turnId_step", (q) =>
+          q.eq("turnId", requestStep.turnId).eq("step", requestStep.step),
+        )
+        .collect()
+    : [];
   if (records.length === 0) return { messages, vectors, claims: [] };
   const saved = new Set<string>();
   for (const r of records) {

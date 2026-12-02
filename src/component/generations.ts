@@ -23,6 +23,7 @@ import {
   getInScope,
   settleStream,
 } from "./streams.js";
+import { requestOf } from "./stamps.js";
 import type { MessageDoc } from "../validators.js";
 
 // The durable module: a turn is answered by the one generation its job hands
@@ -357,46 +358,14 @@ function callsAt(ctx: MutationCtx, turnId: Id<"turns">, step: number) {
 
 /**
  * When a turn's prompt is a decision or tool output row, the step key of the
- * request it answers, found as search.ts's approvalContinuation finds it: the
- * row at its order that asked for those approvals or made those calls. The
- * approved calls the generation runs first record under this key, whichever
- * turn runs them, so a later turn at another decision of the same request
- * (or a send at a crashed continuation's decision) finds them and doesn't
- * run them again.
+ * request it answers (stamps.ts's requestOf). The approved calls the
+ * generation runs first record under this key, whichever turn runs them, so a
+ * later turn at another decision of the same request (or a send at a crashed
+ * continuation's decision) finds them and doesn't run them again.
  */
 function requestStepKeyOf(rows: Doc<"messages">[], promptId: Id<"messages">) {
-  type Part = {
-    type: string;
-    approvalId?: string;
-    toolCallId?: string;
-  };
-  const partsOf = (row: Doc<"messages">) =>
-    Array.isArray(row.message?.content) ? (row.message.content as Part[]) : [];
   const prompt = rows.find((row) => row._id === promptId);
-  if (prompt?.message?.role !== "tool") return undefined;
-  const answered = new Set(
-    partsOf(prompt).flatMap((p) =>
-      p.type === "tool-approval-response" ? [p.approvalId] : [],
-    ),
-  );
-  const outputs = new Set(
-    partsOf(prompt).flatMap((p) =>
-      p.type === "tool-result" ? [p.toolCallId] : [],
-    ),
-  );
-  const request = rows
-    .filter(
-      (row) =>
-        row.stepOrder < prompt.stepOrder &&
-        row.message?.role === "assistant" &&
-        partsOf(row).some(
-          (p) =>
-            (p.type === "tool-approval-request" &&
-              answered.has(p.approvalId)) ||
-            (p.type === "tool-call" && outputs.has(p.toolCallId)),
-        ),
-    )
-    .at(-1);
+  const request = prompt && requestOf(rows, prompt);
   return request?.turnId && request.step !== undefined
     ? stepKey(request.turnId, request.step)
     : undefined;
@@ -594,7 +563,14 @@ async function send(
       await writeMessage(ctx, doc, { turnPrompt: true });
     }
     prompt = doc;
-    follows ??= doc.turnId;
+    // A decision or output respond saved plain (its request's turn no longer
+    // waited) has no turnId: the new turn follows the request's turn, so
+    // othersAt doesn't hide the request row from approvalContinuation.
+    follows ??=
+      doc.turnId ??
+      (doc.message?.role === "tool"
+        ? requestOf(await rowsAt(ctx, doc), doc)?.turnId
+        : undefined);
   }
   // Turns at the prompt's order, and waiting turns before it, end. Both use
   // the sending call's hook. No live turn at another order is read.
