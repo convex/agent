@@ -158,7 +158,10 @@ export async function fetchRecentAndSearchMessages(
   const threadId = args.threadId;
   const targetMessageId =
     args.targetMessageId ?? args.upToAndIncludingMessageId;
-  if (threadId && opts.recentMessages !== 0) {
+  const numItems = opts.recentMessages ?? DEFAULT_RECENT_MESSAGES;
+  // The target's order is the turn being continued, not history, so it is
+  // read even when no recent messages are.
+  if (threadId && (numItems > 0 || targetMessageId)) {
     const fetchRecentPage = (numItems: number, cursor: string | null) =>
       ctx.runQuery(component.messages.listMessagesByThreadId, {
         threadId,
@@ -168,13 +171,13 @@ export async function fetchRecentAndSearchMessages(
         order: "desc",
         statuses: ["success"],
       });
-    const numItems = opts.recentMessages ?? DEFAULT_RECENT_MESSAGES;
-    let recent = await fetchRecentPage(numItems, null);
+    const windowSize = Math.max(numItems, 1);
+    let recent = await fetchRecentPage(windowSize, null);
     const page = [...recent.page];
     // The component cuts a page that reads too much short and asks for a split.
-    while (recent.pageStatus === "SplitRequired" && page.length < numItems) {
+    while (recent.pageStatus === "SplitRequired" && page.length < windowSize) {
       recent = await fetchRecentPage(
-        numItems - page.length,
+        windowSize - page.length,
         recent.continueCursor,
       );
       page.push(...recent.page);
@@ -214,7 +217,10 @@ export async function fetchRecentAndSearchMessages(
         page.at(-1)!.stepOrder > 0
       );
     }
-    const retained = trimIncompleteOldestOrder(sorted(page));
+    let retained = trimIncompleteOldestOrder(sorted(page));
+    if (numItems === 0 && !retained.some((m) => m._id === targetMessageId)) {
+      retained = [];
+    }
     included = new Set(retained.map((m) => m._id));
     recentMessages = filterOutOrphanedToolMessages(retained);
   }

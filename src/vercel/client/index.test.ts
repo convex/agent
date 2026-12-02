@@ -241,6 +241,19 @@ const fetchContextAction = app.action({
   },
 });
 
+const generateWithoutRecentMessages = app.action({
+  args: { threadId: v.string(), promptMessageId: v.string() },
+  handler: async (ctx, args) => {
+    const { savedMessages } = await agent.generateText(
+      ctx,
+      { threadId: args.threadId },
+      { promptMessageId: args.promptMessageId },
+      { contextOptions: { recentMessages: 0 } },
+    );
+    return savedMessages!.map(({ order, stepOrder }) => ({ order, stepOrder }));
+  },
+});
+
 const { api, internal, createTest } = app.defineModules({
   index: {
     captureRawBodies,
@@ -257,6 +270,7 @@ const { api, internal, createTest } = app.defineModules({
     generateTextWithThread,
     generateObjectWithThread,
     fetchContextAction,
+    generateWithoutRecentMessages,
   },
 });
 
@@ -604,5 +618,36 @@ describe("Agent context and search options", () => {
       contextOptions: { recentMessages: 1 },
     });
     expect(context.length).toBeGreaterThan(0);
+  });
+
+  test("generateText sends promptMessageId when recentMessages is 0 (#559)", async () => {
+    const t = createTest();
+    const threadId = await t.run(async (ctx) =>
+      createThread(ctx, components.agent, { userId: "11" }),
+    );
+    const save = (content: string) =>
+      t.run(async (ctx) =>
+        agent.saveMessage(ctx, {
+          threadId,
+          userId: "11",
+          message: { role: "user", content },
+        }),
+      );
+    await save("Earlier history");
+    const { messageId, message } = await save("Only send this prompt");
+
+    const saved = await t.action(api.index.generateWithoutRecentMessages, {
+      threadId,
+      promptMessageId: messageId,
+    });
+
+    expect(agentModel.doGenerateCalls.at(-1)!.prompt).toEqual([
+      { role: "system", content: "You are a test agent" },
+      {
+        role: "user",
+        content: [{ type: "text", text: "Only send this prompt" }],
+      },
+    ]);
+    expect(saved).toEqual([{ order: message.order, stepOrder: 1 }]);
   });
 });
