@@ -8,6 +8,7 @@ import type {
 import type { Context } from "@ai-sdk/provider-utils";
 import { streamText as streamTextAi, toUIMessageChunk } from "ai";
 import {
+  abortedElsewhere,
   compressUIMessageChunks,
   DEFAULT_STREAMING_OPTIONS,
   DeltaStreamer,
@@ -101,7 +102,8 @@ export async function streamText<
 > {
   type Tools = TOOLS extends undefined ? AgentTools : TOOLS;
   const { threadId } = options ?? {};
-  const { args, userId, order, stepOrder, promptMessageId, ...call } =
+  const streamsDeltas = Boolean(threadId && options.saveStreamDeltas);
+  const { args, userId, order, stepOrder, promptMessageId, streamId, ...call } =
     await startGeneration<
       StreamingTextArgs<AgentTools, TOOLS, OUTPUT, RUNTIME_CONTEXT>,
       Tools,
@@ -111,7 +113,13 @@ export async function streamText<
       ctx,
       component,
       streamTextArgs,
-      { ...options, endsFromHooks: true },
+      {
+        ...options,
+        endsFromHooks: true,
+        ...(streamsDeltas
+          ? { createStream: { format: "UIMessageChunk" } }
+          : {}),
+      },
       "streamText",
     );
 
@@ -131,7 +139,7 @@ export async function streamText<
       ? errorToString(deltasStopped.signal.reason)
       : undefined;
   const streamer =
-    threadId && options.saveStreamDeltas
+    threadId && streamsDeltas
       ? new DeltaStreamer(
           component,
           ctx,
@@ -149,6 +157,7 @@ export async function streamText<
             // The stream ends with the generation, after the parts the AI SDK
             // still delivers once aborted.
             abortSignal: undefined,
+            streamId,
           },
           {
             threadId,
@@ -267,8 +276,13 @@ export async function streamText<
       writeRest();
       await streamer?.flushAndStopAccepting();
       const writeFailed = streamer?.abortController.signal.aborted;
+      // A stream something else stopped is still named, so the save ends its
+      // reply as that stop left it.
       await endGeneration({
-        finishStreamId: writeFailed ? undefined : streamer?.streamId,
+        finishStreamId:
+          writeFailed && !(streamer && abortedElsewhere(streamer))
+            ? undefined
+            : streamer?.streamId,
       });
       // A failed last write aborted the stream, which the caller sees fail.
       if (writeFailed) {

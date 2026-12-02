@@ -247,6 +247,14 @@ export function mergeTransforms<TOOLS extends ToolSet>(
   return transforms;
 }
 
+// Streamers whose stream something else aborted, so their deltas were refused.
+const endedElsewhere = new WeakSet<object>();
+
+/** Something else, like a stop, ended the stream and refused its deltas. */
+export function abortedElsewhere(streamer: DeltaStreamer<any>): boolean {
+  return endedElsewhere.has(streamer);
+}
+
 /**
  * DeltaStreamer can be used to save a stream of "parts" by writing
  * batches of them in "deltas" to the database so clients can subscribe
@@ -305,6 +313,8 @@ export class DeltaStreamer<T> {
         parts: T[];
         fileRefs: Array<{ url: string; fileId: string }>;
       }>;
+      /** A stream already started, e.g. by the save of its pending message. */
+      streamId?: string;
     },
     public readonly metadata: {
       threadId: string;
@@ -325,16 +335,22 @@ export class DeltaStreamer<T> {
       materialize: config.materialize ?? null,
     };
     this.#finishHandledExternally = config.finishHandledExternally ?? false;
+    this.streamId = config.streamId;
     // Mutations can't use timers, and end long before a stream times out.
     this.#keepAliveStopped = !("runAction" in ctx);
+    this.#keepAlive();
     this.#nextParts = [];
     this.abortController = new AbortController();
     this.abortController.signal.addEventListener("abort", () =>
       this.#progress?.(),
     );
     if (config.abortSignal) {
+      const signal = config.abortSignal;
       const abortFromSignal = () => {
-        void this.#abort("abortSignal").catch(() => {
+        const reason = signal.reason
+          ? errorToString(signal.reason)
+          : "abortSignal";
+        void this.#abort(reason).catch(() => {
           // Best-effort cleanup — the stream timeout is the fallback.
         });
       };
@@ -363,6 +379,7 @@ export class DeltaStreamer<T> {
         );
       }
       this.streamId = await this.#creatingStreamIdPromise;
+      this.#keepAlive();
     }
     return this.streamId;
   }
@@ -530,7 +547,9 @@ export class DeltaStreamer<T> {
     this.#progress = undefined;
     this.#finishHandledExternally = true;
     await this.flushAndStopAccepting();
-    if (this.#endsInAbort()) return undefined;
+    // A stream aborted elsewhere is still named, so the save that hands it
+    // over ends its reply as that abort left it.
+    if (this.#endsInAbort() && !abortedElsewhere(this)) return undefined;
     await this.#creatingStreamIdPromise?.catch(() => {});
     return this.streamId;
   }
@@ -646,7 +665,8 @@ export class DeltaStreamer<T> {
       if (this.#stoppedAccepting && !this.#abortPromise) {
         return;
       }
-      await this.#abortDelta("async abort");
+      endedElsewhere.add(this);
+      await this.#abortDelta(await this.#abortReason());
       return;
     }
     this.#keepAlive();
@@ -665,6 +685,21 @@ export class DeltaStreamer<T> {
         this.#scheduleFlush();
       }
     }
+  }
+
+  /** A stream aborted out of band ends the generation with that abort's reason. */
+  async #abortReason() {
+    const listed = await this.ctx
+      .runQuery(this.component.streams.list, {
+        threadId: this.metadata.threadId,
+        startOrder: this.metadata.order,
+        statuses: ["aborted"],
+      })
+      .catch(() => []);
+    return (
+      listed.find((s) => s.streamId === this.streamId)?.abortReason ??
+      "async abort"
+    );
   }
 
   async #createDelta(): Promise<
@@ -819,7 +854,7 @@ export class DeltaStreamer<T> {
     }
     let abortFailure: { error: unknown } | undefined;
     try {
-      await this.ctx.runMutation(this.component.streams.abort, {
+      await this.ctx.runMutation(this.component.streams.fail, {
         streamId: this.streamId,
         reason,
       });

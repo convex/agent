@@ -108,6 +108,9 @@ export const insertBatch = mutation({
       args.vectors.map(async ({ messageId, ...v }) => {
         const embeddingId = await insertVector(ctx, args.vectorDimension, v);
         if (messageId) {
+          // Only the vector link, which an ended reply's fill drops with the
+          // vector (addMessagesHandler), so the fill mark stays.
+          // eslint-disable-next-line no-restricted-syntax
           await ctx.db.patch("messages", messageId, { embeddingId });
         }
         return embeddingId;
