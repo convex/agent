@@ -14,6 +14,7 @@ import type {
 } from "./types.js";
 import type { Message } from "../../validators.js";
 import { assert } from "convex-helpers";
+import { convertUint8ArrayToBase64 } from "@ai-sdk/provider-utils";
 import type { StorageReader } from "convex/server";
 
 export const MAX_FILE_SIZE = 1024 * 64;
@@ -34,7 +35,8 @@ type File = {
  * @param args.filename The filename to store.
  * @param args.sha256 The hex sha256 of the file, for example computed on the
  *   client to catch corruption in transfer. The blob is always hashed, and a
- *   mismatch throws before any existing file is reused.
+ *   mismatch throws before any existing file is reused. Either way, storage
+ *   verifies the bytes it writes against the blob's digest.
  * @returns The URL, fileId, and storageId of the stored file.
  */
 export async function storeFile(
@@ -56,11 +58,10 @@ export async function storeFile(
         "Read more in the docs.",
     );
   }
-  const hash = Array.from(
-    new Uint8Array(
-      await crypto.subtle.digest("SHA-256", await blob.slice().arrayBuffer()),
-    ),
-  )
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", await blob.slice().arrayBuffer()),
+  );
+  const hash = Array.from(digest)
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
   // Checked before reuse: a digest alone must not hand back a stored file.
@@ -88,7 +89,10 @@ export async function storeFile(
       },
     };
   }
-  const newStorageId = await ctx.storage.store(blob);
+  // Storage takes the digest base64 encoded; file hashes are hex.
+  const newStorageId = await ctx.storage.store(blob, {
+    sha256: convertUint8ArrayToBase64(digest),
+  });
   let newStorageRegistered = false;
   let cleanupAttempted = false;
   const cleanupNewStorage = async () => {
