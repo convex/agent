@@ -541,13 +541,12 @@ describe("Tool Approval Workflow", () => {
     expect(result.secondText).toBe("Done! I deleted test.txt.");
     // First call: user message + assistant (tool-call + approval-request)
     expect(result.firstSavedCount).toBeGreaterThanOrEqual(2);
-    // Second call: tool-result + assistant text
+    // Second call: assistant text
     expect(result.secondSavedCount).toBeGreaterThanOrEqual(1);
     // listMessages returns descending order:
     expect(result.threadMessageRoles).toEqual([
       "assistant", // final text
-      "tool", // tool-result
-      "tool", // approval-response
+      "tool", // approval-response and tool-result
       "assistant", // tool-call + approval-request
       "user", // prompt
     ]);
@@ -578,7 +577,6 @@ describe("Tool Approval Workflow", () => {
     // Same message ordering as approve flow.
     expect(result.threadMessageRoles).toEqual([
       "assistant",
-      "tool",
       "tool",
       "assistant",
       "user",
