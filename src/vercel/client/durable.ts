@@ -10,6 +10,7 @@ import type {
 import { APICallError } from "@ai-sdk/provider";
 import type { ToolResultOutput } from "@ai-sdk/provider-utils";
 import type { LanguageModel, ModelMessage } from "ai";
+import { RetryError } from "ai";
 import { resolveLanguageModel } from "ai/internal";
 import type { MessageDoc, Usage } from "../../validators.js";
 import { docsToModelMessages } from "../mapping.js";
@@ -21,14 +22,9 @@ export type Resume = {
   step: number;
   stepKey: string;
   done?: boolean;
-  replay?: { step: number; messages: MessageDoc[] }[];
-  calls?: {
-    toolCallId: string;
-    toolName: string;
-    input: unknown;
-    output: unknown;
-    content?: LanguageModelV4Content[];
-  }[];
+  replay: { step: number; messages: MessageDoc[] }[];
+  /** The model content each recorded call of the crashed step had read. */
+  calls?: { content?: LanguageModelV4Content[] }[];
 };
 
 /**
@@ -36,29 +32,31 @@ export type Resume = {
  * non-retryable error, which is the turn's answer.
  */
 export function failureOf(error: unknown): "retryable" | "final" {
-  const cause =
-    error instanceof Error && "lastError" in error
-      ? (error as { lastError: unknown }).lastError
-      : error;
+  const cause = RetryError.isInstance(error) ? error.lastError : error;
   return APICallError.isInstance(cause) && !cause.isRetryable
     ? "final"
     : "retryable";
 }
 
-/** On a tool ctx: the key of the step its calls belong to. */
-export const STEP_KEY = Symbol("stepKey");
-
-/** On a tool ctx: the turn's generation its tools belong to. */
+/** On a tool ctx: the generation its calls belong to. */
 export const GENERATION = Symbol("generation");
 
 export type GenerationState = {
   component: AgentComponent;
   threadId: string;
-  /** The turn's handle. */
-  generationId: string;
+  /** The turn's handle: none for a plain generation. */
+  generationId?: string;
+  /**
+   * The key of the step the calls running now belong to, which records them:
+   * a turn's generation's.
+   */
+  stepKey?: string;
   /** The content the model has produced in the current step so far. */
   content: LanguageModelV4Content[];
-  /** What the replayed steps' calls gave the model, by call. */
+  /**
+   * What the running step's replayed calls gave the model, by call. A later
+   * real step may reuse a replayed call's id.
+   */
   known: Map<string, ToolResultOutput>;
 };
 
@@ -93,7 +91,7 @@ function usageOf(u: Usage | undefined): LanguageModelV4Usage {
       text: u.textOutputTokens,
       reasoning: u.reasoningTokens,
     },
-    ...(u.raw ? { raw: u.raw as LanguageModelV4Usage["raw"] } : {}),
+    raw: u.raw as LanguageModelV4Usage["raw"],
   };
 }
 
@@ -113,10 +111,10 @@ function contentOf(messages: ModelMessage[]): LanguageModelV4Content[] {
       return m.content ? [{ type: "text", text: m.content }] : [];
     }
     return m.content.flatMap((p): LanguageModelV4Content[] => {
-      const options = "providerOptions" in p ? p.providerOptions : undefined;
-      const meta = options
-        ? { providerMetadata: options as SharedV4ProviderMetadata }
-        : {};
+      const meta = {
+        providerMetadata: (p as { providerOptions?: SharedV4ProviderMetadata })
+          .providerOptions,
+      };
       if (p.type === "text") return [{ type: "text", text: p.text, ...meta }];
       if (p.type === "reasoning") {
         return [{ type: "reasoning", text: p.text, ...meta }];
@@ -128,7 +126,7 @@ function contentOf(messages: ModelMessage[]): LanguageModelV4Content[] {
             toolCallId: p.toolCallId,
             toolName: p.toolName,
             input: JSON.stringify(p.input ?? {}),
-            ...(p.providerExecuted ? { providerExecuted: true } : {}),
+            providerExecuted: p.providerExecuted,
             ...meta,
           },
         ];
@@ -172,9 +170,7 @@ function stepOf(docs: MessageDoc[]): Step {
     content,
     finishReason: finishOf(content, assistant?.finishReason),
     usage: usageOf(assistant?.usage),
-    ...(assistant?.providerMetadata
-      ? { providerMetadata: assistant.providerMetadata }
-      : {}),
+    providerMetadata: assistant?.providerMetadata,
   };
 }
 
@@ -196,12 +192,10 @@ function outputsOf(messages: ModelMessage[]) {
  */
 export function replayPlan(resume: Resume) {
   const steps: Step[] = [];
-  const known = new Map<string, ToolResultOutput>();
-  for (const { messages } of resume.replay ?? []) {
+  const known: Map<string, ToolResultOutput>[] = [];
+  for (const { messages } of resume.replay) {
     steps.push(stepOf(messages));
-    for (const [id, output] of outputsOf(docsToModelMessages(messages))) {
-      known.set(id, output);
-    }
+    known.push(outputsOf(docsToModelMessages(messages)));
   }
   const saved = steps.length;
   const recorded = (resume.calls ?? [])
@@ -224,9 +218,7 @@ function partsOf(step: Step): LanguageModelV4StreamPart[] {
   step.content.forEach((c, i) => {
     const id = `r${i}`;
     if (c.type === "text" || c.type === "reasoning") {
-      const meta = c.providerMetadata
-        ? { providerMetadata: c.providerMetadata }
-        : {};
+      const meta = { providerMetadata: c.providerMetadata };
       parts.push(
         { type: `${c.type}-start`, id, ...meta },
         { type: `${c.type}-delta`, id, delta: c.text },
@@ -236,14 +228,8 @@ function partsOf(step: Step): LanguageModelV4StreamPart[] {
       parts.push(c as LanguageModelV4StreamPart);
     }
   });
-  parts.push({
-    type: "finish",
-    finishReason: step.finishReason,
-    usage: step.usage,
-    ...(step.providerMetadata
-      ? { providerMetadata: step.providerMetadata }
-      : {}),
-  });
+  const { content: _, ...end } = step;
+  parts.push({ type: "finish", ...end });
   return parts;
 }
 
@@ -255,15 +241,7 @@ function replayed(
   const wrapped = Object.create(model) as LanguageModelV4;
   wrapped.doGenerate = async () => {
     state.content = step.content;
-    return {
-      content: step.content,
-      finishReason: step.finishReason,
-      usage: step.usage,
-      ...(step.providerMetadata
-        ? { providerMetadata: step.providerMetadata }
-        : {}),
-      warnings: [],
-    };
+    return { ...step, warnings: [] };
   };
   wrapped.doStream = async () => {
     state.content = step.content;
@@ -297,7 +275,7 @@ function recording(
     const result = await model.doStream(options);
     const open = new Map<
       string,
-      { text: string; providerMetadata?: SharedV4ProviderMetadata }
+      Extract<LanguageModelV4Content, { type: "text" | "reasoning" }>
     >();
     return {
       ...result,
@@ -309,6 +287,7 @@ function recording(
           transform(part, controller) {
             if (part.type === "text-start" || part.type === "reasoning-start") {
               open.set(part.id, {
+                type: part.type === "text-start" ? "text" : "reasoning",
                 text: "",
                 providerMetadata: part.providerMetadata,
               });
@@ -318,24 +297,19 @@ function recording(
             ) {
               // As the AI SDK merges them: a delta's metadata replaces what
               // came before (Anthropic's signature_delta).
-              const o = open.get(part.id);
-              if (o) {
-                o.text += part.delta;
-                if (part.providerMetadata != null) {
-                  o.providerMetadata = part.providerMetadata;
-                }
+              const o = open.get(part.id)!;
+              o.text += part.delta;
+              if (part.providerMetadata != null) {
+                o.providerMetadata = part.providerMetadata;
               }
             } else if (
               part.type === "text-end" ||
               part.type === "reasoning-end"
             ) {
-              const o = open.get(part.id);
-              const providerMetadata =
-                part.providerMetadata ?? o?.providerMetadata;
+              const o = open.get(part.id)!;
               state.content.push({
-                type: part.type === "text-end" ? "text" : "reasoning",
-                text: o?.text ?? "",
-                ...(providerMetadata ? { providerMetadata } : {}),
+                ...o,
+                providerMetadata: part.providerMetadata ?? o.providerMetadata,
               });
             } else if (
               part.type === "tool-call" ||
@@ -363,7 +337,7 @@ export function stepModels(
   plan: ReturnType<typeof replayPlan>,
   state: GenerationState,
   replayOnly: boolean,
-) {
+): (stepNumber: number, chosen: LanguageModel) => LanguageModel {
   return (stepNumber: number, chosen: LanguageModel): LanguageModelV4 => {
     const model = resolveLanguageModel(chosen);
     const step = plan.steps[stepNumber];

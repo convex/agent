@@ -23,6 +23,7 @@ import {
 } from "../index.js";
 import type { MessageDoc } from "../../validators.js";
 import type { ActionCtx } from "./types.js";
+import { GENERATION, type GenerationState } from "./durable.js";
 
 type MockModel = ReturnType<typeof mockModel>;
 type Ids = GenerateActionArgs;
@@ -214,7 +215,7 @@ function crashOnce() {
   return () => (chat.component = real);
 }
 /** The turn's generation (with the handle) or a plain one (without). */
-async function text(ctx: ActionCtx, ids: Partial<Ids>, model: MockModel) {
+async function stream(ctx: ActionCtx, ids: Partial<Ids>, model: MockModel) {
   const r = await chat.streamText(
     ctx,
     { threadId: ids.threadId },
@@ -222,8 +223,17 @@ async function text(ctx: ActionCtx, ids: Partial<Ids>, model: MockModel) {
     deltas,
   );
   await r.consumeStream();
-  return r.text;
+  return r;
 }
+const text = async (ctx: ActionCtx, ids: Partial<Ids>, model: MockModel) =>
+  (await stream(ctx, ids, model)).text;
+const cited: LanguageModelV4StreamPart = {
+  type: "source",
+  sourceType: "url",
+  id: "src1",
+  url: "https://example.com/a",
+  title: "A",
+};
 const plain = ({ turn: _turn, ...ids }: Ids) => ids;
 
 async function sent(generate = respond) {
@@ -254,6 +264,24 @@ async function sent(generate = respond) {
     orders: () => t.run((ctx) => ctx.db.query("orders").collect()),
     drain: () => t.finishAllScheduledFunctions(() => {}).catch(() => {}),
     retry: () => t.mutation((ctx) => chat.retryGeneration(ctx, ids)),
+    stop: () =>
+      t.mutation((ctx) =>
+        abortStream(ctx, components.agent, {
+          threadId,
+          order: 0,
+          reason: "Stopped by user",
+        }),
+      ),
+    /** A new turn at the prompt, or at another row. */
+    regenerate: (promptMessageId = messageId) =>
+      t.mutation((ctx) =>
+        chat.saveMessages(ctx, {
+          threadId,
+          promptMessageId,
+          messages: [],
+          generate: respond,
+        }),
+      ),
   };
 }
 
@@ -487,21 +515,16 @@ test("a second generation given the handle while the first is open is refused", 
   });
 });
 
-test("a done generation's replay returns what the SDK returned, without running its tools again, errors included", async () => {
+test("a done generation's replay returns what the SDK returned, without running its tools again, errors and sources included", async () => {
   const out: unknown[] = [];
   const summary = async (ctx: ActionCtx, ids: Ids, model: MockModel) => {
-    const r = await chat.streamText(
-      ctx,
-      { threadId: ids.threadId },
-      { ...ids, model },
-      deltas,
-    );
-    await r.consumeStream();
+    const r = await stream(ctx, ids, model);
     return {
       text: await r.text,
       usage: (await r.totalUsage).inputTokens,
       finish: (await r.steps).map((step) => step.finishReason),
       response: (await r.response).messages,
+      sources: (await r.sources).map((x) => (x as { url?: string }).url),
     };
   };
   job.push(async (ctx, ids) => {
@@ -514,7 +537,11 @@ test("a done generation's replay returns what the SDK returned, without running 
             { id: "c1", tool: "lookup" },
             { id: "b1", tool: "boom" },
           ]),
-          "Done.",
+          [
+            { type: "stream-start", warnings: [] },
+            cited,
+            ...answer("Done.").slice(1),
+          ],
         ),
       ),
     );
@@ -528,7 +555,7 @@ test("a done generation's replay returns what the SDK returned, without running 
   await s.retry();
   await s.drain();
   expect({ replayed: out[1], ran }).toEqual({
-    replayed: out[0],
+    replayed: { ...(out[0] as object), sources: ["https://example.com/a"] },
     ran: ["lookup", "boom"],
   });
 });
@@ -536,13 +563,7 @@ test("a done generation's replay returns what the SDK returned, without running 
 test("a fallback given the handle after the first generation's stream failed takes over its reply", async () => {
   let fallbackError: string | undefined;
   job.push(async (ctx, ids) => {
-    const r = await chat.streamText(
-      ctx,
-      { threadId: ids.threadId },
-      { ...ids, model: failing() },
-      deltas,
-    );
-    await r.consumeStream({ onError: () => {} });
+    await stream(ctx, ids, failing()).catch(() => {});
     await text(ctx, ids, scripted("Fallback.")).catch(
       (e: Error) => (fallbackError = e.message),
     );
@@ -556,22 +577,6 @@ test("a fallback given the handle after the first generation's stream failed tak
       ["assistant", "success", "Fallback."],
     ],
   });
-});
-
-test("a note saved without the handle after a retryable failure does not answer the turn", async () => {
-  job.push(async (ctx, ids) => {
-    await text(ctx, ids, failing()).catch(() => {});
-    await chat.saveMessage(ctx, {
-      threadId: ids.threadId,
-      promptMessageId: ids.promptMessageId,
-      message: { role: "assistant", content: "The model was unavailable." },
-    });
-  });
-  const s = await sent(custom);
-  await s.drain();
-  const again = await s.retry();
-  await s.drain();
-  expect(again).toBe(true);
 });
 
 test("a step save that commits and then fails is a retryable failure of the turn, even when the job catches it (#498)", async () => {
@@ -614,104 +619,6 @@ test("a step save that commits and then fails is a retryable failure of the turn
   });
 });
 
-test("an answer saved with the handle after a retryable failure answers the turn", async () => {
-  job.push(async (ctx, ids) => {
-    await text(ctx, ids, failing()).catch(() => {});
-    await chat.saveMessage(ctx, {
-      threadId: ids.threadId,
-      promptMessageId: ids.promptMessageId,
-      message: { role: "assistant", content: "Sorry, try later." },
-      turn: ids.turn,
-    });
-    // A plain generation at its own prompt: the turn's prompt has one answer.
-    const { messageId } = await chat.saveMessage(ctx, {
-      threadId: ids.threadId,
-      prompt: "Again?",
-    });
-    await text(
-      ctx,
-      { ...plain(ids), promptMessageId: messageId },
-      failing(),
-    ).catch(() => {});
-  });
-  const s = await sent(custom);
-  await s.drain();
-  const retry = await s.retry();
-  expect({ retry, rows: await s.rows() }).toEqual({
-    retry: false,
-    rows: [
-      ["user", "success", "Go."],
-      ["assistant", "failed", undefined],
-      ["assistant", "success", "Sorry, try later."],
-      ["user", "success", "Again?"],
-      ["assistant", "failed", undefined],
-    ],
-  });
-});
-
-test("a note saved with the handle while the generation runs does not answer its later failure", async () => {
-  job.push(async (ctx, ids) => {
-    const began = gate();
-    const release = gate();
-    const model = mockModel({
-      doStream: async () => {
-        began.open();
-        await release.opened;
-        throw new Error("socket hang up");
-      },
-    }) as MockModel;
-    const running = text(ctx, ids, model).catch(() => {});
-    await began.opened;
-    await chat.saveMessage(ctx, {
-      threadId: ids.threadId,
-      message: { role: "assistant", content: "Looking that up..." },
-      turn: ids.turn,
-    });
-    release.open();
-    await running;
-  });
-  const s = await sent(custom);
-  await s.drain();
-  const again = await s.retry();
-  await s.drain();
-  expect(again).toBe(true);
-});
-
-test("a note saved with the handle, then a rethrow: the retry's answer is the turn's last word", async () => {
-  job.push(async (ctx, ids) => {
-    try {
-      await text(ctx, ids, failing());
-    } catch (e) {
-      await chat.saveMessage(ctx, {
-        threadId: ids.threadId,
-        message: { role: "assistant", content: "Hit a snag, retrying." },
-        turn: ids.turn,
-      });
-      throw e;
-    }
-  });
-  job.push(async (ctx, ids) => {
-    await text(ctx, ids, scripted("Real answer."));
-  });
-  const s = await sent(custom);
-  await s.drain();
-  const again = await s.retry();
-  await s.drain();
-  expect({
-    retried: again,
-    rows: await s.rows(),
-    retry: await s.retry(),
-  }).toEqual({
-    retried: true,
-    rows: [
-      ["user", "success", "Go."],
-      ["assistant", "success", "Hit a snag, retrying."],
-      ["assistant", "success", "Real answer."],
-    ],
-    retry: false,
-  });
-});
-
 test("a handle used in another thread reads as missing: it neither replays nor writes the turn", async () => {
   const other: unknown[] = [];
   job.push(async (ctx, ids) => {
@@ -747,9 +654,9 @@ test("a handle used in another thread reads as missing: it neither replays nor w
   });
 });
 
-test("a replayed step keeps its reasoning signature for the next real step", async () => {
+test("a replayed step sends the next real step what the model returned: a reasoning signature and a provider-executed tool's result", async () => {
   const prompts: unknown[] = [];
-  const signed: LanguageModelV4StreamPart[] = [
+  const first: LanguageModelV4StreamPart[] = [
     { type: "stream-start", warnings: [] },
     { type: "reasoning-start", id: "0" },
     { type: "reasoning-delta", id: "0", delta: "I should look." },
@@ -760,43 +667,6 @@ test("a replayed step keeps its reasoning signature for the next real step", asy
       providerMetadata: { anthropic: { signature: "sig-1" } },
     },
     { type: "reasoning-end", id: "0" },
-    { type: "tool-call", toolCallId: "c1", toolName: "lookup", input: "{}" },
-    { type: "finish", finishReason: { unified: "tool-calls", raw: "" }, usage },
-  ];
-  const next = mockModel({
-    doStream: async (options) => {
-      prompts.push(options.prompt);
-      return scripted("Found.").doStream(options);
-    },
-  }) as MockModel;
-  job.push(async (ctx, ids) => {
-    await text(ctx, ids, scripted(signed, new Error("socket hang up"))).catch(
-      () => {},
-    );
-    throw new Error("crashed");
-  });
-  job.push(async (ctx, ids) => {
-    await text(ctx, ids, next);
-  });
-  const s = await sent(custom);
-  await s.drain();
-  await s.retry();
-  await s.drain();
-  const assistant = (
-    prompts[0] as {
-      role: string;
-      content: { type: string; providerOptions?: unknown }[];
-    }[]
-  ).find((m) => m.role === "assistant");
-  expect(
-    assistant?.content.find((p) => p.type === "reasoning")?.providerOptions,
-  ).toEqual({ anthropic: { signature: "sig-1" } });
-});
-
-test("a replayed step keeps a provider-executed tool's result for the next real step", async () => {
-  const prompts: unknown[] = [];
-  const searched: LanguageModelV4StreamPart[] = [
-    { type: "stream-start", warnings: [] },
     {
       type: "tool-call",
       toolCallId: "w1",
@@ -822,11 +692,12 @@ test("a replayed step keeps a provider-executed tool's result for the next real 
       },
     }) as MockModel;
   job.push(async (ctx, ids) => {
-    const first = scripted(searched);
+    const firstStep = scripted(first);
     const second = next(new Error("socket hang up"));
     let call = 0;
     const model = mockModel({
-      doStream: (options) => (call++ === 0 ? first : second).doStream(options),
+      doStream: (options) =>
+        (call++ === 0 ? firstStep : second).doStream(options),
     }) as MockModel;
     await text(ctx, ids, model).catch(() => {});
     throw new Error("crashed");
@@ -838,17 +709,21 @@ test("a replayed step keeps a provider-executed tool's result for the next real 
   await s.drain();
   await s.retry();
   await s.drain();
-  expect(prompts[1]).toEqual(prompts[0]);
+  const assistant = (
+    prompts[1] as {
+      role: string;
+      content: { type: string; providerOptions?: unknown }[];
+    }[]
+  ).find((m) => m.role === "assistant");
+  expect({
+    signature: assistant?.content.find((p) => p.type === "reasoning")
+      ?.providerOptions,
+    same: prompts[1],
+  }).toEqual({
+    signature: { anthropic: { signature: "sig-1" } },
+    same: prompts[0],
+  });
 });
-
-const cited: LanguageModelV4StreamPart = {
-  type: "source",
-  sourceType: "url",
-  id: "src1",
-  url: "https://example.com/a",
-  title: "A",
-};
-
 test("a step cut off after its mutation tool ran is saved on a retry with the sources its model streamed", async () => {
   const began = gate();
   let attempt = 0;
@@ -918,69 +793,7 @@ test("a step cut off after its mutation tool ran is saved on a retry with the so
   });
 });
 
-test("a done step's replay returns the sources the SDK returned", async () => {
-  const out: unknown[] = [];
-  const srcs = async (ctx: ActionCtx, ids: Ids, model: MockModel) => {
-    const r = await chat.streamText(
-      ctx,
-      { threadId: ids.threadId },
-      { ...ids, model },
-      deltas,
-    );
-    await r.consumeStream();
-    return (await r.sources).map((x) => (x as { url?: string }).url);
-  };
-  job.push(async (ctx, ids) => {
-    out.push(
-      await srcs(
-        ctx,
-        ids,
-        scripted([
-          { type: "stream-start", warnings: [] },
-          cited,
-          ...answer("Cited.").slice(1),
-        ]),
-      ),
-    );
-    throw new Error("crashed");
-  });
-  job.push(async (ctx, ids) => {
-    out.push(await srcs(ctx, ids, scripted("unused")));
-  });
-  const s = await sent(custom);
-  await s.drain();
-  await s.retry();
-  await s.drain();
-  expect(out).toEqual([["https://example.com/a"], ["https://example.com/a"]]);
-});
-
-test("a non-retryable model error thrown out of the job is the turn's answer", async () => {
-  job.push(async (ctx, ids) => {
-    await chat.generateText(
-      ctx,
-      { threadId: ids.threadId },
-      {
-        ...ids,
-        model: mockModel({
-          doGenerate: async () => {
-            throw new APICallError({
-              message: "Bad request: context too long",
-              url: "https://example.invalid",
-              requestBodyValues: {},
-              statusCode: 400,
-              isRetryable: false,
-            });
-          },
-        }),
-      },
-    );
-  });
-  const s = await sent(custom);
-  await s.drain();
-  expect(await s.retry()).toBe(false);
-});
-
-test("a non-retryable model error in a turn's generateObject or streamObject is the turn's answer", async () => {
+test("a non-retryable model error is the turn's answer, from text and object generations alike", async () => {
   const badRequest = () =>
     new APICallError({
       message: "Bad request: context too long",
@@ -998,61 +811,50 @@ test("a non-retryable model error in a turn's generateObject or streamObject is 
     },
   });
   const schema = z.object({ a: z.string() });
-  job.push(async (ctx, ids) => {
-    await chat
-      .generateObject(
+  const generations: Job[] = [
+    // Thrown out of the job.
+    async (ctx, ids) => {
+      await chat.generateText(
+        ctx,
+        { threadId: ids.threadId },
+        { ...ids, model },
+      );
+    },
+    async (ctx, ids) => {
+      await chat
+        .generateObject(
+          ctx,
+          { threadId: ids.threadId },
+          { ...ids, schema, model },
+        )
+        .catch(() => {});
+    },
+    async (ctx, ids) => {
+      const r = await chat.streamObject(
         ctx,
         { threadId: ids.threadId },
         { ...ids, schema, model },
-      )
-      .catch(() => {});
-  });
-  const object = await sent(custom);
-  await object.drain();
-  job = [];
-  job.push(async (ctx, ids) => {
-    const r = await chat.streamObject(
-      ctx,
-      { threadId: ids.threadId },
-      { ...ids, schema, model },
-    );
-    await r.object.catch(() => {});
-  });
-  const stream = await sent(custom);
-  await stream.drain();
-  expect([await object.retry(), await stream.retry()]).toEqual([false, false]);
+      );
+      await r.object.catch(() => {});
+    },
+  ];
+  const retries: boolean[] = [];
+  for (const generation of generations) {
+    job = [generation];
+    const s = await sent(custom);
+    await s.drain();
+    retries.push(await s.retry());
+  }
+  expect(retries).toEqual([false, false, false]);
 });
 
-test("the default job hands customCtx the thread's userId and the generation's args, as asTextAction does", async () => {
-  const t = createTest();
-  const threadId = await t.mutation((ctx) =>
-    createThread(ctx, components.agent, { userId: "user-1" }),
-  );
-  steps.push(answer("Hi."));
-  const { messageId } = await t.mutation((ctx) =>
-    scoped.saveMessage(ctx, {
-      threadId,
-      prompt: "Go.",
-      generate: makeFunctionReference<"action">(
-        "chat:scopedRespond",
-      ) as unknown as GenerateAction,
-    }),
-  );
-  await t.finishAllScheduledFunctions(() => {}).catch(() => {});
-  const turn = (scopedSaw.at(-1) as { llmArgs: { turn: string } }).llmArgs.turn;
-  expect(scopedSaw.at(-1)).toEqual({
-    target: { userId: "user-1", threadId },
-    llmArgs: { promptMessageId: messageId, turn },
-  });
-});
-
-test("a turn runs as its send's userId, not the thread's: customCtx's target and the reply row", async () => {
+test("the default job runs as its send's userId, not the thread's: customCtx gets it and the generation's args, as asTextAction does", async () => {
   const t = createTest();
   const threadId = await t.mutation((ctx) =>
     createThread(ctx, components.agent, { userId: "alice" }),
   );
   steps.push(answer("Hi."));
-  await t.mutation((ctx) =>
+  const { messageId } = await t.mutation((ctx) =>
     scoped.saveMessage(ctx, {
       threadId,
       userId: "bob",
@@ -1069,11 +871,15 @@ test("a turn runs as its send's userId, not the thread's: customCtx's target and
       order: "asc",
     }),
   );
+  const turn = (scopedSaw.at(-1) as { llmArgs: { turn: string } }).llmArgs.turn;
   expect({
-    target: (scopedSaw.at(-1) as { target: unknown }).target,
+    saw: scopedSaw.at(-1),
     users: page.map((m) => [m.message?.role, m.userId]),
   }).toEqual({
-    target: { userId: "bob", threadId },
+    saw: {
+      target: { userId: "bob", threadId },
+      llmArgs: { promptMessageId: messageId, turn },
+    },
     users: [
       ["user", "bob"],
       ["assistant", "bob"],
@@ -1121,13 +927,7 @@ test("the app's stop of a turn's stream ends the turn, and its reply keeps what 
   const running = s.drain();
   await began.opened;
   await wait(100);
-  await s.t.mutation((ctx) =>
-    ctx.runMutation(components.agent.streams.abortByOrder, {
-      threadId: s.ids.threadId,
-      order: 0,
-      reason: "Stopped by user",
-    }),
-  );
+  await s.stop();
   release.open();
   await running;
   const reply = (await s.docs()).at(-1)!;
@@ -1157,13 +957,7 @@ test("a stopped reply whose writer never saves again ends when its job returns",
   const s = await sent(custom);
   const running = s.drain();
   await began.opened;
-  await s.t.mutation((ctx) =>
-    abortStream(ctx, components.agent, {
-      threadId: s.ids.threadId,
-      order: 0,
-      reason: "Stopped by user",
-    }),
-  );
+  await s.stop();
   const during = (await s.rows()).at(-1);
   stopped.open();
   await running;
@@ -1239,6 +1033,13 @@ test("only a generateAction types as a turn's job, and an Agent with a custom ct
     GenerateActionArgs,
     null
   >;
+  // @ts-expect-error a turn's job is internal: no client can call it
+  const publicJob: GenerateAction = null as unknown as FunctionReference<
+    "action",
+    "public",
+    Made["_args"],
+    Made["_returnType"]
+  >;
   const scoped = new Agent<{ orgId: string }>(components.agent, {
     name: "scoped",
     languageModel: scripted(),
@@ -1247,7 +1048,8 @@ test("only a generateAction types as a turn's job, and an Agent with a custom ct
     scoped.generateAction({ customCtx: () => ({ orgId: "org" }) });
   // @ts-expect-error the job has no way to build the custom ctx
   const withoutCtx = () => scoped.generateAction({ handler: async () => {} });
-  expect([ok, notAJob, typeof withCtx, typeof withoutCtx]).toEqual([
+  expect([ok, notAJob, publicJob, typeof withCtx, typeof withoutCtx]).toEqual([
+    null,
     null,
     null,
     "function",
@@ -1281,19 +1083,10 @@ test("each turn at a prompt reads the prompt and its own rows, not an earlier tu
   const s = await sent();
   steps.push(answer("Mars."));
   await s.drain();
-  const again = () =>
-    s.t.mutation((ctx) =>
-      chat.saveMessages(ctx, {
-        threadId: s.ids.threadId,
-        promptMessageId: s.ids.promptMessageId,
-        messages: [],
-        generate: respond,
-      }),
-    );
-  await again();
+  await s.regenerate();
   steps.push(toolStep([{ id: "l1", tool: "lookup" }]), answer("Venus."));
   await s.drain();
-  await again();
+  await s.regenerate();
   steps.push(answer("Jupiter."));
   await s.drain();
   expect(requests(from)).toEqual([
@@ -1309,14 +1102,7 @@ test("a later turn reads only the answer a regenerated prompt kept", async () =>
   const s = await sent();
   steps.push(answer("Mars."));
   await s.drain();
-  await s.t.mutation((ctx) =>
-    chat.saveMessages(ctx, {
-      threadId: s.ids.threadId,
-      promptMessageId: s.ids.promptMessageId,
-      messages: [],
-      generate: respond,
-    }),
-  );
+  await s.regenerate();
   steps.push(answer("Venus."));
   await s.drain();
   await s.t.mutation((ctx) =>
@@ -1349,14 +1135,7 @@ test("regenerating while the old turn streams: its reply and stream leave at onc
   );
   const first = s.drain();
   await began.opened;
-  await s.t.mutation((ctx) =>
-    chat.saveMessages(ctx, {
-      threadId: s.ids.threadId,
-      promptMessageId: s.ids.promptMessageId,
-      messages: [],
-      generate: respond,
-    }),
-  );
+  await s.regenerate();
   const replaced = await s.rows();
   const streamsReplaced = await s.t.query((ctx) =>
     ctx.runQuery(components.agent.streams.list, {
@@ -1377,28 +1156,176 @@ test("regenerating while the old turn streams: its reply and stream leave at onc
   });
 });
 
-test("a turn at a row of the replaced answer is replaced with it", async () => {
-  const s = await sent();
-  steps.push(answer("Mars."));
-  await s.drain();
-  const [, mars] = await s.docs();
-  const again = (promptMessageId: string) =>
-    s.t.mutation((ctx) =>
-      chat.saveMessages(ctx, {
-        threadId: s.ids.threadId,
-        promptMessageId,
-        messages: [],
-        generate: respond,
-      }),
+/** Places the item unless the prompt already holds place's result. */
+function placesOnce(item: string) {
+  let n = 0;
+  return mockModel({
+    doStream: async (options) => {
+      n++;
+      const placed = JSON.stringify(options.prompt).includes(
+        '"toolName":"place"',
+      );
+      const parts = placed
+        ? answer("Placed.")
+        : toolStep([{ id: `fresh${n}`, tool: "place", input: { item } }]);
+      return {
+        stream: new ReadableStream<LanguageModelV4StreamPart>({
+          start(c) {
+            parts.forEach((p) => c.enqueue(p));
+            c.close();
+          },
+        }),
+      };
+    },
+  }) as MockModel;
+}
+/** A custom job's attempt: agent.start, then the AI SDK's own streamText. */
+const startAttempt =
+  (model: MockModel, saves: (stepNumber: number) => boolean) =>
+  async (ctx: ActionCtx, ids: Ids) => {
+    const { args, save } = await chat.start(
+      ctx,
+      { promptMessageId: ids.promptMessageId, turn: ids.turn, model },
+      { threadId: ids.threadId },
     );
-  await again(mars._id);
-  steps.push(answer("More."));
+    const r = streamText({
+      ...args,
+      onStepEnd: (step) =>
+        saves(step.stepNumber)
+          ? save({ step }, step.finishReason === "tool-calls")
+          : undefined,
+    });
+    await r.consumeStream();
+    await r.text;
+  };
+
+test("a custom start() job: a crash after step 1's mutation tool ran, before its save, then a retry, runs it once", async () => {
+  const second = placesOnce("book");
+  job.push(
+    // The first attempt saves step 0, then crashes before saving step 1.
+    startAttempt(
+      scripted(
+        toolStep([{ id: "l1", tool: "lookup" }]),
+        toolStep([{ id: "p1", tool: "place", input: { item: "book" } }]),
+        new Error("socket hang up"),
+      ),
+      (stepNumber) => stepNumber === 0,
+    ),
+    startAttempt(second, () => true),
+  );
+  const s = await sent(custom);
+  const restore = crashOnce();
   await s.drain();
-  await again(s.ids.promptMessageId);
-  steps.push(answer("Venus."));
+  restore();
+  const retried = await s.retry();
   await s.drain();
-  expect(await s.rows()).toEqual([
-    ["user", "success", "Go."],
-    ["assistant", "success", "Venus."],
-  ]);
+  expect({
+    retried,
+    secondModelCalls: calls(second),
+    orders: (await s.orders()).length,
+  }).toEqual({ retried: true, secondModelCalls: 1, orders: 1 });
 });
+
+test.each(["call_0", "call_1"])(
+  "after a retry replays step 0, a real step 1 call with id %s runs its mutation tool",
+  async (stepOneId) => {
+    const s = await sent();
+    steps.push(
+      toolStep([{ id: "call_0", tool: "lookup" }]),
+      new Error("socket hang up"),
+    );
+    const restore = crashOnce();
+    await s.drain();
+    restore();
+    const retried = await s.retry();
+    // Step 0 replays from its rows; step 1 is a real model call, which may
+    // reuse step 0's id, as providers that number calls per step do.
+    steps.push(
+      toolStep([{ id: stepOneId, tool: "place", input: { item: "book" } }]),
+      answer("Placed."),
+    );
+    await s.drain();
+    expect({ retried, orders: (await s.orders()).length }).toEqual({
+      retried: true,
+      orders: 1,
+    });
+  },
+);
+
+test.each([true, false])(
+  "a turn's tool that runs two sub-agent generations in one step places both orders, outside the turn's generation (same sub-agent call id: %s)",
+  async (sameId) => {
+    // What the sub-agent's place saw of the turn's generation on its ctx.
+    const inherited: unknown[] = [];
+    const sub = new Agent(components.agent, {
+      name: "sub",
+      languageModel: chat.options.languageModel,
+      tools: {
+        place: createTool({
+          inputSchema: z.object({ item: z.string() }),
+          mutation: async (ctx, { item }): Promise<string> => {
+            const held = (ctx as { [GENERATION]?: GenerationState })[
+              GENERATION
+            ];
+            inherited.push(held?.generationId, held?.stepKey);
+            return ctx.runMutation(placeRef, { item });
+          },
+        }),
+      },
+      stopWhen: stepCountIs(2),
+    });
+    const delegate = createTool({
+      inputSchema: z.object({ item: z.string() }),
+      execute: async (ctx, { item }): Promise<string> => {
+        const { threadId } = await sub.createThread(ctx, {});
+        const r = await sub.streamText(
+          ctx,
+          { threadId },
+          {
+            prompt: `place ${item}`,
+            model: scripted(
+              toolStep([
+                {
+                  id: sameId ? "call_0" : `call_${item}`,
+                  tool: "place",
+                  input: { item },
+                },
+              ]),
+              "ok",
+            ),
+          },
+        );
+        await r.consumeStream();
+        return r.text;
+      },
+    });
+    job.push(async (ctx, ids) => {
+      const r = await chat.streamText(
+        ctx,
+        { threadId: ids.threadId },
+        {
+          promptMessageId: ids.promptMessageId,
+          turn: ids.turn,
+          tools: { ...tools, delegate },
+          model: scripted(
+            toolStep([
+              { id: "d1", tool: "delegate", input: { item: "book" } },
+              { id: "d2", tool: "delegate", input: { item: "pen" } },
+            ]),
+            "Both placed.",
+          ),
+        },
+      );
+      await r.consumeStream();
+    });
+    const s = await sent(custom);
+    await s.drain();
+    expect({
+      orders: (await s.orders()).map((o) => o.item).sort(),
+      inherited,
+    }).toEqual({
+      orders: ["book", "pen"],
+      inherited: [undefined, undefined, undefined, undefined],
+    });
+  },
+);

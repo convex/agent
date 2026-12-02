@@ -16,7 +16,7 @@ import type { GenericActionCtx, GenericDataModel } from "convex/server";
 import type { ProviderOptions } from "../../validators.js";
 import type { Agent } from "../index.js";
 import { createFunctionHandle } from "convex/server";
-import { GENERATION, STEP_KEY, type GenerationState } from "./durable.js";
+import { GENERATION, type GenerationState } from "./durable.js";
 
 const MIGRATION_URL = "node_modules/@convex-dev/agent/MIGRATION.md";
 const warnedDeprecations = new Set<string>();
@@ -300,7 +300,7 @@ export function createTool<
         input: INPUT,
         options: ToolExecutionOptions<TOOL_CONTEXT>,
       ) {
-        const toolName = (this as { [TOOL_NAME]?: string })[TOOL_NAME] ?? "";
+        const toolName = (this as { [TOOL_NAME]: string })[TOOL_NAME];
         return mutationHandler(
           recorded(ctx, toolName, input, options),
           input,
@@ -417,26 +417,28 @@ function recorded<Ctx extends ToolCtx>(
   options: ToolExecutionOptions<any>,
 ): Ctx {
   const generation = (ctx as { [GENERATION]?: GenerationState })[GENERATION];
-  const stepKey = (ctx as { [STEP_KEY]?: string })[STEP_KEY];
-  if (!generation || !stepKey) return ctx;
+  if (!generation?.stepKey) return ctx;
+  const { component, threadId, stepKey, generationId, content } = generation;
   let n = 0;
-  const runMutation = async (ref: any, args?: any) =>
-    ctx.runMutation(generation.component.generations.runMutation, {
-      threadId: generation.threadId,
+  const runMutation = async (ref: any, args: any = {}) =>
+    ctx.runMutation(component.generations.runMutation, {
+      threadId,
       key: `${stepKey}:${options.toolCallId}:${n++}`,
       handle: await createFunctionHandle(ref),
-      args: args ?? {},
-      turn: generation.generationId,
+      args,
+      // Only a turn's generation, which holds a handle, has a step key.
+      turn: generationId!,
+      content,
       toolCallId: options.toolCallId,
       toolName,
       input,
-      content: generation.content,
     });
   return { ...ctx, runMutation } as Ctx;
 }
 
 export function wrapTools(
   ctx: ToolCtx,
+  generation: GenerationState,
   ...toolSets: (ToolSet | undefined)[]
 ): ToolSet {
   const output = {} as ToolSet;
@@ -445,20 +447,16 @@ export function wrapTools(
       continue;
     }
     for (const [name, tool] of Object.entries(toolSet)) {
-      const generation = (ctx as { [GENERATION]?: GenerationState })[
-        GENERATION
-      ];
+      const own =
+        tool && !(tool as any).__acceptsCtx
+          ? tool
+          : ({ ...tool, ctx, [TOOL_NAME]: name } as unknown as Tool);
       const execute = tool?.execute;
-      if (!generation || !execute) {
-        output[name] =
-          tool && !(tool as any).__acceptsCtx
-            ? tool
-            : ({ ...tool, ctx } as unknown as Tool);
+      if (!execute) {
+        output[name] = own;
         continue;
       }
-      const out: Tool = (tool as any).__acceptsCtx
-        ? ({ ...tool, ctx, [TOOL_NAME]: name } as unknown as Tool)
-        : ({ ...tool } as Tool);
+      const out: Tool = { ...own };
       // A replayed step's calls give the model what they gave it, errors
       // included, with toModelOutput applied once; a crashed step's
       // unrecorded calls run again.
@@ -481,24 +479,17 @@ export function wrapTools(
         }
         return execute.call(out, input, options);
       } as typeof execute;
+      // Without toModelOutput, the SDK's default turns the value execute
+      // returned for a replayed call back into the output it recorded.
       const toModelOutput = tool.toModelOutput;
-      if (toModelOutput || generation.known.size > 0) {
+      if (toModelOutput) {
         out.toModelOutput = (options: {
           toolCallId: string;
           input: unknown;
           output: unknown;
-        }) => {
-          const known = generation.known.get(options.toolCallId);
-          if (known) return known;
-          if (toModelOutput) return toModelOutput.call(out, options as never);
-          const { output } = options;
-          return typeof output === "string"
-            ? { type: "text", value: output }
-            : {
-                type: "json",
-                value: JSON.parse(JSON.stringify(output ?? null)),
-              };
-        };
+        }) =>
+          generation.known.get(options.toolCallId) ??
+          toModelOutput.call(out, options as never);
       }
       output[name] = out;
     }

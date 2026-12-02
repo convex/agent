@@ -3,6 +3,7 @@ import {
   type GenerateObjectResult,
   type IdGenerator,
   type Instructions,
+  type LanguageModel,
   type ModelMessage,
   type PrepareStepFunction,
   type StepResult,
@@ -39,7 +40,6 @@ import { approvalClaims } from "./approvalClaims.js";
 import { errorToString } from "./utils.js";
 import {
   GENERATION,
-  STEP_KEY,
   replayPlan,
   failureOf,
   stepModels,
@@ -123,7 +123,7 @@ const partsOf = (m: MessageDoc) =>
  * earlier request (approved calls) stay in the context.
  */
 function reemitted(replay: Resume["replay"]) {
-  const docs = (replay ?? []).flatMap((r) => r.messages);
+  const docs = replay.flatMap((r) => r.messages);
   const calls = new Set(
     docs
       .flatMap(partsOf)
@@ -393,20 +393,16 @@ export async function startTurnGeneration<
         };
   // The generation holding a turn's handle replays what an earlier attempt of
   // it did, and records what its mutation tools commit.
-  const turn = resume !== undefined;
-  if (resume) generationId = resume.generationId;
-  const plan = resume ? replayPlan(resume) : undefined;
-  const replayOnly = Boolean(resume?.done);
-  const generation: GenerationState | undefined = plan
-    ? {
-        component,
-        threadId: threadId!,
-        generationId,
-        content: [],
-        known: plan.known,
-      }
-    : undefined;
-  const skipped = reemitted(resume?.replay);
+  let plan: ReturnType<typeof replayPlan> | undefined;
+  // A step an earlier attempt saved replays: it is not saved or reported again.
+  let replayedSteps = 0;
+  let skipped = new Set<string>();
+  if (resume) {
+    generationId = resume.generationId;
+    plan = replayPlan(resume);
+    replayedSteps = resume.done ? Infinity : plan.saved;
+    skipped = reemitted(resume.replay);
+  }
   if (skipped.size > 0) {
     ({ savedCalls, decisions, ...context } = await fetchPromptContext(
       ctx,
@@ -422,11 +418,8 @@ export async function startTurnGeneration<
       skipped,
     ));
   }
-  const turnId = resume?.stepKey?.split(":")[0];
+  const turnId = resume?.stepKey.split(":")[0];
   let turnStepKey = resume?.stepKey;
-  // A step an earlier attempt saved replays: it is not saved or reported again.
-  const replays = (stepNumber: number) =>
-    replayOnly || (plan !== undefined && stepNumber < plan.saved);
 
   userId ??= pendingMessage?.userId;
 
@@ -461,7 +454,7 @@ export async function startTurnGeneration<
         if (stoppedBy) throw new Error(stoppedBy);
       })
       .catch((error: unknown) => {
-        saveFailure ??= { error };
+        saveFailure ??= { error, cause: error };
         unsureStepSave ||= createPendingMessage;
         throw error;
       });
@@ -471,7 +464,7 @@ export async function startTurnGeneration<
   const pendingMessageNow = async (): Promise<{
     messageId?: string;
     failedBy?: string;
-    byGeneration?: { threadId: string; order: number };
+    lost?: boolean;
   }> => {
     if (!pendingMessageId) return {};
     const [replaced] = await ctx.runQuery(component.messages.getMessagesByIds, {
@@ -483,11 +476,11 @@ export async function startTurnGeneration<
     if (replaced?.status === "failed") {
       return { failedBy: replaced.error ?? "The pending message failed" };
     }
-    if (replaced?.status !== "success" || !unsureStepSave || !threadId) {
+    if (replaced?.status !== "success" || !unsureStepSave) {
       return { messageId: pendingMessageId };
     }
     // The lost save made a pending message of this generation (#498).
-    return { byGeneration: { threadId, order: replaced.order } };
+    return { lost: true };
   };
   // The generation ends once, where the AI SDK ends it: what it finished is
   // saved, and if it failed, so does what is still pending.
@@ -505,7 +498,8 @@ export async function startTurnGeneration<
           // Failed below.
         }
       }
-      const error = errorToString((failed ?? saveFailure)!.error);
+      const ended = (failed ?? saveFailure)!;
+      const error = errorToString(ended.error);
       let failedBy: string | undefined;
       try {
         // A step that ended keeps its messages, ahead of the failed one.
@@ -513,30 +507,17 @@ export async function startTurnGeneration<
       } finally {
         const now = await pendingMessageNow();
         failedBy = now.failedBy;
-        const { messageId, byGeneration } = now;
+        const { messageId, lost } = now;
         const result = { status: "failed" as const, error };
-        if (
-          turn &&
-          threadId &&
-          order !== undefined &&
-          (messageId || byGeneration)
-        ) {
-          // The handle is on the turn's open row, whichever row that is.
-          const cause = (failed ?? saveFailure)!;
+        // A turn's handle is on its open row, whichever row that is.
+        if (lost || (plan && messageId)) {
           await ctx.runMutation(component.messages.finalizeGeneration, {
-            threadId,
-            order,
+            threadId: threadId!,
+            order: order!,
             generationId,
             result,
             onSaveMessages,
-            failure: failureOf(cause.cause ?? cause.error),
-          });
-        } else if (byGeneration) {
-          await ctx.runMutation(component.messages.finalizeGeneration, {
-            ...byGeneration,
-            generationId,
-            result,
-            onSaveMessages,
+            failure: plan && failureOf(ended.cause),
           });
         } else if (messageId) {
           await ctx.runMutation(component.messages.finalizeMessage, {
@@ -555,23 +536,34 @@ export async function startTurnGeneration<
     abortSignal.addEventListener(
       "abort",
       () => {
-        settle({ error: abortSignal.reason ?? "abortSignal" }).catch(() => {});
+        const reason = abortSignal.reason ?? "abortSignal";
+        settle({ error: reason, cause: reason }).catch(() => {});
       },
       { once: true },
     );
   }
   const keyOf = (stepNumber: number) =>
     plan && stepNumber < plan.saved
-      ? `${turnId}:${resume!.replay![stepNumber].step}`
+      ? `${turnId}:${resume!.replay[stepNumber].step}`
       : turnStepKey;
+  // A plain generation is one without a handle: nothing replays, and none of
+  // its calls are recorded.
+  const generation: GenerationState = {
+    component,
+    threadId: threadId!,
+    generationId: resume?.generationId,
+    content: [],
+    known: plan?.known[0] ?? new Map(),
+    stepKey: keyOf(0),
+  };
   const toolCtx = {
     ...(ctx as GenericActionCtx<GenericDataModel> & CustomCtx),
     userId,
     threadId,
     promptMessageId,
     agent: opts.agentForToolCtx,
-    ...(generation ? { [GENERATION]: generation, [STEP_KEY]: keyOf(0) } : {}),
-  } satisfies ToolCtx as ToolCtx & { [STEP_KEY]?: string };
+    [GENERATION]: generation,
+  } satisfies ToolCtx;
   const forText =
     _operation !== "generateObject" && _operation !== "streamObject";
   const claims =
@@ -584,7 +576,7 @@ export async function startTurnGeneration<
           onSaveMessages,
         })
       : undefined;
-  const wrapped = wrapTools(toolCtx, args.tools);
+  const wrapped = wrapTools(toolCtx, generation, args.tools);
   const tools = (claims ? claims.tools(wrapped) : wrapped) as Tools;
   type PrepareStepArgs = Parameters<
     PrepareStepFunction<Tools, RUNTIME_CONTEXT>
@@ -600,12 +592,25 @@ export async function startTurnGeneration<
       : undefined);
   // A caller running the AI SDK itself (agent.start) answers the approved
   // calls through prepareStep too, before its first model call.
-  const prepareStep = claims
-    ? async (step: PrepareStepArgs) => {
-        if (step.stepNumber === 0) await claims.answer(step.responseMessages);
-        return await chosenPrepareStep?.(step as never);
-      }
-    : chosenPrepareStep;
+  // A turn's generation's steps replay or record, whichever model they chose;
+  // a plain one's run the model they chose.
+  const modelFor = plan
+    ? stepModels(plan, generation, replayedSteps === Infinity)
+    : (_: number, chosen: LanguageModel) => chosen;
+  const prepareStep = async (step: PrepareStepArgs) => {
+    if (claims && step.stepNumber === 0) {
+      await claims.answer(step.responseMessages);
+    }
+    // Every caller's steps pass here, an agent.start job's too, which never
+    // calls beforeStep.
+    generation.stepKey = keyOf(step.stepNumber);
+    generation.known = plan?.known[step.stepNumber] ?? new Map();
+    const chosen = await chosenPrepareStep?.(step as never);
+    return {
+      ...chosen,
+      model: modelFor(step.stepNumber, chosen?.model ?? model),
+    };
+  };
   const argsWithoutSystem = omit(
     args as typeof args & { system?: Instructions },
     ["system"],
@@ -630,15 +635,11 @@ export async function startTurnGeneration<
     Boolean(opts.rawRequestResponseHandler),
     _operation,
   );
-  const modelFor =
-    generation && plan ? stepModels(plan, generation, replayOnly) : undefined;
-  const objectCall =
-    _operation === "generateObject" || _operation === "streamObject";
   const aiArgs = {
     ...opts.callSettings,
     providerOptions,
     ...aiCallArgs,
-    model: modelFor && objectCall ? modelFor(0, model) : model,
+    model: modelFor(0, model),
     messages: context.messages,
     instructions: args.instructions ?? args.system,
     allowSystemInMessages,
@@ -649,24 +650,7 @@ export async function startTurnGeneration<
     ],
     tools,
     ...(include ? { include } : {}),
-    ...(modelFor && !objectCall
-      ? {
-          prepareStep: async (
-            step: Parameters<PrepareStepFunction<Tools, RUNTIME_CONTEXT>>[0],
-          ) => {
-            const chosen = await (
-              (aiCallArgs as { prepareStep?: typeof prepareStep })
-                .prepareStep ?? prepareStep
-            )?.(step);
-            return {
-              ...chosen,
-              model: modelFor(step.stepNumber, chosen?.model ?? step.model),
-            };
-          },
-        }
-      : prepareStep
-        ? { prepareStep }
-        : {}),
+    prepareStep,
   } as unknown as WithoutModel<T> & {
     model: AgentLanguageModel;
     messages: ModelMessage[];
@@ -756,7 +740,7 @@ export async function startTurnGeneration<
       );
       const lastMessage = saved.messages.at(-1);
       const next = (saved as { resume?: { stepKey?: string } }).resume;
-      if (turn && next?.stepKey) turnStepKey = next.stepKey;
+      if (next?.stepKey) turnStepKey = next.stepKey;
       if (createPendingMessage && lastMessage?.status === "pending") {
         pendingMessageId = lastMessage._id;
         savedMessages.push(...saved.messages.slice(0, -1));
@@ -817,9 +801,9 @@ export async function startTurnGeneration<
         activeModel = model;
       }
     },
-    fail: (reason, cause) => settle({ error: reason, cause }),
+    fail: (reason, cause = reason) => settle({ error: reason, cause }),
     endStep: async (step, error) => {
-      if (replays(step.stepNumber)) return;
+      if (step.stepNumber < replayedSteps) return;
       // A step that ends after the generation did is only reported.
       if (!ending) {
         held = {
@@ -839,7 +823,6 @@ export async function startTurnGeneration<
         initialResponseMessages = claims
           ? await claims.answer(responseMessages)
           : [...responseMessages];
-        if (generation) toolCtx[STEP_KEY] = keyOf(0);
         return;
       }
       if (ending) {
@@ -849,7 +832,6 @@ export async function startTurnGeneration<
       // A failed save rejects prepareStep, which fails the call through the
       // AI SDK.
       await saveHeld(true);
-      if (generation) toolCtx[STEP_KEY] = keyOf(stepNumber);
     },
     // Where the AI SDK finished: throws if a save failed.
     end: ({ finishStreamId } = {}) => settle(undefined, finishStreamId),
@@ -862,11 +844,13 @@ export async function startTurnGeneration<
        */
       finishStreamId?: string,
     ) => {
-      if (replays("step" in toSave ? toSave.step.stepNumber : 0)) return;
+      if (("step" in toSave ? toSave.step.stepNumber : 0) < replayedSteps) {
+        return;
+      }
       saving = persist(toSave, createPendingMessage, { finishStreamId });
       await saving;
       await report(toSave);
     },
-    replayedSteps: replayOnly ? Infinity : (plan?.saved ?? 0),
+    replayedSteps,
   };
 }
