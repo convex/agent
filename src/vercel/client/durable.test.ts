@@ -2316,3 +2316,105 @@ test("a send at a replaced turn's request's decision, after the decision's turn 
     reply: ["assistant", "success", "Again."],
   });
 });
+
+/** Places the item unless the prompt already holds place's result. */
+function placesOnce(item: string) {
+  let n = 0;
+  return mockModel({
+    doStream: async (options) => {
+      n++;
+      const placed = JSON.stringify(options.prompt).includes(
+        '"toolName":"place"',
+      );
+      const parts = placed
+        ? answer("Placed.")
+        : toolStep([{ id: `fresh${n}`, tool: "place", input: { item } }]);
+      return {
+        stream: new ReadableStream<LanguageModelV4StreamPart>({
+          start(c) {
+            parts.forEach((p) => c.enqueue(p));
+            c.close();
+          },
+        }),
+      };
+    },
+  }) as MockModel;
+}
+/** A custom job's attempt: agent.start, then the AI SDK's own streamText. */
+const startAttempt =
+  (model: MockModel, saves: (stepNumber: number) => boolean) =>
+  async (ctx: ActionCtx, ids: Ids) => {
+    const { args, save } = await chat.start(
+      ctx,
+      { promptMessageId: ids.promptMessageId, turn: ids.turn, model },
+      { threadId: ids.threadId },
+    );
+    const r = streamText({
+      ...args,
+      onStepEnd: (step) =>
+        saves(step.stepNumber)
+          ? save({ step }, step.finishReason === "tool-calls")
+          : undefined,
+    });
+    await r.consumeStream();
+    await r.text;
+  };
+
+test("a custom start() job: a crash after step 1's mutation tool ran, before its save, then a retry, runs it once", async () => {
+  const second = placesOnce("book");
+  job.push(
+    // The first attempt saves step 0, then crashes before saving step 1.
+    startAttempt(
+      scripted(
+        toolStep([{ id: "l1", tool: "lookup" }]),
+        toolStep([{ id: "p1", tool: "place", input: { item: "book" } }]),
+        new Error("socket hang up"),
+      ),
+      (stepNumber) => stepNumber === 0,
+    ),
+    startAttempt(second, () => true),
+  );
+  const s = await sent(custom);
+  const restore = crashOnce();
+  await s.drain();
+  restore();
+  const retried = await s.retry();
+  await s.drain();
+  expect({
+    retried,
+    secondModelCalls: calls(second),
+    orders: (await s.orders()).length,
+  }).toEqual({ retried: true, secondModelCalls: 1, orders: 1 });
+});
+
+test("a custom start() continuation: a crash after its first step's mutation tool ran, before its save, then a retry, runs it once", async () => {
+  const s = await waiting();
+  const second = placesOnce("pen");
+  job.push(
+    startAttempt(
+      scripted(
+        toolStep([{ id: "p1", tool: "place", input: { item: "pen" } }]),
+        new Error("socket hang up"),
+      ),
+      () => false,
+    ),
+    startAttempt(second, () => true),
+  );
+  const restore = crashOnce();
+  await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, {
+      threadId: s.ids.threadId,
+      approvalId: s.approvalId,
+      generate: custom,
+    }),
+  );
+  await s.drain();
+  restore();
+  const retried = await s.retry();
+  await s.drain();
+  expect({
+    retried,
+    secondModelCalls: calls(second),
+    orders: (await s.orders()).map((o) => o.item).sort(),
+  }).toEqual({ retried: true, secondModelCalls: 1, orders: ["book", "pen"] });
+});

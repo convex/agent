@@ -643,6 +643,11 @@ export async function startTurnGeneration<
             if (step.stepNumber === 0) {
               initialResponseMessages = [...step.responseMessages];
             }
+            // A custom start() job never calls beforeStep, so this sets the
+            // key its mutation tools record under. The AI SDK ran an approval
+            // continuation's approved calls before step 0's prepareStep, under
+            // requestStepKey; the model's calls in step 0 record under keyOf(0).
+            toolCtx[STEP_KEY] = keyOf(step.stepNumber);
             const chosen = await (
               (aiCallArgs as { prepareStep?: typeof prepareStep })
                 .prepareStep ?? prepareStep
