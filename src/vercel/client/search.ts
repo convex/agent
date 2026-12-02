@@ -681,6 +681,11 @@ export async function fetchPromptContext(
   ctx: ActionCtx,
   component: AgentComponent,
   args: Parameters<typeof fetchContextWithPrompt>[2],
+  /**
+   * Rows a turn's generation doesn't read: other turns' at its order, and
+   * the responses a retry replays as its own steps.
+   */
+  skipped?: Set<string>,
 ): Promise<{
   messages: ModelMessage[];
   order: number | undefined;
@@ -701,35 +706,35 @@ export async function fetchPromptContext(
         ? extractText(args.messages.at(-1)!)
         : undefined;
   // If only a messageId is provided, this will add that message to the end.
-  const { recentMessages, searchMessages } = await fetchRecentAndSearchMessages(
-    ctx,
-    component,
-    {
-      userId,
-      threadId,
-      targetMessageId: args.promptMessageId,
-      searchText,
-      contextOptions: args.contextOptions ?? {},
-      getEmbedding: async (text) => {
-        assert(
-          effectiveEmbeddingModel,
-          "An embeddingModel (or textEmbeddingModel) is required to be set on the Agent that you're doing vector search with",
-        );
-        return {
-          embedding: (
-            await embedMany(ctx, {
-              ...args,
-              userId,
-              values: [text],
-              embeddingModel: effectiveEmbeddingModel,
-            })
-          ).embeddings[0],
-          embeddingModel: effectiveEmbeddingModel,
-        };
-      },
+  const fetched = await fetchRecentAndSearchMessages(ctx, component, {
+    userId,
+    threadId,
+    targetMessageId: args.promptMessageId,
+    searchText,
+    contextOptions: args.contextOptions ?? {},
+    getEmbedding: async (text) => {
+      assert(
+        effectiveEmbeddingModel,
+        "An embeddingModel (or textEmbeddingModel) is required to be set on the Agent that you're doing vector search with",
+      );
+      return {
+        embedding: (
+          await embedMany(ctx, {
+            ...args,
+            userId,
+            values: [text],
+            embeddingModel: effectiveEmbeddingModel,
+          })
+        ).embeddings[0],
+        embeddingModel: effectiveEmbeddingModel,
+      };
     },
-  );
+  });
 
+  const kept = (docs: MessageDoc[]) =>
+    skipped ? docs.filter((m) => !skipped.has(m._id)) : docs;
+  const recentMessages = kept(fetched.recentMessages);
+  const searchMessages = kept(fetched.searchMessages);
   const promptMessageIndex = args.promptMessageId
     ? recentMessages.findIndex((m) => m._id === args.promptMessageId)
     : -1;
