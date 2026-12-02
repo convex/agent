@@ -576,11 +576,13 @@ export async function startTurnGeneration<
     threadId,
     promptMessageId,
     agent: opts.agentForToolCtx,
-    ...(generation
-      ? { [GENERATION]: generation }
-      : requestStepKey
-        ? { [TURN_STEP]: { component, threadId: threadId! } }
-        : {}),
+    // Set even when undefined: ctx may be a turn's tool ctx, when a tool runs
+    // a sub-agent, and that generation's tools are not the turn's calls.
+    [GENERATION]: generation,
+    [TURN_STEP]:
+      !generation && requestStepKey
+        ? { component, threadId: threadId! }
+        : undefined,
     [STEP_KEY]: requestStepKey ?? (generation ? keyOf(0) : undefined),
   } satisfies ToolCtx as ToolCtx & { [STEP_KEY]?: string };
   const tools = wrapTools(toolCtx, args.tools) as Tools;

@@ -24,6 +24,7 @@ import {
 } from "../index.js";
 import type { MessageDoc } from "../../validators.js";
 import type { ActionCtx } from "./types.js";
+import { GENERATION, STEP_KEY } from "./durable.js";
 
 type MockModel = ReturnType<typeof mockModel>;
 type Ids = GenerateActionArgs;
@@ -2441,6 +2442,85 @@ test.each(["call_0", "call_1"])(
     expect({ retried, orders: (await s.orders()).length }).toEqual({
       retried: true,
       orders: 1,
+    });
+  },
+);
+
+test.each([true, false])(
+  "a turn's tool that runs two sub-agent generations in one step places both orders, outside the turn's generation (same sub-agent call id: %s)",
+  async (sameId) => {
+    // What the sub-agent's place saw of the turn's generation on its ctx.
+    const inherited: unknown[] = [];
+    const sub = new Agent(components.agent, {
+      name: "sub",
+      languageModel: chat.options.languageModel,
+      tools: {
+        place: createTool({
+          inputSchema: z.object({ item: z.string() }),
+          mutation: async (ctx, { item }): Promise<string> => {
+            const held = ctx as {
+              [GENERATION]?: unknown;
+              [STEP_KEY]?: unknown;
+            };
+            inherited.push(held[GENERATION], held[STEP_KEY]);
+            return ctx.runMutation(placeRef, { item });
+          },
+        }),
+      },
+      stopWhen: stepCountIs(2),
+    });
+    const delegate = createTool({
+      inputSchema: z.object({ item: z.string() }),
+      execute: async (ctx, { item }): Promise<string> => {
+        const { threadId } = await sub.createThread(ctx, {});
+        const r = await sub.streamText(
+          ctx,
+          { threadId },
+          {
+            prompt: `place ${item}`,
+            model: scripted(
+              toolStep([
+                {
+                  id: sameId ? "call_0" : `call_${item}`,
+                  tool: "place",
+                  input: { item },
+                },
+              ]),
+              "ok",
+            ),
+          },
+        );
+        await r.consumeStream();
+        return r.text;
+      },
+    });
+    job.push(async (ctx, ids) => {
+      const r = await chat.streamText(
+        ctx,
+        { threadId: ids.threadId },
+        {
+          promptMessageId: ids.promptMessageId,
+          turn: ids.turn,
+          tools: { ...tools, delegate },
+          model: scripted(
+            toolStep([
+              { id: "d1", tool: "delegate", input: { item: "book" } },
+              { id: "d2", tool: "delegate", input: { item: "pen" } },
+            ]),
+            "Both placed.",
+          ),
+        },
+      );
+      await r.consumeStream();
+    });
+    const s = await sent(custom);
+    await s.drain();
+    expect({
+      orders: (await s.orders()).map((o) => o.item).sort(),
+      inherited,
+    }).toEqual({
+      orders: ["book", "pen"],
+      inherited: [undefined, undefined, undefined, undefined],
     });
   },
 );
