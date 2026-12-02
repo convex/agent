@@ -77,6 +77,14 @@ export const schema = defineSchema({
     // Set by an orphan's ending until its fill writes what this stream
     // carried: any other write clears it, and the fill then writes nothing.
     fillFrom: v.optional(v.id("streamingMessages")),
+    // A durable turn's row: its turn, and its step in that turn.
+    turnId: v.optional(v.id("turns")),
+    step: v.optional(v.number()),
+    // A turn's prompt: a delete of it reads its turns.
+    turnPrompt: v.optional(v.literal(true)),
+    // The prompt's answer: the turn that began at it last. A new one replaces
+    // it, and the rows that turn wrote leave.
+    answer: v.optional(v.string()),
   })
     // Allows finding successful visible messages in order
     // Also surface pending messages separately to e.g. stream
@@ -123,6 +131,8 @@ export const schema = defineSchema({
     // The hook of the call whose save started the stream, which hears its
     // reply when something other than its writer ends it.
     onSaveMessages: v.optional(v.string()),
+    /** The turn whose reply streams here: a stop of the stream stops it. */
+    turnId: v.optional(v.id("turns")),
     /** Internal ownership sidecar for files materialized in stream deltas. */
     fileRefs: v.optional(
       v.array(
@@ -172,6 +182,63 @@ export const schema = defineSchema({
     end: v.number(), // exclusive
     parts: v.array(v.any()),
   }).index("streamId_start_end", ["streamId", "start", "end"]),
+
+  turns: defineTable({
+    threadId: v.id("threads"),
+    order: v.number(),
+    promptMessageId: v.id("messages"),
+    action: v.string(),
+    // The user its job runs as: the sending call's, else the thread's.
+    userId: v.optional(v.string()),
+    retries: v.number(),
+    onSaveMessages: v.optional(v.string()),
+    status: v.union(v.literal("live"), v.literal("ended")),
+    // The handle `${turnId}#${attempt}` names the current attempt; its job is
+    // the app's generateAction, which records its own return.
+    attempt: v.number(),
+    jobId: v.optional(v.id("_scheduled_functions")),
+    // The attempt whose handle opened a generation: one per attempt.
+    used: v.optional(v.number()),
+    // The attempt whose handle saved messages by hand.
+    handSaved: v.optional(v.number()),
+    // This attempt's generation failed: a retryable failure a retry may
+    // answer, a final one is the turn's answer.
+    failure: v.optional(
+      v.object({
+        kind: v.union(v.literal("retryable"), v.literal("final")),
+        reason: v.string(),
+      }),
+    ),
+    outcome: v.optional(
+      v.object({
+        kind: v.string(),
+        reason: v.optional(v.string()),
+        // The ending call's hook, for a reply its writer ends later (a stop).
+        onSaveMessages: v.optional(v.string()),
+      }),
+    ),
+  })
+    // The thread's newest turn, by creation, whatever its status.
+    // eslint-disable-next-line @convex-dev/no-duplicate-indexes
+    .index("threadId", ["threadId"])
+    .index("threadId_status_order", ["threadId", "status", "order"])
+    .index("promptMessageId_status", ["promptMessageId", "status"]),
+
+  // A turn's records last as long as the turn: no ending reads them, and its
+  // thread's deletion takes them a page at a time.
+  records: defineTable({
+    key: v.string(),
+    turnId: v.id("turns"),
+    step: v.number(),
+    toolCallId: v.string(),
+    toolName: v.string(),
+    input: v.any(),
+    output: v.any(),
+    // The step's model content as far as the client had read it.
+    content: v.optional(v.any()),
+  })
+    .index("key", ["key"])
+    .index("turnId_step", ["turnId", "step"]),
 
   files: defineTable({
     storageId: v.string(),

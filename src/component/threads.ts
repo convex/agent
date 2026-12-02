@@ -1,3 +1,4 @@
+import { deleteTurnsOf } from "./generations.js";
 import { assert, omit, pick } from "convex-helpers";
 import { partial } from "convex-helpers/validators";
 import { paginationOptsValidator } from "convex/server";
@@ -249,10 +250,14 @@ export async function deleteThreadStep(
   ctx: MutationCtx,
   args: DeleteThreadArgs,
 ): Promise<DeleteThreadStep> {
-  // Streams come after messages, since a live one is aborted only in the
-  // transaction that deletes the thread row: no later step reads its deltas,
-  // and a stream started during the deletion is still found.
-  const messages = await deletePageForThreadIdHandler(ctx, args);
+  // Turns go first: a queued job never starts, and a running one's handle
+  // finds no turn. Streams come after messages, since a live one is aborted
+  // only in the transaction that deletes the thread row: no later step reads
+  // its deltas, and a stream started during the deletion is still found.
+  const turnsDone = await deleteTurnsOf(ctx, args.threadId, args.limit ?? 100);
+  const messages = turnsDone
+    ? await deletePageForThreadIdHandler(ctx, args)
+    : { isDone: false, cursor: args.cursor };
   const streams = messages.isDone
     ? await deleteStreamsPageForThreadId(ctx, args)
     : {
