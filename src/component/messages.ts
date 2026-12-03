@@ -253,18 +253,22 @@ async function writeMessage(
       fillFrom,
     });
   } else {
+    const embedding =
+      "embeddingId" in next || embeddingId !== stored.embeddingId
+        ? { embeddingId }
+        : {};
     await ctx.db.patch(
       "messages",
       stored._id,
       leaves
         ? {
             ...next,
-            embeddingId,
+            ...embedding,
             streamId: undefined,
             generationId: undefined,
             fillFrom,
           }
-        : { ...next, embeddingId, fillFrom },
+        : { ...next, ...embedding, fillFrom },
     );
   }
 }
