@@ -624,13 +624,11 @@ async function addMessagesHandler(
         messageDoc.status = "failed";
         messageDoc.error = error;
       }
-      if (message.fileIds) {
-        await changeRefcount(
-          ctx,
-          pendingMessage.fileIds ?? [],
-          message.fileIds,
-        );
-      }
+      await changeRefcount(
+        ctx,
+        pendingMessage.fileIds ?? [],
+        message.fileIds ?? [],
+      );
       // A vector the replaced row had and its new doc doesn't goes with it.
       if (
         pendingMessage.embeddingId &&
