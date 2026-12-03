@@ -476,6 +476,7 @@ async function addMessagesHandler(
     const restarted = pendingMessages.filter(
       (m) => !pendingMessageId || m._id !== pendingMessageId,
     );
+    if (promptMessageId) await assertNoApprovedCallRunning(ctx, restarted);
     saved.push(
       ...(await failPending(
         ctx,
@@ -1311,6 +1312,43 @@ async function decisionRow(
   return { doc: doc!, content: message.content };
 }
 
+// A Convex action runs for at most 10 minutes, so the generation behind a
+// claim older than that is no longer running.
+const CLAIMANT_MAX_RUN_MS = 10 * 60 * 1000;
+export const APPROVED_CALL_RUNNING =
+  "Another generation of this turn is still running an approved tool call, so it was not restarted. Continue again once it finishes.";
+
+/**
+ * Throws if a pending message a retry of the turn would fail belongs to a
+ * generation whose approvalClaims row has no answer yet and is younger than an
+ * action can run. Failing that generation would leave the retry answering the
+ * model with claimApproval's stand-in while the claimant's answerApprovals
+ * later writes the real result into the decision row.
+ */
+async function assertNoApprovedCallRunning(
+  ctx: MutationCtx,
+  restarted: Doc<"messages">[],
+) {
+  const generationIds = new Set(
+    restarted.flatMap((m) => (m.generationId ? [m.generationId] : [])),
+  );
+  for (const generationId of generationIds) {
+    const claims = await ctx.db
+      .query("approvalClaims")
+      .withIndex("generationId", (q) => q.eq("generationId", generationId))
+      .collect();
+    if (
+      claims.some(
+        (claim) =>
+          !claim.answered &&
+          Date.now() - claim._creationTime < CLAIMANT_MAX_RUN_MS,
+      )
+    ) {
+      throw new ConvexError(APPROVED_CALL_RUNNING);
+    }
+  }
+}
+
 /**
  * Claims an approved call before its tool runs. A result its decision row
  * already holds is reused, and a call another generation claimed is not run
@@ -1323,9 +1361,13 @@ export const claimApproval = mutation({
     toolCallId: v.string(),
     messageId: v.id("messages"),
     generationId: v.string(),
+    // The claiming generation's pending message, if it saves messages.
+    pendingMessageId: v.optional(v.id("messages")),
   },
   returns: v.union(
     v.object({ kind: v.literal("run") }),
+    // A retry failed the claiming generation's pending message first.
+    v.object({ kind: v.literal("restarted") }),
     v.object({ kind: v.literal("result"), part: vToolResultPart }),
     // answered: the claimant's result was saved, in a row since deleted.
     v.object({ kind: v.literal("refused"), answered: v.boolean() }),
@@ -1344,6 +1386,15 @@ export const claimApproval = mutation({
     );
     if (result?.type === "tool-result") {
       return { kind: "result" as const, part: result };
+    }
+    // A retry that started before this claim failed this generation's pending
+    // message and will claim the call itself; running it here too would leave
+    // that retry with the stand-in while this result lands in the row.
+    if (args.pendingMessageId) {
+      const pending = await getInScope(ctx, "messages", args.pendingMessageId, {
+        threadId: args.threadId,
+      });
+      if (pending?.status !== "pending") return { kind: "restarted" as const };
     }
     const claim = await approvalClaim(ctx, args.threadId, args.approvalId);
     if (claim) {

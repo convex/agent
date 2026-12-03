@@ -22,6 +22,8 @@ import type { ActionCtx, AgentComponent } from "./types.js";
 
 export const STARTED_ELSEWHERE =
   "This approved call was started by an earlier generation that saved no result, so it was not run again. It may have taken effect.";
+export const RESTARTED =
+  "This generation was restarted before it ran the approved call, so it left the call to the generation that restarted it.";
 export const RESULT_DELETED =
   "This approved call already ran and its result was saved, but the message holding that result was deleted, so it was not run again.";
 
@@ -40,6 +42,7 @@ export function approvalClaims(
     decisions,
     savedCalls,
     onSaveMessages,
+    pendingMessageId,
   }: {
     threadId: string;
     generationId: string;
@@ -47,6 +50,8 @@ export function approvalClaims(
     decisions: Map<string, ApprovalDecision>;
     savedCalls: Map<string, ToolDetails> | undefined;
     onSaveMessages: string | undefined;
+    /** The generation's pending message now, undefined if it saves none. */
+    pendingMessageId: () => string | undefined;
   },
 ) {
   let answering: Promise<ModelMessage[]> | undefined;
@@ -56,6 +61,10 @@ export function approvalClaims(
   // the claimed tool's execute so answerRan can save it when a caller's own
   // prepareStep means answer never ran.
   const ran = new Map<string, ToolResultPart>();
+  // Calls claimApproval left to the retry that restarted this generation:
+  // answer keeps their error out of the decision row, where it would be
+  // reused as the call's result.
+  const leftToRetry = new Set<string>();
 
   const claimed = (toolName: string, tool: Tool): Tool => {
     const execute = tool.execute;
@@ -97,9 +106,14 @@ export function approvalClaims(
             toolCallId: options.toolCallId,
             messageId: decision.messageId,
             generationId,
+            pendingMessageId: pendingMessageId(),
           })
           .then((claim) => {
             if (claim.kind === "run") return execute.call(this, input, options);
+            if (claim.kind === "restarted") {
+              leftToRetry.add(options.toolCallId);
+              throw new Error(RESTARTED);
+            }
             // The SDK keeps a rejected string as the result's text as it is,
             // where an Error's would gain an "Error: " prefix.
             if (claim.kind === "refused") {
@@ -183,7 +197,7 @@ export function approvalClaims(
         const content = message.content.filter((part) => {
           if (part.type !== "tool-result" || !decisions.has(part.toolCallId))
             return true;
-          answered.push(part);
+          if (!leftToRetry.has(part.toolCallId)) answered.push(part);
           return false;
         });
         return content.length ? [{ ...message, content }] : [];

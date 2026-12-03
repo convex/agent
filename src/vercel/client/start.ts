@@ -438,6 +438,7 @@ export async function startGeneration<
           decisions,
           savedCalls,
           onSaveMessages,
+          pendingMessageId: () => pendingMessageId,
         })
       : undefined;
   const wrapped = wrapTools(toolCtx, args.tools);

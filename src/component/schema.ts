@@ -198,7 +198,10 @@ export const schema = defineSchema({
     // Set when answerApprovals writes the claimant's result into the decision
     // row, so claimApproval can tell a deleted result from one never saved.
     answered: v.optional(v.boolean()),
-  }).index("threadId_approvalId", ["threadId", "approvalId"]),
+  })
+    .index("threadId_approvalId", ["threadId", "approvalId"])
+    // For addMessages to find the claims of a generation a retry would fail.
+    .index("generationId", ["generationId"]),
   // To authenticate playground usage
   // Delete a key to invalidate it
   // Provide a name to easily identify it / invalidate by name
