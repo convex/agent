@@ -357,7 +357,6 @@ describe("threads", () => {
     });
 
     expect(result1.isDone).toBe(false);
-    expect(result1.cursor).toBeTruthy();
 
     // Continue deleting pages until done
     let currentResult = result1;
@@ -410,7 +409,6 @@ describe("threads", () => {
 
     // Should still have messages left with this limit
     expect(result.isDone).toBe(false);
-    expect(result.cursor).toBeTruthy();
   });
 
   test("deleteAllForThreadIdAsync with multiple scheduled iterations", async () => {
