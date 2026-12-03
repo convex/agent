@@ -373,6 +373,27 @@ describe("projectPersistedUIMessageChunks", () => {
     ]);
   });
 
+  it("skips a tool output whose call is in an earlier stream and keeps later text", () => {
+    const actual = projectPersistedUIMessageChunks(
+      stream,
+      [
+        {
+          type: "tool-output-available",
+          toolCallId: "call-from-earlier-stream",
+          output: "approved result",
+        },
+        { type: "text-start", id: "text-1" },
+        { type: "text-delta", id: "text-1", delta: "kept" },
+        { type: "text-end", id: "text-1" },
+      ],
+      { status: "success" },
+    );
+
+    expect(actual.map((m) => m.message)).toEqual([
+      { role: "assistant", content: [{ type: "text", text: "kept" }] },
+    ]);
+  });
+
   it("round-trips extended UIMessageChunk parts through the same marker", () => {
     const actual = projectPersistedUIMessageChunks(
       stream,

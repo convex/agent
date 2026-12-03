@@ -1,25 +1,11 @@
-import type {
-  Citation,
-  ProviderMetadata,
-  StreamDelta,
-} from "../validators.js";
+import type { Citation, ProviderMetadata, StreamDelta } from "../validators.js";
 import { decodeToolJsonFields, toolChunkJsonFields } from "./toolJson.js";
 
 export type PersistedUIMessageChunkRecord = Record<string, unknown> & {
   type: string;
 };
 
-export class PersistedUIMessageChunkError extends Error {
-  constructor(
-    readonly code: "missing-part" | "missing-approval" | "unsupported-chunk",
-    message: string,
-    readonly chunkType: string,
-    readonly id?: string,
-    readonly partType?: string,
-  ) {
-    super(message);
-  }
-}
+class PersistedUIMessageChunkError extends Error {}
 
 export type PersistedTextPart = {
   type: "text";
@@ -31,6 +17,7 @@ export type PersistedTextPart = {
 
 export type PersistedReasoningPart = {
   type: "reasoning";
+  id?: string;
   text: string;
   state: "streaming" | "done";
   providerMetadata?: ProviderMetadata;
@@ -87,6 +74,8 @@ export type PersistedToolPart = {
     | "output-error"
     | "output-denied";
   input?: unknown;
+  rawInput?: string;
+  inputEncoding?: "json" | "text";
   output?: unknown;
   errorText?: string;
   providerExecuted?: boolean;
@@ -122,14 +111,13 @@ export type PersistedUIMessagePart =
   | PersistedDataPart
   | { type: "step-start" };
 
-/** Incremental state for persisted UI-message chunks without a provider SDK. */
+/** Incremental state for UI-message chunks without a provider SDK. */
 export type PersistedUIMessageChunkState = {
   readonly format: "UIMessageChunk";
   parts: PersistedUIMessagePart[];
+  metadata?: unknown;
   activeText: Map<string, number>;
   activeReasoning: Map<string, number>;
-  toolIndexById: Map<string, number>;
-  toolInputText: Map<string, string>;
 };
 
 export function createPersistedUIMessageChunkState(): PersistedUIMessageChunkState {
@@ -138,23 +126,30 @@ export function createPersistedUIMessageChunkState(): PersistedUIMessageChunkSta
     parts: [],
     activeText: new Map(),
     activeReasoning: new Map(),
-    toolIndexById: new Map(),
-    toolInputText: new Map(),
   };
 }
 
+/**
+ * Stops at the first chunk the AI SDK would reject, leaving it unapplied, and
+ * returns why with its index so the caller decides whether to skip it.
+ */
 export function reducePersistedUIMessageChunks(
   previous: PersistedUIMessageChunkState,
   chunks: readonly unknown[],
 ): {
   state: PersistedUIMessageChunkState;
   touchedToolCallIds: string[];
+  stop?: { reason: string; index: number };
 } {
   const parts = structuredClone(previous.parts);
+  let metadata = previous.metadata;
+  let stop: { reason: string; index: number } | undefined;
   const activeText = new Map(previous.activeText);
   const activeReasoning = new Map(previous.activeReasoning);
-  const toolIndexById = new Map(previous.toolIndexById);
-  const toolInputText = new Map(previous.toolInputText);
+  const toolIndexById = new Map<string, number>();
+  parts.forEach((part, index) => {
+    if (isToolPart(part)) toolIndexById.set(part.toolCallId, index);
+  });
   const touchedToolCallIds = new Set<string>();
   const toolPart = (toolCallId: string): PersistedToolPart | undefined => {
     const index = toolIndexById.get(toolCallId);
@@ -168,19 +163,42 @@ export function reducePersistedUIMessageChunks(
     return part;
   };
 
-  chunkLoop: for (const value of chunks) {
+  for (const [index, value] of chunks.entries()) {
+    try {
+      reduceChunk(value);
+    } catch (error) {
+      if (!(error instanceof PersistedUIMessageChunkError)) throw error;
+      stop = { reason: error.message, index };
+      break;
+    }
+  }
+
+  return {
+    state: {
+      format: "UIMessageChunk",
+      parts,
+      ...(metadata === undefined ? {} : { metadata }),
+      activeText,
+      activeReasoning,
+    },
+    touchedToolCallIds: [...touchedToolCallIds],
+    ...(stop ? { stop } : {}),
+  };
+
+  // Each case reads every required field before it changes anything, so a
+  // chunk that stops the reduction leaves no trace.
+  function reduceChunk(value: unknown) {
     const chunk = chunkRecord(value);
-    assertSupportedPersistedUIMessageChunk(chunk);
     switch (chunk.type) {
       case "text-start": {
-        const part: PersistedTextPart = {
+        const id = stringField(chunk, "id");
+        parts.push({
           type: "text",
           text: "",
           state: "streaming",
           providerMetadata: providerMetadata(chunk.providerMetadata),
-        };
-        parts.push(part);
-        activeText.set(stringField(chunk, "id"), parts.length - 1);
+        });
+        activeText.set(id, parts.length - 1);
         break;
       }
       case "text-delta": {
@@ -212,14 +230,15 @@ export function reducePersistedUIMessageChunks(
         break;
       }
       case "reasoning-start": {
-        const part: PersistedReasoningPart = {
+        const id = stringField(chunk, "id");
+        parts.push({
           type: "reasoning",
+          id,
           text: "",
           state: "streaming",
           providerMetadata: providerMetadata(chunk.providerMetadata),
-        };
-        parts.push(part);
-        activeReasoning.set(stringField(chunk, "id"), parts.length - 1);
+        });
+        activeReasoning.set(id, parts.length - 1);
         break;
       }
       case "reasoning-delta": {
@@ -251,6 +270,7 @@ export function reducePersistedUIMessageChunks(
         const toolCallId = stringField(chunk, "toolCallId");
         const toolName = stringField(chunk, "toolName");
         const dynamic = chunk.dynamic === true;
+        const inputEncoding = chunk.inputEncoding;
         addToolPart({
           type: dynamic ? "dynamic-tool" : `tool-${toolName}`,
           toolName: dynamic ? toolName : undefined,
@@ -260,21 +280,25 @@ export function reducePersistedUIMessageChunks(
           callProviderMetadata: providerMetadata(chunk.providerMetadata),
           title: optionalString(chunk.title),
           toolMetadata: optionalRecord(chunk.toolMetadata),
+          ...(inputEncoding === "json" || inputEncoding === "text"
+            ? { inputEncoding }
+            : {}),
         });
-        toolInputText.set(toolCallId, "");
         break;
       }
       case "tool-input-delta": {
         const toolCallId = stringField(chunk, "toolCallId");
-        if (!toolIndexById.has(toolCallId)) {
+        const part = toolPart(toolCallId);
+        if (!part) {
           throw missingPart(chunk.type, toolCallId, "tool call");
         }
-        toolInputText.set(
-          toolCallId,
-          (toolInputText.get(toolCallId) ?? "") +
-            stringField(chunk, "inputTextDelta"),
-        );
-        touchedToolCallIds.add(toolCallId);
+        part.rawInput =
+          (part.rawInput ?? "") + stringField(chunk, "inputTextDelta");
+        if (part.inputEncoding === "text") {
+          part.input = part.rawInput;
+        } else {
+          touchedToolCallIds.add(toolCallId);
+        }
         break;
       }
       case "tool-input-available": {
@@ -300,13 +324,15 @@ export function reducePersistedUIMessageChunks(
           providerExecuted:
             optionalBoolean(chunk.providerExecuted) ?? part.providerExecuted,
         });
+        delete part.rawInput;
+        delete part.inputEncoding;
         touchedToolCallIds.delete(toolCallId);
-        toolInputText.delete(toolCallId);
         break;
       }
       case "tool-input-error": {
         const toolCallId = stringField(chunk, "toolCallId");
         const toolName = stringField(chunk, "toolName");
+        const errorText = stringField(chunk, "errorText");
         const dynamic = chunk.dynamic === true;
         const part =
           toolPart(toolCallId) ??
@@ -318,7 +344,7 @@ export function reducePersistedUIMessageChunks(
           });
         Object.assign(part, {
           state: "output-error" as const,
-          errorText: stringField(chunk, "errorText"),
+          errorText,
           input: chunk.input,
           resultProviderMetadata:
             providerMetadata(chunk.providerMetadata) ??
@@ -328,18 +354,17 @@ export function reducePersistedUIMessageChunks(
           providerExecuted:
             optionalBoolean(chunk.providerExecuted) ?? part.providerExecuted,
         });
+        delete part.rawInput;
+        delete part.inputEncoding;
         touchedToolCallIds.delete(toolCallId);
-        toolInputText.delete(toolCallId);
         break;
       }
       case "tool-output-available": {
         const toolCallId = stringField(chunk, "toolCallId");
         const part = toolPart(toolCallId);
-        if (!part) {
-          // Orphan continuation of a prior message's tool call: stop reducing
-          // rather than persist parts referencing results this stream lacks.
-          break chunkLoop;
-        }
+        // A continuation's chunks for a call in an earlier stream have no part
+        // here. They are skipped so the rest of the stream still counts.
+        if (!part) break;
         Object.assign(part, {
           state: "output-available" as const,
           output: chunk.output,
@@ -356,9 +381,7 @@ export function reducePersistedUIMessageChunks(
       case "tool-output-error": {
         const toolCallId = stringField(chunk, "toolCallId");
         const part = toolPart(toolCallId);
-        if (!part) {
-          break chunkLoop;
-        }
+        if (!part) break;
         Object.assign(part, {
           state: "output-error" as const,
           errorText: stringField(chunk, "errorText"),
@@ -376,15 +399,10 @@ export function reducePersistedUIMessageChunks(
       case "tool-output-denied": {
         const toolCallId = stringField(chunk, "toolCallId");
         const part = toolPart(toolCallId);
-        if (!part) {
-          break chunkLoop;
-        }
+        if (!part) break;
         if (!part.approval) {
           throw new PersistedUIMessageChunkError(
-            "missing-approval",
             `Received tool-output-denied for tool call with ID "${toolCallId}" without a preceding tool-approval-request.`,
-            chunk.type,
-            toolCallId,
           );
         }
         part.state = "output-denied";
@@ -393,12 +411,11 @@ export function reducePersistedUIMessageChunks(
       case "tool-approval-request": {
         const toolCallId = stringField(chunk, "toolCallId");
         const part = toolPart(toolCallId);
-        if (!part) {
-          break chunkLoop;
-        }
+        if (!part) break;
+        const approvalId = stringField(chunk, "approvalId");
         part.state = "approval-requested";
         part.approval = {
-          id: stringField(chunk, "approvalId"),
+          id: approvalId,
           isAutomatic: optionalBoolean(chunk.isAutomatic),
           signature: optionalString(chunk.signature),
           inputSchemaInput: chunk.inputSchemaInput,
@@ -411,13 +428,12 @@ export function reducePersistedUIMessageChunks(
           (candidate): candidate is PersistedToolPart =>
             isToolPart(candidate) && candidate.approval?.id === approvalId,
         );
-        if (!part) {
-          break chunkLoop;
-        }
+        if (!part) break;
+        const approved = booleanField(chunk, "approved");
         part.state = "approval-responded";
         part.approval = {
           ...part.approval!,
-          approved: booleanField(chunk, "approved"),
+          approved,
           reason: optionalString(chunk.reason),
         };
         part.providerExecuted =
@@ -479,6 +495,10 @@ export function reducePersistedUIMessageChunks(
       case "start":
       case "finish":
       case "message-metadata":
+        if (chunk.messageMetadata != null) {
+          metadata = mergeObjects(metadata, chunk.messageMetadata);
+        }
+        break;
       case "error":
       case "abort":
         break;
@@ -506,27 +526,31 @@ export function reducePersistedUIMessageChunks(
               data: chunk.data,
             });
           }
-        } else {
-          throw new PersistedUIMessageChunkError(
-            "unsupported-chunk",
-            `Unsupported durable UI message chunk type "${chunk.type}"`,
-            chunk.type,
-          );
         }
     }
   }
+}
 
-  return {
-    state: {
-      format: "UIMessageChunk",
-      parts,
-      activeText,
-      activeReasoning,
-      toolIndexById,
-      toolInputText,
-    },
-    touchedToolCallIds: [...touchedToolCallIds],
-  };
+// A call's input text stays on its part until tool-input-available or
+// tool-input-error replaces it, even when an approval request comes first.
+function partialInputToolPart(
+  state: PersistedUIMessageChunkState,
+  toolCallId: string,
+): PersistedToolPart | undefined {
+  for (let i = state.parts.length - 1; i >= 0; i--) {
+    const part = state.parts[i];
+    if (isToolPart(part) && part.toolCallId === toolCallId) {
+      return part.rawInput === undefined ? undefined : part;
+    }
+  }
+  return undefined;
+}
+
+export function toolInputText(
+  state: PersistedUIMessageChunkState,
+  toolCallId: string,
+): string {
+  return partialInputToolPart(state, toolCallId)?.rawInput ?? "";
 }
 
 export function setParsedToolInput(
@@ -534,12 +558,8 @@ export function setParsedToolInput(
   toolCallId: string,
   input: unknown,
 ): void {
-  const index = state.toolIndexById.get(toolCallId);
-  if (index === undefined) return;
-  const part = state.parts[index];
-  if (part && isToolPart(part) && part.input === undefined) {
-    part.input = input;
-  }
+  const part = partialInputToolPart(state, toolCallId);
+  if (part) part.input = input;
 }
 
 export function collectContiguousStreamParts<
@@ -571,26 +591,28 @@ function missingPart(
   partType: string,
 ): PersistedUIMessageChunkError {
   return new PersistedUIMessageChunkError(
-    "missing-part",
     `Received ${chunkType} for missing ${partType} part with ID "${id}".`,
-    chunkType,
-    id,
-    partType,
   );
 }
 
 function chunkRecord(value: unknown): PersistedUIMessageChunkRecord {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Invalid persisted UIMessageChunk");
+    throw new PersistedUIMessageChunkError("Invalid persisted UIMessageChunk");
   }
   const record = value as Record<string, unknown>;
   if (typeof record.type !== "string") {
-    throw new Error("Persisted UIMessageChunk is missing a type");
+    throw new PersistedUIMessageChunkError(
+      "Persisted UIMessageChunk is missing a type",
+    );
   }
-  return decodeToolJsonFields(
-    record as PersistedUIMessageChunkRecord,
-    toolChunkJsonFields(record.type),
-  );
+  try {
+    return decodeToolJsonFields(
+      record as PersistedUIMessageChunkRecord,
+      toolChunkJsonFields(record.type),
+    );
+  } catch (error) {
+    throw new PersistedUIMessageChunkError((error as Error).message);
+  }
 }
 
 const supportedChunkTypes = new Set([
@@ -624,21 +646,17 @@ const supportedChunkTypes = new Set([
   "steering-message",
 ]);
 
-function assertSupportedPersistedUIMessageChunk(
-  chunk: PersistedUIMessageChunkRecord,
-): void {
-  if (supportedChunkTypes.has(chunk.type) || chunk.type.startsWith("data-")) {
-    return;
-  }
-  throw new Error(
-    `persisted chunk type "${chunk.type}" is not part of the supported UIMessageChunk wire format`,
-  );
+/** Chunk types the reducer reads. Like the AI SDK, it skips any others. */
+export function isSupportedUIMessageChunkType(type: string): boolean {
+  return supportedChunkTypes.has(type) || type.startsWith("data-");
 }
 
 function stringField(record: Record<string, unknown>, field: string): string {
   const value = record[field];
   if (typeof value !== "string") {
-    throw new Error(`Persisted UIMessageChunk field ${field} must be a string`);
+    throw new PersistedUIMessageChunkError(
+      `Persisted UIMessageChunk field ${field} must be a string`,
+    );
   }
   return value;
 }
@@ -646,7 +664,9 @@ function stringField(record: Record<string, unknown>, field: string): string {
 function booleanField(record: Record<string, unknown>, field: string): boolean {
   const value = record[field];
   if (typeof value !== "boolean") {
-    throw new Error(`Persisted UIMessageChunk field ${field} must be a boolean`);
+    throw new PersistedUIMessageChunkError(
+      `Persisted UIMessageChunk field ${field} must be a boolean`,
+    );
   }
   return value;
 }
@@ -671,4 +691,28 @@ function providerMetadata(value: unknown): ProviderMetadata | undefined {
 
 function isToolPart(part: PersistedUIMessagePart): part is PersistedToolPart {
   return part.type === "dynamic-tool" || part.type.startsWith("tool-");
+}
+
+// The AI SDK's merge for message metadata: nested objects merge, and an
+// undefined value keeps what was there.
+function mergeObjects(base: unknown, overrides: unknown): unknown {
+  if (!isPlainObject(base) || !isPlainObject(overrides)) return overrides;
+  const merged: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined || unsafeKeys.has(key)) continue;
+    merged[key] = mergeObjects(base[key], value);
+  }
+  return merged;
+}
+
+const unsafeKeys = new Set(["__proto__", "constructor", "prototype"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    !(value instanceof Date) &&
+    !(value instanceof RegExp)
+  );
 }

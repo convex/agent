@@ -5,9 +5,17 @@ import {
   deriveUIMessagesFromDeltas,
   emptyIncrementalStreamState,
 } from "./deltas.js";
-import { collectContiguousStreamParts } from "../streaming/persistedUIMessageChunks.js";
+import {
+  collectContiguousStreamParts,
+  toolInputText,
+} from "../streaming/persistedUIMessageChunks.js";
 import type { StreamDelta } from "../validators.js";
-import type { ToolUIPart, UIMessageChunk } from "ai";
+import {
+  readUIMessageStream,
+  type ToolUIPart,
+  type UIMessage as AIUIMessage,
+  type UIMessageChunk,
+} from "ai";
 
 describe("UIMessageChunks", () => {
   it("updates a UIMessage with a tool call and follow up", async () => {
@@ -24,7 +32,7 @@ describe("UIMessageChunks", () => {
     );
     expect(uiMessage.text).toBe("");
     expect(uiMessage.parts).toEqual([]);
-    const updatedMessage = applyUIMessageChunksIncremental(
+    const { message: updatedMessage } = await applyUIMessageChunksIncremental(
       uiMessage,
       [
         { type: "start" },
@@ -101,7 +109,7 @@ describe("UIMessageChunks", () => {
         { type: "finish" },
       ],
       emptyIncrementalStreamState(),
-    ).message;
+    );
     expect(updatedMessage.text).toBe(
       "Hey ho. The best ice cream flavor is vanilla.",
     );
@@ -110,6 +118,7 @@ describe("UIMessageChunks", () => {
         type: "step-start",
       },
       {
+        id: "reasoning-0",
         state: "done",
         text: "Okay, the user is asking...",
         type: "reasoning",
@@ -183,7 +192,7 @@ describe("UIMessageChunks - continuation stream", () => {
 
     // Send a tool-result without the corresponding tool-call in this stream
     // This would normally throw "No tool invocation found" error
-    const updatedMessage = applyUIMessageChunksIncremental(
+    const { message: updatedMessage } = await applyUIMessageChunksIncremental(
       uiMessage,
       [
         { type: "start" },
@@ -197,7 +206,7 @@ describe("UIMessageChunks - continuation stream", () => {
         { type: "finish" },
       ],
       emptyIncrementalStreamState(),
-    ).message;
+    );
 
     // The message should NOT be marked as failed - the error should be suppressed
     expect(updatedMessage.status).not.toBe("failed");
@@ -207,7 +216,7 @@ describe("UIMessageChunks - continuation stream", () => {
 });
 
 describe("mergeDeltas", () => {
-  it("incremental apply only consumes parts past the cursor (no re-processing)", () => {
+  it("incremental apply only consumes parts past the cursor (no re-processing)", async () => {
     const N = 500;
     const streamId = "s-perf";
     const toolCallId = "tool-0";
@@ -258,11 +267,12 @@ describe("mergeDeltas", () => {
         collectContiguousStreamParts<UIMessageChunk>(available, cursor);
       if (newParts.length > 0) {
         totalPartsProcessed += newParts.length;
-        ({ message: uiMessage, streamState } = applyUIMessageChunksIncremental(
-          structuredClone(uiMessage),
-          newParts,
-          streamState,
-        ));
+        ({ message: uiMessage, streamState } =
+          await applyUIMessageChunksIncremental(
+            structuredClone(uiMessage),
+            newParts,
+            streamState,
+          ));
         cursor = newCursor;
       }
     }
@@ -275,14 +285,14 @@ describe("mergeDeltas", () => {
     expect(totalPartsProcessed).toBe(N + 3);
 
     // Correctness: the raw accumulator holds "x" repeated N times across batches
-    expect(streamState.toolInputText[toolCallId]).toBe("x".repeat(N));
+    expect(toolInputText(streamState, toolCallId)).toBe("x".repeat(N));
     const toolPart = uiMessage.parts.find(
       (p): p is ToolUIPart => "toolCallId" in p && p.toolCallId === toolCallId,
     );
     expect(toolPart).toBeDefined();
   });
 
-  it("applyUIMessageChunksIncremental: text-delta accumulation across calls", () => {
+  it("applyUIMessageChunksIncremental: text-delta accumulation across calls", async () => {
     const streamMessage = {
       streamId: "s-text",
       status: "streaming" as const,
@@ -293,22 +303,24 @@ describe("mergeDeltas", () => {
     };
     let msg = blankUIMessage(streamMessage, "thread-text");
     let state = emptyIncrementalStreamState();
-    ({ message: msg, streamState: state } = applyUIMessageChunksIncremental(
-      msg,
-      [
-        { type: "start" },
-        { type: "start-step" },
-        { type: "text-start", id: "t0" },
-        { type: "text-delta", id: "t0", delta: "Hello " },
-      ] as UIMessageChunk[],
-      state,
-    ));
-    ({ message: msg, streamState: state } = applyUIMessageChunksIncremental(
-      msg,
-      [{ type: "text-delta", id: "t0", delta: "world" }] as UIMessageChunk[],
-      state,
-    ));
-    ({ message: msg } = applyUIMessageChunksIncremental(
+    ({ message: msg, streamState: state } =
+      await applyUIMessageChunksIncremental(
+        msg,
+        [
+          { type: "start" },
+          { type: "start-step" },
+          { type: "text-start", id: "t0" },
+          { type: "text-delta", id: "t0", delta: "Hello " },
+        ] as UIMessageChunk[],
+        state,
+      ));
+    ({ message: msg, streamState: state } =
+      await applyUIMessageChunksIncremental(
+        msg,
+        [{ type: "text-delta", id: "t0", delta: "world" }] as UIMessageChunk[],
+        state,
+      ));
+    ({ message: msg } = await applyUIMessageChunksIncremental(
       msg,
       [
         { type: "text-delta", id: "t0", delta: "!" },
@@ -336,34 +348,36 @@ describe("mergeDeltas", () => {
     };
     let msg = blankUIMessage(streamMessage, "thread-tool-out");
     let state = emptyIncrementalStreamState();
-    ({ message: msg, streamState: state } = applyUIMessageChunksIncremental(
-      msg,
-      [
-        { type: "start" },
-        { type: "start-step" },
-        { type: "tool-input-start", toolCallId: "c1", toolName: "myTool" },
-        {
-          type: "tool-input-available",
-          toolCallId: "c1",
-          toolName: "myTool",
-          input: { q: "hi" },
-        },
-      ] as UIMessageChunk[],
-      state,
-    ));
-    ({ message: msg, streamState: state } = applyUIMessageChunksIncremental(
-      msg,
-      [
-        {
-          type: "tool-output-available",
-          toolCallId: "c1",
-          output: { result: "ok" },
-          preliminary: true,
-          providerExecuted: true,
-        },
-      ] as UIMessageChunk[],
-      state,
-    ));
+    ({ message: msg, streamState: state } =
+      await applyUIMessageChunksIncremental(
+        msg,
+        [
+          { type: "start" },
+          { type: "start-step" },
+          { type: "tool-input-start", toolCallId: "c1", toolName: "myTool" },
+          {
+            type: "tool-input-available",
+            toolCallId: "c1",
+            toolName: "myTool",
+            input: { q: "hi" },
+          },
+        ] as UIMessageChunk[],
+        state,
+      ));
+    ({ message: msg, streamState: state } =
+      await applyUIMessageChunksIncremental(
+        msg,
+        [
+          {
+            type: "tool-output-available",
+            toolCallId: "c1",
+            output: { result: "ok" },
+            preliminary: true,
+            providerExecuted: true,
+          },
+        ] as UIMessageChunk[],
+        state,
+      ));
 
     const toolPart = msg.parts.find(
       (p): p is ToolUIPart => "toolCallId" in p && p.toolCallId === "c1",
@@ -376,17 +390,18 @@ describe("mergeDeltas", () => {
       true,
     );
 
-    ({ message: msg, streamState: state } = applyUIMessageChunksIncremental(
-      msg,
-      [
-        {
-          type: "tool-output-available",
-          toolCallId: "c1",
-          output: { result: "final" },
-        },
-      ] as UIMessageChunk[],
-      state,
-    ));
+    ({ message: msg, streamState: state } =
+      await applyUIMessageChunksIncremental(
+        msg,
+        [
+          {
+            type: "tool-output-available",
+            toolCallId: "c1",
+            output: { result: "final" },
+          },
+        ] as UIMessageChunk[],
+        state,
+      ));
     const completedToolPart = msg.parts.find(
       (p): p is ToolUIPart => "toolCallId" in p && p.toolCallId === "c1",
     );
@@ -394,7 +409,7 @@ describe("mergeDeltas", () => {
       (completedToolPart as { preliminary?: boolean }).preliminary,
     ).toBeUndefined();
 
-    ({ message: msg } = applyUIMessageChunksIncremental(
+    ({ message: msg } = await applyUIMessageChunksIncremental(
       msg,
       [
         {
@@ -416,7 +431,7 @@ describe("mergeDeltas", () => {
     ).toBeUndefined();
   });
 
-  it("keeps a denied approval distinct from its later denied output", () => {
+  it("keeps a denied approval distinct from its later denied output", async () => {
     const streamMessage = {
       streamId: "s-tool-approval",
       status: "streaming" as const,
@@ -427,7 +442,7 @@ describe("mergeDeltas", () => {
     };
     let message = blankUIMessage(streamMessage, "thread-tool-approval");
     let streamState = emptyIncrementalStreamState();
-    ({ message, streamState } = applyUIMessageChunksIncremental(
+    ({ message, streamState } = await applyUIMessageChunksIncremental(
       message,
       [
         {
@@ -472,7 +487,7 @@ describe("mergeDeltas", () => {
       }),
     );
 
-    ({ message } = applyUIMessageChunksIncremental(
+    ({ message } = await applyUIMessageChunksIncremental(
       message,
       [{ type: "tool-output-denied", toolCallId: "call-1" }],
       streamState,
@@ -486,7 +501,7 @@ describe("mergeDeltas", () => {
     );
   });
 
-  it("matches SDK 7 provider metadata replacement and dynamic tool initialization", () => {
+  it("matches SDK 7 provider metadata replacement and dynamic tool initialization", async () => {
     const streamMessage = {
       streamId: "s-metadata",
       status: "streaming" as const,
@@ -495,7 +510,7 @@ describe("mergeDeltas", () => {
       format: "UIMessageChunk" as const,
       agentName: "a",
     };
-    const { message } = applyUIMessageChunksIncremental(
+    const { message } = await applyUIMessageChunksIncremental(
       blankUIMessage(streamMessage, "thread-metadata"),
       [
         {
@@ -539,8 +554,8 @@ describe("mergeDeltas", () => {
     });
   });
 
-  it("creates tool parts from standalone tool-input-available chunks", () => {
-    const { message } = applyUIMessageChunksIncremental(
+  it("creates tool parts from standalone tool-input-available chunks", async () => {
+    const { message } = await applyUIMessageChunksIncremental(
       blankUIMessage(
         {
           streamId: "s-available",
@@ -589,8 +604,8 @@ describe("mergeDeltas", () => {
     ]);
   });
 
-  it("creates output-error parts from standalone tool-input-error chunks", () => {
-    const { message } = applyUIMessageChunksIncremental(
+  it("creates output-error parts from standalone tool-input-error chunks", async () => {
+    const { message } = await applyUIMessageChunksIncremental(
       blankUIMessage(
         {
           streamId: "s-error",
@@ -658,24 +673,25 @@ describe("mergeDeltas", () => {
     };
     let msg = blankUIMessage(streamMessage, "thread-tool-err");
     let state = emptyIncrementalStreamState();
-    ({ message: msg, streamState: state } = applyUIMessageChunksIncremental(
-      msg,
-      [
-        { type: "start" },
-        { type: "start-step" },
-        {
-          type: "tool-input-start",
-          toolCallId: "c2",
-          toolName: "myTool",
-          providerExecuted: true,
-          title: "My tool",
-          toolMetadata: { source: "test" },
-          providerMetadata: { openai: { itemId: "call-1" } },
-        },
-      ] as UIMessageChunk[],
-      state,
-    ));
-    ({ message: msg } = applyUIMessageChunksIncremental(
+    ({ message: msg, streamState: state } =
+      await applyUIMessageChunksIncremental(
+        msg,
+        [
+          { type: "start" },
+          { type: "start-step" },
+          {
+            type: "tool-input-start",
+            toolCallId: "c2",
+            toolName: "myTool",
+            providerExecuted: true,
+            title: "My tool",
+            toolMetadata: { source: "test" },
+            providerMetadata: { openai: { itemId: "call-1" } },
+          },
+        ] as UIMessageChunk[],
+        state,
+      ));
+    ({ message: msg } = await applyUIMessageChunksIncremental(
       msg,
       [
         {
@@ -719,44 +735,46 @@ describe("mergeDeltas", () => {
     let state = emptyIncrementalStreamState();
 
     // Batch A: preamble + the first half of the JSON input.
-    ({ message: msg, streamState: state } = applyUIMessageChunksIncremental(
-      msg,
-      [
-        { type: "start" },
-        { type: "start-step" },
-        { type: "tool-input-start", toolCallId: "c1", toolName: "myTool" },
-        {
-          type: "tool-input-delta",
-          toolCallId: "c1",
-          inputTextDelta: '{"a":1',
-        },
-      ] as UIMessageChunk[],
-      state,
-    ));
+    ({ message: msg, streamState: state } =
+      await applyUIMessageChunksIncremental(
+        msg,
+        [
+          { type: "start" },
+          { type: "start-step" },
+          { type: "tool-input-start", toolCallId: "c1", toolName: "myTool" },
+          {
+            type: "tool-input-delta",
+            toolCallId: "c1",
+            inputTextDelta: '{"a":1',
+          },
+        ] as UIMessageChunk[],
+        state,
+      ));
     const afterA = msg.parts.find(
       (p): p is ToolUIPart => "toolCallId" in p && p.toolCallId === "c1",
     );
-    // Mid-stream: JSON is incomplete, input stays unset.
-    expect(afterA?.input).toBeUndefined();
+    // Mid-stream: the incomplete JSON shows as partial input.
+    expect(afterA?.input).toEqual({ a: 1 });
 
     // Batch B: the remainder of the JSON input.
-    ({ message: msg, streamState: state } = applyUIMessageChunksIncremental(
-      msg,
-      [
-        {
-          type: "tool-input-delta",
-          toolCallId: "c1",
-          inputTextDelta: ',"b":2}',
-        },
-      ] as UIMessageChunk[],
-      state,
-    ));
+    ({ message: msg, streamState: state } =
+      await applyUIMessageChunksIncremental(
+        msg,
+        [
+          {
+            type: "tool-input-delta",
+            toolCallId: "c1",
+            inputTextDelta: ',"b":2}',
+          },
+        ] as UIMessageChunk[],
+        state,
+      ));
     const afterB = msg.parts.find(
       (p): p is ToolUIPart => "toolCallId" in p && p.toolCallId === "c1",
     );
     // Complete JSON is parsed once the accumulator is valid.
     expect(afterB?.input).toEqual({ a: 1, b: 2 });
-    expect(state.toolInputText["c1"]).toBe('{"a":1,"b":2}');
+    expect(toolInputText(state, "c1")).toBe('{"a":1,"b":2}');
   });
 
   it("pushes file parts and merges message metadata in later batches", async () => {
@@ -770,12 +788,13 @@ describe("mergeDeltas", () => {
     };
     let msg = blankUIMessage(streamMessage, "thread-file-meta");
     let state = emptyIncrementalStreamState();
-    ({ message: msg, streamState: state } = applyUIMessageChunksIncremental(
-      msg,
-      [{ type: "start" }, { type: "start-step" }] as UIMessageChunk[],
-      state,
-    ));
-    ({ message: msg } = applyUIMessageChunksIncremental(
+    ({ message: msg, streamState: state } =
+      await applyUIMessageChunksIncremental(
+        msg,
+        [{ type: "start" }, { type: "start-step" }] as UIMessageChunk[],
+        state,
+      ));
+    ({ message: msg } = await applyUIMessageChunksIncremental(
       msg,
       [
         {
@@ -796,9 +815,9 @@ describe("mergeDeltas", () => {
     expect(msg.metadata).toEqual({ foo: "bar" });
   });
 
-  it("skips steering messages, which the saved message does not contain", () => {
+  it("skips steering messages, which the saved message does not contain", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const { message } = applyUIMessageChunksIncremental(
+    const { message } = await applyUIMessageChunksIncremental(
       blankUIMessage(
         {
           streamId: "s-steer",
@@ -835,6 +854,76 @@ describe("mergeDeltas", () => {
     expect(warnings).toEqual([]);
   });
 
+  it("skips a malformed chunk and keeps the text after it", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { message } = await applyUIMessageChunksIncremental(
+      blankUIMessage(
+        {
+          streamId: "s-malformed",
+          status: "streaming",
+          order: 0,
+          stepOrder: 0,
+          format: "UIMessageChunk",
+        },
+        "thread-malformed",
+      ),
+      [
+        { type: "start-step" },
+        { type: "text-start", id: "t0" },
+        { type: "text-delta", id: "t0", delta: "Hello " },
+        { type: "text-delta", id: "missing", delta: "lost" },
+        { type: "text-delta", id: "t0", delta: "world" },
+        { type: "text-end", id: "t0" },
+      ],
+      emptyIncrementalStreamState(),
+    );
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+
+    expect(message.parts).toEqual([
+      { type: "step-start" },
+      { type: "text", text: "Hello world", state: "done" },
+    ]);
+  });
+
+  it("skips a chunk with malformed stored tool JSON and keeps the text after it", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { message } = await applyUIMessageChunksIncremental(
+      blankUIMessage(
+        {
+          streamId: "s-bad-json",
+          status: "streaming",
+          order: 0,
+          stepOrder: 0,
+          format: "UIMessageChunk",
+        },
+        "thread-bad-json",
+      ),
+      [
+        { type: "start-step" },
+        { type: "text-start", id: "t0" },
+        { type: "text-delta", id: "t0", delta: "Hello " },
+        {
+          type: "tool-input-available",
+          toolCallId: "c1",
+          toolName: "search",
+          input: "{not json",
+          toolJson: { input: true },
+        } as UIMessageChunk,
+        { type: "text-delta", id: "t0", delta: "world" },
+        { type: "text-end", id: "t0" },
+      ],
+      emptyIncrementalStreamState(),
+    );
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+
+    expect(message.parts).toEqual([
+      { type: "step-start" },
+      { type: "text", text: "Hello world", state: "done" },
+    ]);
+  });
+
   it("tracks concurrent text parts by id across batches", async () => {
     const streamMessage = {
       streamId: "s-multi-text",
@@ -846,19 +935,20 @@ describe("mergeDeltas", () => {
     };
     let msg = blankUIMessage(streamMessage, "thread-multi-text");
     let state = emptyIncrementalStreamState();
-    ({ message: msg, streamState: state } = applyUIMessageChunksIncremental(
-      msg,
-      [
-        { type: "start" },
-        { type: "start-step" },
-        { type: "text-start", id: "t0" },
-        { type: "text-start", id: "t1" },
-        { type: "text-delta", id: "t0", delta: "A" },
-      ] as UIMessageChunk[],
-      state,
-    ));
+    ({ message: msg, streamState: state } =
+      await applyUIMessageChunksIncremental(
+        msg,
+        [
+          { type: "start" },
+          { type: "start-step" },
+          { type: "text-start", id: "t0" },
+          { type: "text-start", id: "t1" },
+          { type: "text-delta", id: "t0", delta: "A" },
+        ] as UIMessageChunk[],
+        state,
+      ));
     // Deltas in a later batch must land on the part matching their id.
-    ({ message: msg } = applyUIMessageChunksIncremental(
+    ({ message: msg } = await applyUIMessageChunksIncremental(
       msg,
       [
         { type: "text-delta", id: "t1", delta: "B" },
@@ -873,7 +963,7 @@ describe("mergeDeltas", () => {
     expect(textParts.map((p) => p.text)).toEqual(["AC", "B"]);
   });
 
-  it("incremental batches match the SDK processing the full stream", async () => {
+  it("incremental batches match one call over the full stream", async () => {
     const streamMessage = {
       streamId: "s-equiv",
       status: "streaming" as const,
@@ -913,23 +1003,23 @@ describe("mergeDeltas", () => {
       ] as UIMessageChunk[],
     ];
 
-    // SDK: process the entire stream at once.
-    const sdkMsg = applyUIMessageChunksIncremental(
+    // One call over the entire stream.
+    const { message: wholeMsg } = await applyUIMessageChunksIncremental(
       blankUIMessage(streamMessage, "thread-equiv"),
       batches.flat(),
       emptyIncrementalStreamState(),
-    ).message;
+    );
 
     // Incremental: process batch by batch, threading state.
     let incMsg = blankUIMessage(streamMessage, "thread-equiv");
     let state = emptyIncrementalStreamState();
     for (const batch of batches) {
       ({ message: incMsg, streamState: state } =
-        applyUIMessageChunksIncremental(incMsg, batch, state));
+        await applyUIMessageChunksIncremental(incMsg, batch, state));
     }
 
-    expect(incMsg.parts).toEqual(sdkMsg.parts);
-    expect(incMsg.text).toBe(sdkMsg.text);
+    expect(incMsg.parts).toEqual(wholeMsg.parts);
+    expect(incMsg.text).toBe(wholeMsg.text);
   });
 });
 
@@ -965,4 +1055,143 @@ it("deriveUIMessagesFromDeltas warns when a gap ends a stream's message early", 
     warned: 1,
   });
   warn.mockRestore();
+});
+
+describe("matches the AI SDK's readUIMessageStream", () => {
+  const json = (value: unknown) => JSON.parse(JSON.stringify(value));
+
+  async function streamed(batches: UIMessageChunk[][]) {
+    let message = blankUIMessage(
+      {
+        streamId: "s-sdk",
+        status: "streaming",
+        order: 0,
+        stepOrder: 0,
+        format: "UIMessageChunk",
+      },
+      "thread-sdk",
+    );
+    let state = emptyIncrementalStreamState();
+    for (const batch of batches) {
+      ({ message, streamState: state } = await applyUIMessageChunksIncremental(
+        message,
+        batch,
+        state,
+      ));
+    }
+    return json({ parts: message.parts, metadata: message.metadata });
+  }
+
+  async function sdk(chunks: UIMessageChunk[]) {
+    let message: AIUIMessage | undefined;
+    for await (message of readUIMessageStream({
+      stream: new ReadableStream<UIMessageChunk>({
+        start(controller) {
+          chunks.forEach((chunk) => controller.enqueue(chunk));
+          controller.close();
+        },
+      }),
+    }));
+    return json({ parts: message?.parts ?? [], metadata: message?.metadata });
+  }
+
+  it("streams text and reasoning", async () => {
+    const chunks: UIMessageChunk[] = [
+      { type: "start" },
+      { type: "start-step" },
+      { type: "reasoning-start", id: "r0" },
+      { type: "reasoning-delta", id: "r0", delta: "Thinking" },
+      { type: "reasoning-end", id: "r0" },
+      { type: "text-start", id: "t0" },
+      { type: "text-delta", id: "t0", delta: "Hello " },
+      { type: "text-delta", id: "t0", delta: "world" },
+      { type: "text-end", id: "t0" },
+      { type: "finish-step" },
+      { type: "finish" },
+    ];
+    expect(await streamed([chunks])).toEqual(await sdk(chunks));
+  });
+
+  it("shows partial tool input while it streams", async () => {
+    const batches: UIMessageChunk[][] = [
+      [
+        { type: "start" },
+        { type: "start-step" },
+        { type: "tool-input-start", toolCallId: "c1", toolName: "search" },
+        { type: "tool-input-delta", toolCallId: "c1", inputTextDelta: '{"q":' },
+      ],
+      [{ type: "tool-input-delta", toolCallId: "c1", inputTextDelta: '"he' }],
+    ];
+    expect(await streamed(batches.slice(0, 1))).toEqual(await sdk(batches[0]));
+    expect(await streamed(batches)).toEqual(await sdk(batches.flat()));
+  });
+
+  it("deep-merges nested metadata updates", async () => {
+    const batches: UIMessageChunk[][] = [
+      [
+        { type: "start", messageMetadata: { usage: { input: 1 } } },
+        { type: "start-step" },
+        { type: "text-start", id: "t0" },
+        { type: "text-delta", id: "t0", delta: "Hi" },
+      ],
+      [
+        { type: "message-metadata", messageMetadata: { usage: { output: 2 } } },
+        { type: "text-end", id: "t0" },
+        { type: "finish-step" },
+        { type: "finish", messageMetadata: { model: "m" } },
+      ],
+    ];
+    expect(await streamed(batches)).toEqual(await sdk(batches.flat()));
+  });
+
+  it("starts a step-start part at each step", async () => {
+    const chunks: UIMessageChunk[] = [
+      { type: "start" },
+      { type: "start-step" },
+      {
+        type: "tool-input-available",
+        toolCallId: "c1",
+        toolName: "weather",
+        input: { city: "Paris" },
+      },
+      { type: "tool-output-available", toolCallId: "c1", output: "sunny" },
+      { type: "finish-step" },
+      { type: "start-step" },
+      { type: "text-start", id: "t0" },
+      { type: "text-delta", id: "t0", delta: "It is sunny" },
+      { type: "text-end", id: "t0" },
+      { type: "finish-step" },
+      { type: "finish" },
+    ];
+    expect(await streamed([chunks])).toEqual(await sdk(chunks));
+  });
+
+  it("skips a tool output whose call is in an earlier stream and keeps later text", async () => {
+    const start: UIMessageChunk[] = [{ type: "start" }, { type: "start-step" }];
+    const rest: UIMessageChunk[] = [
+      { type: "text-start", id: "t0" },
+      { type: "text-delta", id: "t0", delta: "Done" },
+      { type: "text-end", id: "t0" },
+      { type: "finish-step" },
+    ];
+    const orphan: UIMessageChunk = {
+      type: "tool-output-available",
+      toolCallId: "call-from-earlier-stream",
+      output: "approved result",
+    };
+    expect(await streamed([[...start, orphan, ...rest]])).toEqual(
+      await sdk([...start, ...rest]),
+    );
+  });
+
+  it("keeps an aborted stream's parts as they were", async () => {
+    const chunks: UIMessageChunk[] = [
+      { type: "start" },
+      { type: "start-step" },
+      { type: "text-start", id: "t0" },
+      { type: "text-delta", id: "t0", delta: "Partial" },
+      { type: "abort", reason: "user" },
+    ];
+    expect(await streamed([chunks])).toEqual(await sdk(chunks));
+  });
 });

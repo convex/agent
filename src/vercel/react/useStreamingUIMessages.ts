@@ -137,11 +137,12 @@ export function useStreamingUIMessages<
               ];
             }
 
-            const { message, streamState } = applyUIMessageChunksIncremental(
-              base as UIMessage,
-              newParts,
-              prevState,
-            );
+            const { message, streamState } =
+              await applyUIMessageChunksIncremental(
+                base as UIMessage,
+                newParts,
+                prevState,
+              );
             message.status = status;
             return [
               streamId,
