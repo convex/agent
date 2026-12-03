@@ -963,7 +963,7 @@ describe("mergeDeltas", () => {
     expect(textParts.map((p) => p.text)).toEqual(["AC", "B"]);
   });
 
-  it("incremental batches match the SDK processing the full stream", async () => {
+  it("incremental batches match one call over the full stream", async () => {
     const streamMessage = {
       streamId: "s-equiv",
       status: "streaming" as const,
@@ -1003,8 +1003,8 @@ describe("mergeDeltas", () => {
       ] as UIMessageChunk[],
     ];
 
-    // SDK: process the entire stream at once.
-    const { message: sdkMsg } = await applyUIMessageChunksIncremental(
+    // One call over the entire stream.
+    const { message: wholeMsg } = await applyUIMessageChunksIncremental(
       blankUIMessage(streamMessage, "thread-equiv"),
       batches.flat(),
       emptyIncrementalStreamState(),
@@ -1018,8 +1018,8 @@ describe("mergeDeltas", () => {
         await applyUIMessageChunksIncremental(incMsg, batch, state));
     }
 
-    expect(incMsg.parts).toEqual(sdkMsg.parts);
-    expect(incMsg.text).toBe(sdkMsg.text);
+    expect(incMsg.parts).toEqual(wholeMsg.parts);
+    expect(incMsg.text).toBe(wholeMsg.text);
   });
 });
 
