@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { defineSchema } from "convex/server";
 import { defineTestApp } from "convex-test";
 import { generateText, stepCountIs, tool } from "ai";
@@ -241,29 +241,6 @@ test("two concurrent continuations run the call once and keep its result", async
   ]);
 });
 
-test("a continuation started while another runs the call keeps that run's result", async () => {
-  const { continueAt, messageId, results, settled } = await approved();
-  let release!: () => void;
-  gate = new Promise((resolve) => (release = resolve));
-  const first = settled(continueAt(messageId));
-  while (placed.length === 0) await new Promise((r) => setTimeout(r, 5));
-  let secondDone = false;
-  const second = settled(continueAt(messageId)).finally(() => {
-    secondDone = true;
-  });
-  while (!secondDone && placed.length < 2) {
-    await new Promise((r) => setTimeout(r, 5));
-  }
-  expect(placed).toEqual(["book"]);
-  expect(outputs(await results())).toEqual([
-    { id: "c0", output: startedElsewhere },
-  ]);
-  release();
-  await Promise.all([first, second]);
-  expect(placed).toEqual(["book"]);
-  expect(outputs(await results())).toEqual(placedBook);
-});
-
 test("approving one call and denying the other, each continued at once, runs the approved call once", async () => {
   const { respond, approvalIds, continueAt, results, settled } =
     await requested(["book", "lamp"]);
@@ -283,12 +260,22 @@ test("approving one call and denying the other, each continued at once, runs the
 });
 
 test("a continuation that never returns while running the call, then a retry, does not run it again", async () => {
-  const { continueAt, messageId, results } = await approved();
+  const { continueAt, messageId, results, settled } = await approved();
   hang = true;
   void continueAt(messageId).catch(() => {});
   while (placed.length === 0) await new Promise((r) => setTimeout(r, 5));
   hang = false;
-  await continueAt(messageId);
+  // Within an action's 10 minute limit the claimant may still be running.
+  expect(await settled(continueAt(messageId))).toMatch(
+    /still running an approved tool call/,
+  );
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+    await continueAt(messageId);
+  } finally {
+    vi.useRealTimers();
+  }
   expect(placed).toEqual(["book"]);
   expect(outputs(await results())).toEqual([
     { id: "c0", output: startedElsewhere },
@@ -419,5 +406,37 @@ test("approving again after the decision row holding the call's result is delete
           "This approved call already ran and its result was saved, but the message holding that result was deleted, so it was not run again.",
       },
     },
+  ]);
+});
+
+test("a continuation started while another runs the call fails as already running and leaves the first one's reply", async () => {
+  const { t, threadId, continueAt, messageId, results, settled } =
+    await approved();
+  let release!: () => void;
+  gate = new Promise((resolve) => (release = resolve));
+  const first = settled(continueAt(messageId, textModel("First.")));
+  while (placed.length === 0) await new Promise((r) => setTimeout(r, 5));
+  const secondModel = textModel("Second.");
+  // The first continuation's claim has no result yet and its pending message
+  // is still pending, so addMessages refuses to restart it.
+  expect(await settled(continueAt(messageId, secondModel))).toMatch(
+    /still running an approved tool call/,
+  );
+  expect((secondModel as any).doGenerateCalls).toEqual([]);
+  release();
+  expect(await first).toBe("ok");
+  expect(placed).toEqual(["book"]);
+  expect(outputs(await results())).toEqual(placedBook);
+  const replies = (
+    await t.query((ctx) =>
+      ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+        threadId,
+        order: "asc",
+        statuses: ["success", "failed", "pending"],
+      }),
+    )
+  ).page.filter((m: any) => m.message?.role === "assistant" && m.text);
+  expect(replies.map((m: any) => [m.status, m.text])).toEqual([
+    ["success", "First."],
   ]);
 });

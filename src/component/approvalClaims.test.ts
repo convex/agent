@@ -72,7 +72,7 @@ async function approvedRequest() {
       p.type === "tool-result" ? [p.output.value] : [],
     );
   };
-  return { t, threadId, claim, answer, results };
+  return { t, threadId, decision, claim, answer, results };
 }
 
 test("the claimant's result replaces a stand-in, and no other generation's result replaces a result", async () => {
@@ -108,4 +108,34 @@ test("a thread's deletion deletes its claims", async () => {
   expect(
     await t.run((ctx) => ctx.db.query("approvalClaims").collect()),
   ).toEqual([]);
+});
+
+test("a generation a retry restarted before it claimed the call leaves the call to the retry", async () => {
+  const { t, threadId, decision } = await approvedRequest();
+  const start = async (generationId: string) => {
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      promptMessageId: decision,
+      failPendingSteps: true,
+      generationId,
+      messages: [
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+    });
+    return messages[0]._id as Id<"messages">;
+  };
+  const claim = (generationId: string, pendingMessageId: Id<"messages">) =>
+    t.mutation(api.messages.claimApproval, {
+      threadId,
+      approvalId: "a0",
+      toolCallId: "c0",
+      messageId: decision,
+      generationId,
+      pendingMessageId,
+    });
+  const first = await start("first");
+  // The retry's addMessages fails the first generation's pending message.
+  const second = await start("second");
+  expect(await claim("first", first)).toEqual({ kind: "restarted" });
+  expect(await claim("second", second)).toEqual({ kind: "run" });
 });

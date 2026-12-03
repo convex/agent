@@ -1866,10 +1866,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           approvalId: string;
           generationId: string;
           messageId: string;
+          pendingMessageId?: string;
           threadId: string;
           toolCallId: string;
         },
         | { kind: "run" }
+        | { kind: "restarted" }
         | {
             kind: "result";
             part: {
