@@ -1553,7 +1553,7 @@ export const cloneMessageBatch = internalMutation({
           // parentMessageId would point into the source thread. Nothing
           // reads it yet, and remapping needs the parent copied first, which
           // descending batches do not guarantee, so the copy carries none.
-          await ctx.db.insert("messages", {
+          const copyId = await ctx.db.insert("messages", {
             ...omit(m, [
               "_id",
               "_creationTime",
@@ -1573,6 +1573,7 @@ export const cloneMessageBatch = internalMutation({
             threadId: args.targetThreadId,
             order: orderOffset + m.order,
           });
+          await copyApprovalClaims(ctx, m, copyId, args);
         }),
     );
     return {
@@ -1582,6 +1583,38 @@ export const cloneMessageBatch = internalMutation({
     };
   },
 });
+
+/**
+ * Copies the approvalClaims rows of a copied decision row to the target
+ * thread, pointing at the copy. claimApproval looks claims up by threadId, so
+ * without this a continuation in the copy would run a call the source's
+ * continuation already started but saved no result for.
+ */
+async function copyApprovalClaims(
+  ctx: MutationCtx,
+  source: Doc<"messages">,
+  copyId: Id<"messages">,
+  args: { sourceThreadId: Id<"threads">; targetThreadId: Id<"threads"> },
+) {
+  if (source.message?.role !== "tool") return;
+  for (const part of source.message.content) {
+    if (part.type !== "tool-approval-response") continue;
+    const claim = await approvalClaim(
+      ctx,
+      args.sourceThreadId,
+      part.approvalId,
+    );
+    if (claim?.messageId !== source._id) continue;
+    if (await approvalClaim(ctx, args.targetThreadId, part.approvalId)) {
+      continue;
+    }
+    await ctx.db.insert("approvalClaims", {
+      ...omit(claim, ["_id", "_creationTime", "threadId", "messageId"]),
+      threadId: args.targetThreadId,
+      messageId: copyId,
+    });
+  }
+}
 
 export const cloneThread = action({
   args: {

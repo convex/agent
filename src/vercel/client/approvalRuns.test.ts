@@ -340,3 +340,33 @@ test("agent.start with the AI SDK's generateText keeps the approved call's resul
   expect(placed).toEqual(["book"]);
   expect(outputs(await results())).toEqual(placedBook);
 });
+
+test("a copy of a thread whose continuation claimed the call but saved no result does not run it again", async () => {
+  const { t, threadId, continueAt, messageId, docs, results } =
+    await approved();
+  hang = true;
+  // The source's continuation calls messages.claimApproval, then hangs in
+  // the tool, so its decision row never gets a result.
+  void continueAt(messageId).catch(() => {});
+  while (placed.length === 0) await new Promise((r) => setTimeout(r, 5));
+  hang = false;
+  const copy = await t.mutation((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  await t.action((ctx) =>
+    ctx.runAction(components.agent.messages.cloneThread, {
+      sourceThreadId: threadId,
+      targetThreadId: copy,
+    }),
+  );
+  const decision = (await docs(copy)).find(
+    (m: any) =>
+      m.message?.role === "tool" &&
+      m.message.content.some((p: any) => p.type === "tool-approval-response"),
+  )!;
+  await continueAt(decision._id, textModel("Done."), "generate", copy);
+  expect(placed).toEqual(["book"]);
+  expect(outputs(await results(copy))).toEqual([
+    { id: "c0", output: startedElsewhere },
+  ]);
+});
