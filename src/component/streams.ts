@@ -66,31 +66,6 @@ function utf8Length(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
-/**
- * Scheduled deletion jobs store their cursor in function args. Ones scheduled
- * before the switch from convex-helpers' paginator to built-in `.paginate()`
- * hold paginator cursors: JSON arrays of index key values ending in
- * `_creationTime` (number) and `_id` (string), or `[]` when done. Those aren't
- * valid built-in cursors, so restart from the beginning, which is safe since
- * these jobs delete rows as they read them.
- */
-export function deletionCursor(cursor: string | null | undefined) {
-  if (!cursor) return null;
-  try {
-    const key: unknown = JSON.parse(cursor);
-    if (
-      Array.isArray(key) &&
-      (key.length === 0 ||
-        (typeof key.at(-2) === "number" && typeof key.at(-1) === "string"))
-    ) {
-      return null;
-    }
-  } catch {
-    // Not JSON, so not a paginator cursor.
-  }
-  return cursor;
-}
-
 // Convex logs a warning once a transaction passes 80% of a limit, so batches
 // stop there. That also leaves room for the work after them, and for a step
 // rolled back on its cap, since a limit trips on the read that crosses it.
@@ -152,7 +127,7 @@ function isTransactionLimitError(error: unknown) {
 
 // Half the 16 MiB read limit across a request's cursors.
 const MAX_DELTA_BYTES_PER_REQUEST = 8 * 1024 * 1024;
-const MAX_BYTES_READ_PER_DELETE = 1024 * 1024;
+export const MAX_BYTES_READ_PER_DELETE = 1024 * 1024;
 // Pages are read twice (paginate, then delete), so this is ~8 MiB per transaction.
 const MAX_SYNC_DELETE_PAGES = 4;
 const TIMEOUT_INTERVAL = 10 * MINUTE;

@@ -24,8 +24,9 @@ import {
 } from "./messages.js";
 import { schema, v } from "./schema.js";
 import {
+  convexValueSize,
   deleteStreamsPageForThreadId,
-  deletionCursor,
+  MAX_BYTES_READ_PER_DELETE,
   repeatWhileHeadroom,
 } from "./streams.js";
 
@@ -281,37 +282,35 @@ async function deletePageForThreadIdHandler(
   ctx: MutationCtx,
   args: DeleteThreadArgs,
 ): Promise<DeleteThreadReturns> {
-  const messages = await ctx.db
+  // Iterated, not paginated: repeatWhileHeadroom runs this under a
+  // transactionLimits cap, and on Convex cloud a .paginate() whose first
+  // document crosses the cap fails the whole transaction instead of throwing a
+  // limit error the caller can catch. Rows go as they are read, so each page
+  // starts at the thread's first remaining message, and no cursor is needed. A
+  // page that reaches the end has read the whole thread, so a save racing this
+  // delete conflicts with it.
+  const messages = { page: [] as Doc<"messages">[], isDone: true };
+  let bytesRead = 0;
+  for await (const message of ctx.db
     .query("messages")
     .withIndex("threadId_status_tool_order_stepOrder", (q) =>
       q.eq("threadId", args.threadId),
-    )
-    .paginate({
-      numItems: args.limit ?? 100,
-      cursor: deletionCursor(args.cursor),
-    });
+    )) {
+    messages.page.push(message);
+    bytesRead += convexValueSize(message);
+    if (
+      messages.page.length >= (args.limit ?? 100) ||
+      bytesRead >= MAX_BYTES_READ_PER_DELETE
+    ) {
+      messages.isDone = false;
+      break;
+    }
+  }
   await Promise.all(messages.page.map((m) => deleteMessage(ctx, m)));
   await reportSavedMessages(
     ctx,
     args.onSaveMessages,
     messages.page.map((doc) => ({ kind: "delete", doc })),
   );
-  if (messages.isDone) {
-    // A message saved behind the cursor after its page was deleted is only
-    // found by reading the whole thread, which also makes a save racing
-    // this delete conflict with it.
-    const remaining = await ctx.db
-      .query("messages")
-      .withIndex("threadId_status_tool_order_stepOrder", (q) =>
-        q.eq("threadId", args.threadId),
-      )
-      .first();
-    if (remaining) {
-      return { cursor: undefined, isDone: false };
-    }
-  }
-  return {
-    cursor: messages.continueCursor,
-    isDone: messages.isDone,
-  };
+  return { cursor: undefined, isDone: messages.isDone };
 }
