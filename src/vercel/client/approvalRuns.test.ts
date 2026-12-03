@@ -440,3 +440,40 @@ test("a continuation started while another runs the call fails as already runnin
     ["success", "First."],
   ]);
 });
+
+test("regenerating at the user prompt after an approval does not run the approved call again", async () => {
+  const { t, threadId, continueAt, messageId, docs } = await approved();
+  const prompt = (await docs()).find((m: any) => m.message?.role === "user")!;
+  // fetchPromptContext finds no continuation at a user prompt, so
+  // startGeneration makes no approvalClaims for this generation; it still
+  // must not run the call approved in the decision row after the prompt.
+  await t.action(async (ctx) => {
+    await agent.generateText(
+      ctx,
+      { threadId },
+      { promptMessageId: prompt._id, model: textModel("Again.") },
+    );
+  });
+  await continueAt(messageId);
+  expect(placed).toEqual(["book"]);
+});
+
+test("approvals answered and continued one at a time each run once", async () => {
+  const { respond, approvalIds, continueAt, results } = await requested([
+    "book",
+    "lamp",
+  ]);
+  const first = await respond([{ approvalId: approvalIds[0], approved: true }]);
+  await continueAt(first.messageId);
+  const second = await respond([
+    { approvalId: approvalIds[1], approved: true },
+  ]);
+  await continueAt(second.messageId);
+  // A stale retry of the first continuation.
+  await continueAt(first.messageId);
+  expect(placed.sort()).toEqual(["book", "lamp"]);
+  expect(byId(await results())).toEqual([
+    ...placedBook,
+    { id: "c1", output: { type: "text", value: "placed lamp" } },
+  ]);
+});
