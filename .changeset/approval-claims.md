@@ -13,3 +13,5 @@ An approved tool call runs at most once (#593):
   none, the call gets an error result instead of running again, and the
   claimant's later result replaces it.
 - A generation with `saveMessages: "none"` leaves its approvals undecided.
+- `messages.cloneThread` copies the claims of the decision rows it copies, so a
+  copy does not run a call its source already started.
