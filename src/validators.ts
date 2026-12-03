@@ -727,6 +727,8 @@ export const vStreamMessage = v.object({
     v.literal("finished"),
     v.literal("aborted"),
   ),
+  // Why an aborted stream was aborted.
+  abortReason: v.optional(v.string()),
   format: v.optional(
     v.union(v.literal("UIMessageChunk"), v.literal("TextStreamPart")),
   ),

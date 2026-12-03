@@ -254,4 +254,23 @@ export default [
       ],
     },
   },
+  // An orphan's fill writes into its ended reply only while the reply keeps
+  // the ending's mark, which writeMessage clears on every other write. A raw
+  // write would keep the mark and lose to the fill.
+  {
+    files: ["src/component/**/*.{ts,tsx}"],
+    ignores: ["src/**/*.test.{ts,tsx}"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        ...providerAdapterDynamicImportRestrictions,
+        {
+          selector:
+            "CallExpression[callee.property.name=/^(patch|replace)$/][arguments.0.value='messages']:not(FunctionDeclaration[id.name='writeMessage'] CallExpression)",
+          message:
+            "Write a message row through writeMessage in src/component/messages.ts, which clears an ended reply's fill mark.",
+        },
+      ],
+    },
+  },
 ];

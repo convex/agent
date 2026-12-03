@@ -8,6 +8,7 @@ import {
   vStreamMessage,
 } from "../validators.js";
 import { internal } from "./_generated/api.js";
+import { endOrphanedReply, pendingAt } from "./messages.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
   internalMutation,
@@ -262,6 +263,7 @@ export const create = mutation({
   args: omit(schema.tables.streamingMessages.validator.fields, [
     "state",
     "fileRefs",
+    "onSaveMessages",
   ]),
   returns: v.id("streamingMessages"),
   handler: async (ctx, args) => {
@@ -269,23 +271,33 @@ export const create = mutation({
     // row, so reading the row here keeps a racing stream from slipping in after.
     const thread = await ctx.db.get("threads", args.threadId);
     assert(thread, `Thread ${args.threadId} not found`);
-    const state = { kind: "streaming" as const, lastHeartbeat: Date.now() };
-    // TODO: enforce order/stepOrder uniqueness?
-    const streamId = await ctx.db.insert("streamingMessages", {
-      ...args,
-      state,
-    });
-    const timeoutFnId = await ctx.scheduler.runAfter(
-      TIMEOUT_INTERVAL,
-      internal.streams.timeoutStream,
-      { streamId },
-    );
-    await ctx.db.patch("streamingMessages", streamId, {
-      state: { ...state, timeoutFnId },
-    });
-    return streamId;
+    return createStream(ctx, args);
   },
 });
+
+export async function createStream(
+  ctx: MutationCtx,
+  fields: Omit<
+    WithoutSystemFields<Doc<"streamingMessages">>,
+    "state" | "fileRefs"
+  >,
+) {
+  const state = { kind: "streaming" as const, lastHeartbeat: Date.now() };
+  // TODO: enforce order/stepOrder uniqueness?
+  const streamId = await ctx.db.insert("streamingMessages", {
+    ...fields,
+    state,
+  });
+  const timeoutFnId = await ctx.scheduler.runAfter(
+    TIMEOUT_INTERVAL,
+    internal.streams.timeoutStream,
+    { streamId },
+  );
+  await ctx.db.patch("streamingMessages", streamId, {
+    state: { ...state, timeoutFnId },
+  });
+  return streamId;
+}
 
 export const list = query({
   args: {
@@ -327,6 +339,7 @@ function publicStreamMessage(m: Doc<"streamingMessages">): StreamMessage {
   return {
     streamId: m._id,
     status: m.state.kind,
+    ...(m.state.kind === "aborted" ? { abortReason: m.state.reason } : {}),
     ...pick(m, [
       "format",
       "order",
@@ -441,6 +454,7 @@ export async function settleStream(
     | { kind: "finished"; endedAt: number }
     | { kind: "aborted"; reason: string },
   finalDelta?: WithoutSystemFields<Doc<"streamDeltas">>,
+  cleanup: "now" | "after fill" = "now",
 ) {
   if (finalDelta && finalDelta.streamId !== stream._id) {
     throw new Error(
@@ -454,11 +468,57 @@ export async function settleStream(
     await ctx.db.insert("streamDeltas", finalDelta);
   }
   await cleanupTimeoutFn(ctx, stream);
+  if (cleanup === "after fill") {
+    await ctx.db.patch("streamingMessages", stream._id, { state: end });
+    return true;
+  }
   const cleanupFnId = await scheduleStreamDeletion(ctx, stream._id);
   await ctx.db.patch("streamingMessages", stream._id, {
     state: { ...end, cleanupFnId },
   });
   return true;
+}
+
+/**
+ * Ends the stream of a reply an orphan's ending fails, leaving its deletion
+ * to the reply's fill, which reads its deltas: a deletion scheduled before,
+ * like a stop's, is called off.
+ */
+export async function holdForFill(
+  ctx: MutationCtx,
+  stream: Doc<"streamingMessages">,
+  reason: string,
+) {
+  if (stream.state.kind === "streaming") {
+    await settleStream(
+      ctx,
+      stream,
+      { kind: "aborted", reason },
+      undefined,
+      "after fill",
+    );
+    return;
+  }
+  const { cleanupFnId } = stream.state;
+  const cleanup =
+    cleanupFnId &&
+    (await ctx.db.system.get("_scheduled_functions", cleanupFnId));
+  if (cleanup && cleanup.state.kind === "pending") {
+    await ctx.scheduler.cancel(cleanup._id);
+  }
+}
+
+/** Schedules an ended stream's deletion, once its reply's fill read it. */
+export async function scheduleStreamCleanup(
+  ctx: MutationCtx,
+  streamId: Id<"streamingMessages">,
+) {
+  const stream = await ctx.db.get("streamingMessages", streamId);
+  if (!stream || stream.state.kind === "streaming") return;
+  const cleanupFnId = await scheduleStreamDeletion(ctx, streamId);
+  await ctx.db.patch("streamingMessages", streamId, {
+    state: { ...stream.state, cleanupFnId },
+  });
 }
 
 async function cleanupTimeoutFn(
@@ -476,7 +536,17 @@ async function cleanupTimeoutFn(
   }
 }
 
-// No longer used from the DeltaStreamer
+// The stream's own writer ending it with an error.
+export const fail = mutation({
+  args: {
+    streamId: v.id("streamingMessages"),
+    reason: v.string(),
+    finalDelta: v.optional(deltaValidator),
+  },
+  returns: v.boolean(),
+  handler: abortById,
+});
+
 export const finish = mutation({
   args: {
     streamId: v.id("streamingMessages"),
@@ -588,6 +658,11 @@ export async function timeoutStreamHandler(
     console.warn("Stream not found", args.streamId);
     return;
   }
+  // The pending reply carrying the stream ends with it, keeping what it streamed.
+  const reply = (await pendingAt(ctx, stream)).find(
+    (m) => m.streamId === stream._id,
+  );
+  if (reply) return endOrphanedReply(ctx, reply, "Stream timed out");
   const cleanupFnId = await scheduleStreamDeletion(ctx, args.streamId);
   await ctx.db.patch("streamingMessages", args.streamId, {
     state: { kind: "aborted", reason: "timeout", cleanupFnId },
@@ -598,14 +673,30 @@ async function deletePageForStreamId(
   ctx: MutationCtx,
   args: { streamId: Id<"streamingMessages">; cursor?: string },
 ) {
-  const deltas = await ctx.db
+  // Iterated, not paginated: repeatWhileHeadroom runs this under a
+  // transactionLimits cap, and on Convex cloud a .paginate() whose first
+  // document crosses the cap fails the whole transaction instead of throwing a
+  // limit error the caller can catch. Rows go as they are read, so each page
+  // starts at the stream's first remaining delta, and no cursor is needed.
+  const deltas = {
+    page: [] as Doc<"streamDeltas">[],
+    isDone: true,
+    continueCursor: "",
+  };
+  let bytesRead = 0;
+  for await (const delta of ctx.db
     .query("streamDeltas")
-    .withIndex("streamId_start_end", (q) => q.eq("streamId", args.streamId))
-    .paginate({
-      numItems: MAX_DELTAS_PER_REQUEST,
-      maximumBytesRead: MAX_BYTES_READ_PER_DELETE,
-      cursor: deletionCursor(args.cursor),
-    });
+    .withIndex("streamId_start_end", (q) => q.eq("streamId", args.streamId))) {
+    deltas.page.push(delta);
+    bytesRead += convexValueSize(delta);
+    if (
+      deltas.page.length >= MAX_DELTAS_PER_REQUEST ||
+      bytesRead >= MAX_BYTES_READ_PER_DELETE
+    ) {
+      deltas.isDone = false;
+      break;
+    }
+  }
   await Promise.all(
     deltas.page.map((d) => ctx.db.delete("streamDeltas", d._id)),
   );
@@ -809,6 +900,7 @@ export const deleteStreamSync = mutation({
   args: { streamId: v.id("streamingMessages") },
   returns: v.null(),
   handler: async (ctx, args) => {
+    if (await endDeletedStreamReply(ctx, args.streamId)) return null;
     let result = await deleteStreamPage(ctx, args);
     let pages = 1;
     for (; !result.isDone && pages < MAX_SYNC_DELETE_PAGES; pages++) {
@@ -846,6 +938,9 @@ async function deleteStreamBatch(
   args: { streamId: Id<"streamingMessages">; cursor?: string },
   repeat: boolean,
 ): Promise<null> {
+  if (!args.cursor && (await endDeletedStreamReply(ctx, args.streamId))) {
+    return null;
+  }
   let result = await deleteStreamPage(ctx, args);
   if (repeat) {
     result = await repeatStreamPages(ctx, args.streamId, result, 1);
@@ -857,6 +952,31 @@ async function deleteStreamBatch(
     });
   }
   return null;
+}
+
+/**
+ * A reply still pending when its stream is deleted has lost its writer, or is
+ * about to: it ends failed, with the abort's reason if a stop ended the
+ * stream. The stream and its deltas stay until the reply's fill has read
+ * them, and the fill schedules their deletion. Returns whether it deferred
+ * the deletion so.
+ */
+async function endDeletedStreamReply(
+  ctx: MutationCtx,
+  streamId: Id<"streamingMessages">,
+) {
+  const stream = await ctx.db.get("streamingMessages", streamId);
+  if (!stream) return false;
+  const reply = (await pendingAt(ctx, stream)).find(
+    (m) => m.streamId === stream._id,
+  );
+  if (!reply) return false;
+  await endOrphanedReply(
+    ctx,
+    reply,
+    stream.state.kind === "aborted" ? stream.state.reason : "Stream deleted",
+  );
+  return true;
 }
 
 export const deleteAllStreamsForThreadIdSync = action({
@@ -911,6 +1031,8 @@ export async function getStreamingMessagesWithMetadata(
     stepOrder,
   }: { threadId: Id<"threads">; order: number; stepOrder: number },
   metadata: { status: "success" | "failed"; error?: string },
+  // Just these streams, not every stream at the reply's position.
+  streams?: Id<"streamingMessages">[],
 ): Promise<{
   messages: MessageWithMetadataInternal[];
   materializationFailures: Array<{
@@ -919,12 +1041,13 @@ export async function getStreamingMessagesWithMetadata(
   }>;
   streamsToRelease: Id<"streamingMessages">[];
 }> {
-  const streamingMessages = await getStreamingMessages(
-    ctx,
-    threadId,
-    order,
-    stepOrder,
-  );
+  const streamingMessages = streams
+    ? (
+        await Promise.all(
+          streams.map((id) => ctx.db.get("streamingMessages", id)),
+        )
+      ).filter((s) => s !== null)
+    : await getStreamingMessages(ctx, threadId, order, stepOrder);
   const failure = (streamId: Id<"streamingMessages">, reason: string) => ({
     messages: [],
     materializationFailures: [{ streamId, reason }],
