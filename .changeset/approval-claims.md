@@ -2,7 +2,7 @@
 "@convex-dev/agent": patch
 ---
 
-An approved tool call runs at most once (#570):
+An approved tool call runs at most once (#593):
 
 - New `approvalClaims` table: a continuation claims each approved call before
   its tool runs.
