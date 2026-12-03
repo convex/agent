@@ -1556,6 +1556,73 @@ describe("plain streams with their pending message", () => {
     });
     expect(await countDeltas(t, theirs)).toBe(1);
   });
+  test("deleting a thread's streams after a stop ends the stopped stream's pending reply failed", async () => {
+    vi.useFakeTimers();
+    const t = initConvexTest();
+    const { threadId, reply, streamId } = await streamedReply(t);
+    await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+    await t.action(api.streams.deleteAllStreamsForThreadIdSync, { threadId });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const [row] = await t.query(api.messages.getMessagesByIds, {
+      messageIds: [reply._id as Id<"messages">],
+    });
+    const stream = await t.run((ctx) =>
+      ctx.db.get("streamingMessages", streamId),
+    );
+    expect([row?.status, row?.error, stream]).toEqual([
+      "failed",
+      "Stopped",
+      null,
+    ]);
+  });
+  test("a plain reply's own save after a stop keeps no vector for the row it ends failed", async () => {
+    const t = initConvexTest();
+    const { threadId, reply, streamId } = await streamedReply(t);
+    await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      pendingMessageId: reply._id as Id<"messages">,
+      messages: [{ message: { role: "assistant", content: "Theirs." } }],
+      embeddings: {
+        model: "m",
+        dimension: 128,
+        vectors: [Array.from({ length: 128 }, () => 0.1)],
+      },
+      finishStreamId: streamId,
+    });
+    const vectors = await t.run((ctx) =>
+      ctx.db.query("embeddings_128").collect(),
+    );
+    expect([messages[0].status, messages[0].embeddingId, vectors]).toEqual([
+      "failed",
+      undefined,
+      [],
+    ]);
+  });
+  test.each([
+    ["nothing", []],
+    ["its text", twoSteps],
+  ])(
+    "finalizing a plain streaming reply as a success finishes its stream, which carried %s",
+    async (_, parts) => {
+      const t = initConvexTest();
+      const { reply, streamId } = await streamedReply(t, parts);
+      await t.mutation(api.messages.finalizeMessage, {
+        messageId: reply._id as Id<"messages">,
+        result: { status: "success" },
+      });
+      const [row] = await t.query(api.messages.getMessagesByIds, {
+        messageIds: [reply._id as Id<"messages">],
+      });
+      const stream = await t.run((ctx) =>
+        ctx.db.get("streamingMessages", streamId),
+      );
+      expect([row?.status, stream?.state.kind]).toEqual([
+        "success",
+        "finished",
+      ]);
+    },
+  );
 });
 
 // The query sources a call reads, from the syscalls every ctx.db query goes

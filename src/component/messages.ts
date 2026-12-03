@@ -170,18 +170,9 @@ async function failPending(
   error: string,
   fillFrom?: Id<"streamingMessages">,
 ): Promise<SavedMessage[]> {
-  const patch = {
-    status: "failed" as const,
-    error,
-    embeddingId: undefined,
-    fillFrom,
-  };
+  const patch = { status: "failed" as const, error, fillFrom };
   await Promise.all(
     messages.map(async (m) => {
-      if (m.embeddingId) {
-        const { tableName } = getVectorIdInfo(ctx, m.embeddingId);
-        await ctx.db.delete(tableName, m.embeddingId);
-      }
       await writeMessage(ctx, m, patch);
       await endRowStream(ctx, m, patch);
     }),
@@ -228,7 +219,8 @@ const STREAM_RECOVERY_FAILURE =
  * leaving pending keeps no stream link and no generation. Its stream is its
  * generation's: only a generation's own ending ends it (endRowStream). The
  * row's fill mark is what the caller passes, so any write but an orphan's
- * ending clears it, and the pending fill writes nothing.
+ * ending clears it, and the pending fill writes nothing. A failed row keeps no
+ * vector, and a vector the row no longer names is deleted.
  */
 async function writeMessage(
   ctx: MutationCtx,
@@ -241,20 +233,42 @@ async function writeMessage(
     next.status !== undefined &&
     next.status !== "pending";
   const fillFrom = next.fillFrom;
+  const named =
+    write === "replace" || "embeddingId" in next
+      ? next.embeddingId
+      : stored.embeddingId;
+  const embeddingId =
+    (next.status ?? stored.status) === "failed" ? undefined : named;
+  for (const id of new Set([stored.embeddingId, named])) {
+    if (id && id !== embeddingId) {
+      await ctx.db.delete(getVectorIdInfo(ctx, id).tableName, id);
+    }
+  }
   if (write === "replace") {
     await ctx.db.replace("messages", stored._id, {
       ...(next as WithoutSystemFields<Doc<"messages">>),
+      embeddingId,
       streamId: leaves ? undefined : stored.streamId,
       generationId: leaves ? undefined : stored.generationId,
       fillFrom,
     });
   } else {
+    const embedding =
+      "embeddingId" in next || embeddingId !== stored.embeddingId
+        ? { embeddingId }
+        : {};
     await ctx.db.patch(
       "messages",
       stored._id,
       leaves
-        ? { ...next, streamId: undefined, generationId: undefined, fillFrom }
-        : { ...next, fillFrom },
+        ? {
+            ...next,
+            ...embedding,
+            streamId: undefined,
+            generationId: undefined,
+            fillFrom,
+          }
+        : { ...next, ...embedding, fillFrom },
     );
   }
 }
@@ -266,11 +280,10 @@ async function endRowStream(
   next: { status?: string; error?: string },
 ) {
   if (stored.status === "pending" && next.status === "failed") {
-    await abortLinkedStream(
-      ctx,
-      stored.streamId,
-      next.error ?? "The message failed",
-    );
+    await endLinkedStream(ctx, stored.streamId, {
+      kind: "aborted",
+      reason: next.error ?? "The message failed",
+    });
   }
 }
 
@@ -629,14 +642,6 @@ async function addMessagesHandler(
         pendingMessage.fileIds ?? [],
         message.fileIds ?? [],
       );
-      // A vector the replaced row had and its new doc doesn't goes with it.
-      if (
-        pendingMessage.embeddingId &&
-        pendingMessage.embeddingId !== messageDoc.embeddingId
-      ) {
-        const { tableName } = getVectorIdInfo(ctx, pendingMessage.embeddingId);
-        await ctx.db.delete(tableName, pendingMessage.embeddingId);
-      }
       await writeMessage(
         ctx,
         pendingMessage,
@@ -994,13 +999,13 @@ export const _fillEnded = internalMutation({
   },
 });
 
-async function abortLinkedStream(
+async function endLinkedStream(
   ctx: MutationCtx,
   streamId: Id<"streamingMessages"> | undefined,
-  reason: string,
+  end: Parameters<typeof settleStream>[2],
 ) {
   const stream = streamId && (await ctx.db.get("streamingMessages", streamId));
-  if (stream) await settleStream(ctx, stream, { kind: "aborted", reason });
+  if (stream) await settleStream(ctx, stream, end);
 }
 
 /** Settles a pending message: recovers what its streams carried, or ends it. */
@@ -1039,8 +1044,8 @@ async function finalizePending(
             message.stepOrder,
           )
         ).length > 0;
+  let recovered = null;
   if (streamed) {
-    let recovered;
     try {
       const transactionLimits = await recoveryLimits(ctx);
       recovered = await ctx.runMutation(
@@ -1069,10 +1074,15 @@ async function finalizePending(
           doc,
         })),
       );
-      return;
     }
   }
-  await endReply(ctx, message, result, onSaveMessages);
+  if (!recovered) await endReply(ctx, message, result, onSaveMessages);
+  if (result.status === "success") {
+    await endLinkedStream(ctx, stored.streamId, {
+      kind: "finished",
+      endedAt: Date.now(),
+    });
+  }
 }
 
 /**
@@ -1198,13 +1208,6 @@ export const updateMessage = mutation({
       Object.assign(patch, leaveOutText(args.patch.message, patch.text));
     }
 
-    if (args.patch.status === "failed") {
-      if (message.embeddingId) {
-        const { tableName } = getVectorIdInfo(ctx, message.embeddingId);
-        await ctx.db.delete(tableName, message.embeddingId);
-      }
-      patch.embeddingId = undefined;
-    }
     await writeMessage(ctx, message, patch);
     const updated = (await ctx.db.get("messages", args.messageId))!;
     await reportSavedMessages(ctx, args.onSaveMessages, [

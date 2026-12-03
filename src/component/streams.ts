@@ -752,6 +752,7 @@ export async function deleteStreamsPageForThreadId(
     }
     return { isDone: true, streamOrder: undefined, deltaCursor: undefined };
   }
+  await endDeletedStreamReply(ctx, streamMessage._id);
   const result = await deletePageForStreamId(ctx, {
     streamId: streamMessage._id,
     cursor: deltaCursor,
@@ -932,9 +933,10 @@ async function deleteStreamBatch(
 /**
  * A reply still pending when its stream is deleted has lost its writer, or is
  * about to: it ends failed, with the abort's reason if a stop ended the
- * stream. The stream and its deltas stay until the reply's fill has read
- * them, and the fill schedules their deletion. Returns whether it deferred
- * the deletion so.
+ * stream. A stream's own deletion leaves it and its deltas until the reply's
+ * fill has read them, and the fill schedules their deletion: returns whether
+ * it ended a reply so. A thread's stream deletion does not wait, and the fill
+ * finds the stream gone.
  */
 async function endDeletedStreamReply(
   ctx: MutationCtx,
