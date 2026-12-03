@@ -586,9 +586,14 @@ describe("DeltaStreamer", () => {
     );
 
     await streamer.addParts(["A"]);
-    await streamer.finish().catch(() => {});
+    await streamer.finish();
 
     expect(abortReason).toBe("async abort");
+    expect(runMutation).toHaveBeenNthCalledWith(
+      3,
+      components.agent.streams.fail,
+      { streamId: "stream-1", reason: "async abort" },
+    );
   });
 
   test("aborts the component stream when file materialization fails", async () => {
