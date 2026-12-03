@@ -1507,6 +1507,45 @@ describe("agent", () => {
       refcount: 0,
     });
   });
+
+  test("a pending message's files are released when it is filled without files", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const { fileId } = await t.mutation(api.files.addFile, {
+      storageId: "pending-storage",
+      hash: "pending-hash",
+      filename: "photo.png",
+    });
+    const {
+      messages: [pending],
+    } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [
+        {
+          message: { role: "user", content: "uploading" },
+          fileIds: [fileId],
+          status: "pending",
+        },
+      ],
+    });
+    await expect(t.query(api.files.get, { fileId })).resolves.toMatchObject({
+      refcount: 1,
+    });
+
+    const {
+      messages: [filled],
+    } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      pendingMessageId: pending._id as Id<"messages">,
+      messages: [{ message: { role: "user", content: "never mind" } }],
+    });
+    expect(filled).toMatchObject({ _id: pending._id, status: "success" });
+    expect(filled.fileIds).toBeUndefined();
+    await expect(t.query(api.files.get, { fileId })).resolves.toMatchObject({
+      refcount: 0,
+    });
+  });
 });
 
 describe("recovering an ended reply's streamed text", () => {
