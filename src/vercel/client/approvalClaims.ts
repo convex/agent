@@ -43,6 +43,7 @@ export function approvalClaims(
     savedCalls,
     onSaveMessages,
     pendingMessageId,
+    stepKey,
   }: {
     threadId: string;
     generationId: string;
@@ -52,6 +53,11 @@ export function approvalClaims(
     onSaveMessages: string | undefined;
     /** The generation's pending message now, undefined if it saves none. */
     pendingMessageId: () => string | undefined;
+    /**
+     * The step key this generation's durable mutation tools record under, so
+     * claimApproval lets it replay a call an earlier attempt recorded.
+     */
+    stepKey: () => string | undefined;
   },
 ) {
   let answering: Promise<ModelMessage[]> | undefined;
@@ -107,6 +113,7 @@ export function approvalClaims(
             messageId: decision.messageId,
             generationId,
             pendingMessageId: pendingMessageId(),
+            stepKey: stepKey(),
           })
           .then((claim) => {
             if (claim.kind === "run") return execute.call(this, input, options);

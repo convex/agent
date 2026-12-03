@@ -1599,6 +1599,9 @@ export const claimApproval = mutation({
     generationId: v.string(),
     // The claiming generation's pending message, if it saves messages.
     pendingMessageId: v.optional(v.id("messages")),
+    // The durable step key the claiming generation's mutation tools record
+    // under (generations.runMutation), if it has one.
+    stepKey: v.optional(v.string()),
   },
   returns: v.union(
     v.object({ kind: v.literal("run") }),
@@ -1633,6 +1636,24 @@ export const claimApproval = mutation({
       if (pending?.status !== "pending") return { kind: "restarted" as const };
     }
     const claim = await approvalClaim(ctx, args.threadId, args.approvalId);
+    if (claim && args.stepKey) {
+      // generations.runMutation recorded this call's first mutation under the
+      // step's key, so running the call again replays that record instead of
+      // committing it twice. This generation takes over the claim, so its
+      // answerApprovals result replaces a stand-in and marks the claim.
+      const record = await ctx.db
+        .query("records")
+        .withIndex("key", (q) =>
+          q.eq("key", `${args.stepKey}:${args.toolCallId}:0`),
+        )
+        .first();
+      if (record) {
+        await ctx.db.patch("approvalClaims", claim._id, {
+          generationId: args.generationId,
+        });
+        return { kind: "run" as const };
+      }
+    }
     if (claim) {
       return { kind: "refused" as const, answered: claim.answered ?? false };
     }

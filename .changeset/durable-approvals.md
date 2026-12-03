@@ -16,3 +16,6 @@ call's turn.
 - A plain step's decisions with `generate` start a job only at its last
   decision, as a waiting turn's do: pass `generate` with a plain step's last
   decision, while a waiting turn continues if any decision carried it.
+- A retry of a turn whose attempt claimed an approved call and recorded its
+  durable mutation, but saved no result, replays the recorded mutation instead
+  of getting the "saved no result" error.

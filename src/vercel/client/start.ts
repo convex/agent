@@ -581,6 +581,7 @@ export async function startTurnGeneration<
           savedCalls,
           onSaveMessages,
           pendingMessageId: () => pendingMessageId,
+          stepKey: () => generation.stepKey,
         })
       : undefined;
   const wrapped = wrapTools(toolCtx, generation, args.tools);

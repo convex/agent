@@ -2308,3 +2308,47 @@ test("calls approved one at a time with generate keep their request's step, and 
     last: ["assistant", "success", "Done."],
   });
 });
+
+test("a turn's retry after its attempt committed the approved mutation tool but never saved the result keeps the real result", async () => {
+  const s = await waiting();
+  const real = chat.component;
+  // messages.answerApprovals fails once: the attempt dies after the
+  // approvedPlace mutation committed (and was recorded), before its result
+  // reached the decision row.
+  let failed = false;
+  const messages = new Proxy(real.messages, {
+    get: (target, key) => {
+      if (key === "answerApprovals" && !failed) {
+        failed = true;
+        return (real.generations as Record<string, unknown>).missing;
+      }
+      return (target as Record<string | symbol, unknown>)[key];
+    },
+  });
+  chat.component = new Proxy(real, {
+    get: (target, key) =>
+      key === "messages"
+        ? messages
+        : (target as Record<string | symbol, unknown>)[key],
+  });
+  steps.push(answer("Done."), answer("Done."));
+  await s.approve();
+  await s.drain();
+  chat.component = real;
+  // chat.retryGeneration starts the turn's next attempt, whose
+  // claimApproval meets the first attempt's claim.
+  await s.retry();
+  await s.drain();
+  const outputs = (await s.docs()).flatMap((m) =>
+    Array.isArray(m.message?.content)
+      ? m.message.content.flatMap((p: any) =>
+          p.type === "tool-result" ? [p.output] : [],
+        )
+      : [],
+  );
+  expect({ failed, orders: (await s.orders()).length, outputs }).toEqual({
+    failed: true,
+    orders: 1,
+    outputs: [{ type: "text", value: "placed book" }],
+  });
+});

@@ -1867,6 +1867,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           generationId: string;
           messageId: string;
           pendingMessageId?: string;
+          stepKey?: string;
           threadId: string;
           toolCallId: string;
         },
