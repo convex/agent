@@ -362,4 +362,30 @@ describe("users", () => {
 
     // Should complete successfully without errors
   });
+
+  test("deleteAllForUserIdAsync deletes a thread whose first hundred messages are more than a transaction can read", async () => {
+    vi.useFakeTimers();
+    const t = convexTest({ schema, modules, transactionLimits: true });
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "largeMessagesUser",
+    });
+    const threadId = thread._id as Id<"threads">;
+    const content = "x".repeat(200_000);
+    for (let i = 0; i < 5; i++) {
+      await t.mutation(api.messages.addMessages, {
+        threadId,
+        messages: Array.from({ length: 20 }, () => ({
+          message: { role: "assistant" as const, content },
+        })),
+      });
+    }
+
+    await t.mutation(api.users.deleteAllForUserIdAsync, {
+      userId: "largeMessagesUser",
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    vi.useRealTimers();
+
+    expect(await t.query(api.threads.getThread, { threadId })).toBeNull();
+  });
 });
