@@ -690,6 +690,10 @@ export async function startGeneration<
        */
       finishStreamId?: string,
     ) => {
+      // A caller whose own prepareStep replaced args.prepareStep never called
+      // claims.answer, so its first save puts the approved calls' results in
+      // their decision rows. answerRan does nothing once answer has run.
+      if (claims && "step" in toSave) await claims.answerRan();
       saving = persist(toSave, createPendingMessage, { finishStreamId });
       await saving;
       await report(toSave);

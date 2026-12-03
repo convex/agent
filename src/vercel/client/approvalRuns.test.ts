@@ -370,3 +370,25 @@ test("a copy of a thread whose continuation claimed the call but saved no result
     { id: "c0", output: startedElsewhere },
   ]);
 });
+
+test("agent.start with a prepareStep passed to the AI SDK keeps the approved call's result", async () => {
+  const { t, threadId, continueAt, messageId, results } = await approved();
+  await t.action(async (ctx) => {
+    const { args, save } = await agent.start(
+      ctx,
+      { promptMessageId: messageId, model: textModel("Done.") },
+      { threadId },
+    );
+    // The caller's prepareStep replaces args.prepareStep, which calls
+    // approvalClaims' answer, so only save({ step }) can put the approved
+    // call's result in its decision row.
+    await generateText({
+      ...args,
+      prepareStep: async () => undefined,
+      onStepFinish: (step) => save({ step }),
+    });
+  });
+  await continueAt(messageId);
+  expect(placed).toEqual(["book"]);
+  expect(outputs(await results())).toEqual(placedBook);
+});

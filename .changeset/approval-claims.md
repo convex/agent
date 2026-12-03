@@ -15,3 +15,5 @@ An approved tool call runs at most once (#593):
 - A generation with `saveMessages: "none"` leaves its approvals undecided.
 - `messages.cloneThread` copies the claims of the decision rows it copies, so a
   copy does not run a call its source already started.
+- `agent.start` callers that pass their own `prepareStep` to the AI SDK keep the
+  approved call's result: their first `save({ step })` writes it.

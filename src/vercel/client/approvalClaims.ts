@@ -6,6 +6,7 @@ import type {
   ToolResultPart,
   ToolSet,
 } from "ai";
+import { createToolModelOutput } from "ai/internal";
 import { serializeMessage, toModelMessage } from "../mapping.js";
 import {
   resultDetails,
@@ -49,12 +50,16 @@ export function approvalClaims(
   let answering: Promise<ModelMessage[]> | undefined;
   // A reused result, which the tool's toModelOutput gives back as stored.
   const known = new Map<string, ToolResultOutput>();
+  // Each approved call's result as the AI SDK gives it to the model, kept by
+  // the claimed tool's execute so answerRan can save it when a caller's own
+  // prepareStep means answer never ran.
+  const ran = new Map<string, ToolResultPart>();
 
-  const claimed = (tool: Tool): Tool => {
+  const claimed = (toolName: string, tool: Tool): Tool => {
     const execute = tool.execute;
     if (!execute) return tool;
     const toModelOutput = tool.toModelOutput;
-    return {
+    const wrapper: Tool = {
       ...tool,
       execute: function (
         this: Tool,
@@ -63,9 +68,26 @@ export function approvalClaims(
       ) {
         const decision = decisions.get(options.toolCallId);
         // Later steps' calls aren't approved ones, even with a reused id.
-        if (!decision || answering) {
+        if (!decision || answering || ran.has(options.toolCallId)) {
           return execute.call(this, input, options);
         }
+        // createToolModelOutput is the AI SDK's own conversion of a tool's
+        // output or error to the result the model sees, so answerRan saves
+        // what a step's prepareStep would have been given.
+        const keep = async (output: unknown, errorMode: "none" | "text") => {
+          ran.set(options.toolCallId, {
+            type: "tool-result",
+            toolCallId: options.toolCallId,
+            toolName,
+            output: await createToolModelOutput({
+              toolCallId: options.toolCallId,
+              input,
+              output,
+              tool: wrapper,
+              errorMode,
+            }),
+          });
+        };
         return ctx
           .runMutation(component.messages.claimApproval, {
             threadId,
@@ -91,7 +113,19 @@ export function approvalClaims(
             }
             known.set(options.toolCallId, output);
             return "value" in output ? output.value : undefined;
-          });
+          })
+          .then(
+            async (output) => {
+              // A streaming tool's AsyncIterable isn't its result yet, so only
+              // answer from prepareStep saves it.
+              if (!isAsyncIterable(output)) await keep(output, "none");
+              return output;
+            },
+            async (error: unknown) => {
+              await keep(error, "text");
+              throw error;
+            },
+          );
       } as typeof execute,
       ...(toModelOutput
         ? {
@@ -107,66 +141,88 @@ export function approvalClaims(
           }
         : {}),
     } as Tool;
+    return wrapper;
   };
 
   return {
     tools: (tools: ToolSet | undefined) =>
       tools &&
       (Object.fromEntries(
-        Object.entries(tools).map(([name, tool]) => [name, claimed(tool)]),
+        Object.entries(tools).map(([name, tool]) => [
+          name,
+          claimed(name, tool),
+        ]),
       ) as ToolSet),
     /**
      * Saves the results the SDK gave before the first step in their decisions'
      * rows, once, and returns what is left of those messages for the step.
      */
-    answer: (responseMessages: ModelMessage[]) =>
-      (answering ??= (async () => {
-        const answered: ToolResultPart[] = [];
-        const left = responseMessages.flatMap((message): ModelMessage[] => {
-          if (message.role !== "tool") return [message];
-          const content = message.content.filter((part) => {
-            if (part.type !== "tool-result" || !decisions.has(part.toolCallId))
-              return true;
-            answered.push(part);
-            return false;
-          });
-          return content.length ? [{ ...message, content }] : [];
-        });
-        if (answered.length === 0) return left;
-        const results = await Promise.all(
-          answered.map(async (part) => {
-            const { message, fileIds } = await serializeMessage(
-              ctx,
-              component,
-              {
-                role: "tool",
-                content: [
-                  withToolDetails(
-                    part,
-                    resultDetails(savedCalls?.get(part.toolCallId) ?? {}),
-                  ),
-                ],
-              },
-            );
-            return {
-              ...decisions.get(part.toolCallId)!,
-              message,
-              ...(fileIds?.length ? { fileIds } : {}),
-            };
-          }),
-        );
-        await sendToolJson(results, encodeToolJsonInMessages, (encoded) =>
-          ctx.runMutation(component.messages.answerApprovals, {
-            threadId,
-            generationId,
-            onSaveMessages,
-            results: encoded.map(({ message, ...result }) => ({
-              ...result,
-              part: (message.content as [unknown])[0],
-            })),
-          } as never),
-        );
-        return left;
-      })()),
+    answer,
+    /**
+     * Saves the approved calls' results the claimed tools kept, unless answer
+     * already ran: for agent.start callers whose own prepareStep replaced the
+     * one that calls answer.
+     */
+    answerRan: () =>
+      answer([{ role: "tool", content: [...ran.values()] }]).then(() => {}),
   };
+
+  /**
+   * Saves the results the SDK gave before the first step in their decisions'
+   * rows, once, and returns what is left of those messages for the step.
+   */
+  function answer(responseMessages: ModelMessage[]) {
+    return (answering ??= (async () => {
+      const answered: ToolResultPart[] = [];
+      const left = responseMessages.flatMap((message): ModelMessage[] => {
+        if (message.role !== "tool") return [message];
+        const content = message.content.filter((part) => {
+          if (part.type !== "tool-result" || !decisions.has(part.toolCallId))
+            return true;
+          answered.push(part);
+          return false;
+        });
+        return content.length ? [{ ...message, content }] : [];
+      });
+      if (answered.length === 0) return left;
+      const results = await Promise.all(
+        answered.map(async (part) => {
+          const { message, fileIds } = await serializeMessage(ctx, component, {
+            role: "tool",
+            content: [
+              withToolDetails(
+                part,
+                resultDetails(savedCalls?.get(part.toolCallId) ?? {}),
+              ),
+            ],
+          });
+          return {
+            ...decisions.get(part.toolCallId)!,
+            message,
+            ...(fileIds?.length ? { fileIds } : {}),
+          };
+        }),
+      );
+      await sendToolJson(results, encodeToolJsonInMessages, (encoded) =>
+        ctx.runMutation(component.messages.answerApprovals, {
+          threadId,
+          generationId,
+          onSaveMessages,
+          results: encoded.map(({ message, ...result }) => ({
+            ...result,
+            part: (message.content as [unknown])[0],
+          })),
+        } as never),
+      );
+      return left;
+    })());
+  }
+}
+
+function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
+  return (
+    value != null &&
+    typeof (value as AsyncIterable<unknown>)[Symbol.asyncIterator] ===
+      "function"
+  );
 }
