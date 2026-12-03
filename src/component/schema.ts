@@ -195,6 +195,9 @@ export const schema = defineSchema({
     messageId: v.id("messages"),
     // The generation that claimed it: only its result replaces another.
     generationId: v.string(),
+    // Set when answerApprovals writes the claimant's result into the decision
+    // row, so claimApproval can tell a deleted result from one never saved.
+    answered: v.optional(v.boolean()),
   }).index("threadId_approvalId", ["threadId", "approvalId"]),
   // To authenticate playground usage
   // Delete a key to invalidate it

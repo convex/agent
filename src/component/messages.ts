@@ -1327,7 +1327,8 @@ export const claimApproval = mutation({
   returns: v.union(
     v.object({ kind: v.literal("run") }),
     v.object({ kind: v.literal("result"), part: vToolResultPart }),
-    v.object({ kind: v.literal("refused") }),
+    // answered: the claimant's result was saved, in a row since deleted.
+    v.object({ kind: v.literal("refused"), answered: v.boolean() }),
   ),
   handler: async (ctx, args) => {
     const decision = await decisionRow(
@@ -1344,8 +1345,9 @@ export const claimApproval = mutation({
     if (result?.type === "tool-result") {
       return { kind: "result" as const, part: result };
     }
-    if (await approvalClaim(ctx, args.threadId, args.approvalId)) {
-      return { kind: "refused" as const };
+    const claim = await approvalClaim(ctx, args.threadId, args.approvalId);
+    if (claim) {
+      return { kind: "refused" as const, answered: claim.answered ?? false };
     }
     await ctx.db.insert("approvalClaims", {
       threadId: args.threadId,
@@ -1408,9 +1410,11 @@ export const answerApprovals = mutation({
       const at = row.content.findIndex(
         (p) => p.type === "tool-result" && p.toolCallId === part.toolCallId,
       );
-      if (at !== -1) {
-        const claim = await approvalClaim(ctx, args.threadId, approvalId);
-        if (claim?.generationId !== args.generationId) continue;
+      const claim = await approvalClaim(ctx, args.threadId, approvalId);
+      const byClaimant = claim?.generationId === args.generationId;
+      if (at !== -1 && !byClaimant) continue;
+      if (byClaimant && !claim.answered) {
+        await ctx.db.patch("approvalClaims", claim._id, { answered: true });
       }
       row.content =
         at === -1

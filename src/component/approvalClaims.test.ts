@@ -78,7 +78,7 @@ async function approvedRequest() {
 test("the claimant's result replaces a stand-in, and no other generation's result replaces a result", async () => {
   const { claim, answer, results } = await approvedRequest();
   expect(await claim("first")).toEqual({ kind: "run" });
-  expect(await claim("second")).toEqual({ kind: "refused" });
+  expect(await claim("second")).toEqual({ kind: "refused", answered: false });
   await answer("second", "not run again");
   expect(await results()).toEqual(["not run again"]);
   await answer("first", "placed");
