@@ -1987,7 +1987,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               type: "tool-result";
             };
           }
-        | { kind: "refused" },
+        | { answered: boolean; kind: "refused" },
         Name
       >;
       cloneThread: FunctionReference<

@@ -392,3 +392,32 @@ test("agent.start with a prepareStep passed to the AI SDK keeps the approved cal
   expect(placed).toEqual(["book"]);
   expect(outputs(await results())).toEqual(placedBook);
 });
+
+test("approving again after the decision row holding the call's result is deleted says the result was deleted", async () => {
+  const { t, respond, approvalIds, continueAt, messageId, results } =
+    await approved();
+  await continueAt(messageId);
+  expect(outputs(await results())).toEqual(placedBook);
+  // messages.deleteByIds on the decision row drops the saved result, but the
+  // approvalClaims row stays until the thread is deleted.
+  await t.mutation((ctx) =>
+    ctx.runMutation(components.agent.messages.deleteByIds, {
+      messageIds: [messageId as any],
+    }),
+  );
+  const again = await respond(
+    approvalIds.map((approvalId) => ({ approvalId, approved: true })),
+  );
+  await continueAt(again.messageId);
+  expect(placed).toEqual(["book"]);
+  expect(outputs(await results())).toEqual([
+    {
+      id: "c0",
+      output: {
+        type: "error-text",
+        value:
+          "This approved call already ran and its result was saved, but the message holding that result was deleted, so it was not run again.",
+      },
+    },
+  ]);
+});

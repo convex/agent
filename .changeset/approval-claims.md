@@ -17,3 +17,5 @@ An approved tool call runs at most once (#593):
   copy does not run a call its source already started.
 - `agent.start` callers that pass their own `prepareStep` to the AI SDK keep the
   approved call's result: their first `save({ step })` writes it.
+- A claim records that its result was saved, so a call whose decision row was
+  deleted gets an error result saying so instead of "saved no result".

@@ -22,6 +22,8 @@ import type { ActionCtx, AgentComponent } from "./types.js";
 
 export const STARTED_ELSEWHERE =
   "This approved call was started by an earlier generation that saved no result, so it was not run again. It may have taken effect.";
+export const RESULT_DELETED =
+  "This approved call already ran and its result was saved, but the message holding that result was deleted, so it was not run again.";
 
 /**
  * An approval continuation's approved calls, which the AI SDK runs before the
@@ -101,7 +103,9 @@ export function approvalClaims(
             // The SDK keeps a rejected string as the result's text as it is,
             // where an Error's would gain an "Error: " prefix.
             if (claim.kind === "refused") {
-              return Promise.reject(STARTED_ELSEWHERE);
+              return Promise.reject(
+                claim.answered ? RESULT_DELETED : STARTED_ELSEWHERE,
+              );
             }
             const [part] = toModelMessage({
               role: "tool",
