@@ -73,6 +73,11 @@ let contextFails = 0;
 let charges: [string, number][] = [];
 let cutAfterCharge = false;
 let repairs = 0;
+/** What transfers sent, which a transfer over 100 in all needs approval for. */
+let spent = 0;
+let transfers = 0;
+// The planned job's step limit, read as each of its attempts starts.
+let stepLimit = 3;
 
 const app = defineTestApp({
   schema: defineSchema({ orders: defineTable({ item: v.string() }) }),
@@ -148,6 +153,15 @@ const chat = new Agent(components.agent, {
         return "charged";
       },
     }),
+    transfer: createTool({
+      inputSchema: z.object({ amount: z.number() }),
+      needsApproval: async (_ctx, { amount }) => spent + amount > 100,
+      execute: async (_ctx, { amount }) => {
+        transfers++;
+        spent += amount;
+        return "sent";
+      },
+    }),
     lookup: createTool({
       inputSchema: z.object({}),
       execute: async () => {
@@ -182,6 +196,16 @@ const { createTest } = app.defineModules({
         toolName: "lookup",
       }),
     }),
+    planned: chat.generateAction({
+      prepareCall: async () => ({ stopWhen: stepCountIs(stepLimit) }),
+    }),
+    // Its policy asks for approval of any lookup after the first.
+    policed: chat.generateAction({
+      toolApproval: {
+        lookup: () => (lookups > 0 ? "user-approval" : undefined),
+      },
+    }),
+    unset: chat.generateAction({ toolApproval: { approvedCharge: undefined } }),
     repairedCharge: chat.generateAction({
       repairToolCall: async ({ toolCall }) => ({
         ...toolCall,
@@ -214,6 +238,9 @@ beforeEach(() => {
   charges = [];
   cutAfterCharge = false;
   repairs = 0;
+  spent = 0;
+  transfers = 0;
+  stepLimit = 3;
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -445,6 +472,110 @@ test("a mutation tool runs once when the app fails the reply during its step", a
   expect({ modelCalls, orders: (await s.orders()).length }).toEqual({
     modelCalls: 2,
     orders: 1,
+  });
+});
+
+test("a replayed call that ran isn't asked for approval again when its needsApproval now says yes", async () => {
+  const s = await sent();
+  spent = 50;
+  steps.push(
+    call("transfer", { amount: 40 }),
+    new Error("socket hang up"),
+    answer("Sent."),
+  );
+  await s.drain();
+  expect({ transfers, last: (await s.replies()).at(-1) }).toEqual({
+    transfers: 1,
+    last: ["success", "Sent."],
+  });
+});
+
+test("a replayed call that ran isn't asked for approval again when the call's toolApproval now says yes", async () => {
+  const s = await sent("policed");
+  steps.push(call("lookup"), new Error("socket hang up"), answer("Found."));
+  await s.drain();
+  expect({ lookups, last: (await s.replies()).at(-1) }).toEqual({
+    lookups: 1,
+    last: ["success", "Found."],
+  });
+});
+
+test("a toolApproval entry left undefined still asks the tool's needsApproval", async () => {
+  const s = await sent("unset");
+  steps.push(call("approvedCharge", { amount: 9 }));
+  await s.drain();
+  expect({ charges, asked: !!(await s.approvalId()) }).toEqual({
+    charges: [],
+    asked: true,
+  });
+});
+
+test("a plain call's toolApproval entry left undefined still asks the tool's needsApproval", async () => {
+  const s = await sent();
+  steps.push(call("approvedCharge", { amount: 9 }));
+  const approvals = await s.t.action(async (ctx) => {
+    const result = await chat.streamText(
+      ctx as unknown as ActionCtx,
+      { threadId: s.threadId },
+      { prompt: "Pay.", toolApproval: { approvedCharge: undefined } },
+    );
+    await result.consumeStream();
+    return (await result.steps).flatMap((step) =>
+      step.content.filter((part) => part.type === "tool-approval-request"),
+    ).length;
+  });
+  expect({ charges, approvals }).toEqual({ charges: [], approvals: 1 });
+});
+
+test("a retry that returns with its step still open leaves the turn failed, for retryGeneration", async () => {
+  const s = await sent("planned");
+  steps.push(call("lookup"), new Error("socket hang up"), answer("Found."));
+  await s.now();
+  stepLimit = 1;
+  await s.drain();
+  const failed = (await s.replies()).at(-1)![0];
+  stepLimit = 3;
+  const retried = await s.retry();
+  await s.drain();
+  expect({ failed, retried, last: (await s.replies()).at(-1) }).toEqual({
+    failed: "failed",
+    retried: true,
+    last: ["success", "Found."],
+  });
+});
+
+test("a retry after a saved step's tool result was deleted doesn't run that call again", async () => {
+  const s = await sent("manual");
+  let prompt: LanguageModelV4Prompt = [];
+  steps.push(call("lookup"), new Error("socket hang up"), async (p) => {
+    prompt = p;
+    return answer("Found.");
+  });
+  await s.drain();
+  const { page } = await s.t.query((ctx) =>
+    ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+      threadId: s.threadId,
+      order: "asc",
+    }),
+  );
+  const result = page.find((m) => m.message?.role === "tool")!;
+  await s.t.mutation((ctx) =>
+    chat.deleteMessage(ctx, { messageId: result._id }),
+  );
+  const retried = await s.retry();
+  await s.drain();
+  expect({
+    retried,
+    lookups,
+    output: prompt
+      .flatMap((m) => (m.role === "tool" ? m.content : []))
+      .map((p) => p.type === "tool-result" && p.output.type),
+    last: (await s.replies()).at(-1),
+  }).toEqual({
+    retried: true,
+    lookups: 1,
+    output: ["error-text"],
+    last: ["success", "Found."],
   });
 });
 
