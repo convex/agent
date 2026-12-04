@@ -289,3 +289,68 @@ test("a key with reuseReply is refused", async () => {
     ),
   ).rejects.toThrow("An idempotencyKey cannot be sent with reuseReply");
 });
+
+async function pendingRow(s: Awaited<ReturnType<typeof setup>>) {
+  const { messageId } = await s.t.mutation((ctx) =>
+    saveMessage(ctx, component, {
+      threadId: s.threadId,
+      message: { role: "assistant", content: "" },
+      metadata: { status: "pending" },
+    }),
+  );
+  return messageId;
+}
+
+test("with an embedding model, a key that filled one pending message refuses another", async () => {
+  const embedder = new Agent(component, {
+    name: "embedder",
+    languageModel: mockModel(),
+    embeddingModel: new MockEmbeddingModelV4({
+      doEmbed: async ({ values }) => ({
+        embeddings: values.map(() => Array(128).fill(0.1)),
+        usage: { tokens: 1 },
+        warnings: [],
+      }),
+    }),
+  });
+  const s = await setup();
+  const fill = (pendingMessageId: string) =>
+    s.t.action((ctx) =>
+      embedder.saveMessages(ctx, {
+        threadId: s.threadId,
+        pendingMessageId,
+        messages: [{ role: "assistant", content: "Hi." }],
+        idempotencyKey: "fill1",
+      }),
+    );
+  const first = await pendingRow(s);
+  const other = await pendingRow(s);
+  await fill(first);
+  await expect(fill(other)).rejects.toThrow(
+    "This idempotencyKey filled another pending message",
+  );
+});
+
+test("once its filled message is deleted, a key fills another pending message", async () => {
+  const s = await setup();
+  const fill = (pendingMessageId: string) =>
+    s.t.mutation((ctx) =>
+      saveMessages(ctx, component, {
+        threadId: s.threadId,
+        pendingMessageId,
+        messages: [{ role: "assistant", content: "Hi." }],
+        idempotencyKey: "fill1",
+      }),
+    );
+  const first = await pendingRow(s);
+  await fill(first);
+  await s.t.mutation((ctx) =>
+    ctx.runMutation(component.messages.deleteByIds, { messageIds: [first] }),
+  );
+  const other = await pendingRow(s);
+  const again = await fill(other);
+  expect(again.repeated).toBe(false);
+  expect(again.messages.map((m) => [m._id, m.status])).toEqual([
+    [other, "success"],
+  ]);
+});

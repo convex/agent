@@ -746,14 +746,15 @@ async function saveOnce(
     args.userId,
     key,
   );
-  if (
-    earlier &&
-    args.pendingMessageId !== undefined &&
-    !earlier.messageIds.includes(args.pendingMessageId)
-  ) {
-    throw new Error("This idempotencyKey filled another pending message");
+  if (messages.length > 0) {
+    if (
+      args.pendingMessageId !== undefined &&
+      !earlier!.messageIds.includes(args.pendingMessageId)
+    ) {
+      throw new Error("This idempotencyKey filled another pending message");
+    }
+    return { messages, repeated: true };
   }
-  if (messages.length > 0) return { messages, repeated: true };
   if (earlier) await ctx.db.delete("savedKeys", earlier._id);
   const saved = await save(ctx, args);
   if (saved.messages.length > 0) {
