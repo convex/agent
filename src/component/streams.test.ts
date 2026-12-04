@@ -1509,6 +1509,86 @@ describe("plain streams with their pending message", () => {
       ]);
     },
   );
+  test("a stopped reply's writer saving its step after the stop leaves one row per message, with what it saved", async () => {
+    vi.useFakeTimers();
+    const t = initConvexTest();
+    const { threadId, prompt, reply } = await streamedReply(t, [
+      ...cutStep,
+      { type: "text-end", id: "t" },
+      {
+        type: "tool-input-available",
+        toolCallId: "a",
+        toolName: "lookup",
+        input: {},
+      },
+      { type: "tool-output-available", toolCallId: "a", output: "Found." },
+    ]);
+    await t.mutation(api.streams.abortByOrder, {
+      threadId,
+      order: reply.order,
+      reason: "Stopped",
+    });
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      promptMessageId: prompt._id as Id<"messages">,
+      pendingMessageId: reply._id as Id<"messages">,
+      messages: [
+        {
+          message: {
+            role: "assistant",
+            content: [
+              { type: "text", text: "Theirs, saved." },
+              {
+                type: "tool-call",
+                toolCallId: "a",
+                toolName: "lookup",
+                input: {},
+              },
+            ],
+          },
+        },
+        {
+          message: {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: "a",
+                toolName: "lookup",
+                output: { type: "text", value: "Found, saved." },
+              },
+            ],
+          },
+        },
+      ],
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const { page } = await t.query(api.messages.listMessagesByThreadId, {
+      threadId,
+      order: "asc",
+    });
+    expect(
+      page
+        .slice(1)
+        .map((m) => [
+          m.message?.role,
+          m.status,
+          m.error,
+          m.text ??
+            JSON.stringify(
+              (m.message?.content as { output?: unknown }[])[0]?.output,
+            ),
+        ]),
+    ).toEqual([
+      ["assistant", "failed", "Stopped", "Theirs, saved."],
+      [
+        "tool",
+        "failed",
+        "Stopped",
+        JSON.stringify({ type: "text", value: "Found, saved." }),
+      ],
+    ]);
+  });
   test("a turn row's ending whose fill a later generation skips is still reported, failed", async () => {
     vi.useFakeTimers();
     const t = initConvexTest();
