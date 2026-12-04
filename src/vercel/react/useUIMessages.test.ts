@@ -83,4 +83,14 @@ describe("mergeUIMessages", () => {
     );
     expect(result.map((m) => [m.id, m.text])).toEqual([["saved-1", "7 8"]]);
   });
+
+  it("keeps an aborted stream whatever a saved message holds", () => {
+    const result = mergeUIMessages(
+      [message("saved-1", "1/1", "success", "OK")],
+      [message("stream-3", "1/3", "failed", "OK")],
+    );
+    expect(result.map((m) => [m.id, m.status, m.text])).toEqual([
+      ["saved-1", "failed", "OK OK"],
+    ]);
+  });
 });

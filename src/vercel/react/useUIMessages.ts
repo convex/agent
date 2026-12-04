@@ -172,7 +172,7 @@ export function mergeUIMessages<M extends UIMessageLike & { id: string }>(
   const { rows, streams } = resolveStreams(
     saved,
     streamMessages
-      .filter((m) => m.status === "streaming" || !savedInto(saved, m))
+      .filter((m) => m.status !== "success" || !savedInto(saved, m))
       .map((m) => ({
         id: m.id,
         order: m.order,
@@ -187,10 +187,10 @@ export function mergeUIMessages<M extends UIMessageLike & { id: string }>(
   ) as unknown as M[];
 }
 
-// An ended stream was saved into the message holding its order's rows up to
+// A finished stream was saved into the message holding its order's rows up to
 // its start when that message ends with the parts the stream shows. A message
 // keeps only its first row's stepOrder, so its parts are what says it holds a
-// later generation's steps.
+// later generation's steps. An aborted stream's failure isn't in its parts.
 function savedInto(messages: UIMessageLike[], stream: UIMessageLike) {
   let holder: UIMessageLike | undefined;
   for (const m of messages) {
