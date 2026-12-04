@@ -132,6 +132,7 @@ export async function saveAgentMessages(
     onSaveMessages?: string;
     createStream?: Parameters<typeof addMessages>[2]["createStream"];
     generationId?: string;
+    reuseReply?: string;
     turn?: string;
     generate?: string;
   },
@@ -161,6 +162,7 @@ export async function saveAgentMessages(
     onSaveMessages: args.onSaveMessages,
     createStream: args.createStream,
     generationId: args.generationId,
+    reuseReply: args.reuseReply,
     turn: args.turn,
     generate: args.generate,
   });

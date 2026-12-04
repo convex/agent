@@ -277,11 +277,42 @@ export async function startGeneration<
   } = await startTurnGeneration<T, Tools, CustomCtx, RUNTIME_CONTEXT>(
     ctx,
     component,
-    args,
+    // The caller runs the AI SDK itself, and may run it more than once, so its
+    // generation always runs.
+    { ...args, regenerate: true },
     { threadId, endsFromHooks, ...opts },
     _operation,
   );
   return { ...call, fail: (reason) => fail(reason) };
+}
+
+/**
+ * The AI SDK gives a replayed step's approval requests new ids. The result
+ * names the saved ones, which approveToolCall and denyToolCall look up.
+ */
+function restoreApprovalIds(
+  step: { content: unknown[]; response: { messages: ModelMessage[] } },
+  replay: Resume["replay"],
+) {
+  type Part = { type: string; approvalId?: string; toolCallId?: string };
+  const saved = new Map(
+    replay
+      .flatMap((r) => r.messages)
+      .flatMap((doc) => partsOf(doc) as Part[])
+      .filter((part) => part.type === "tool-approval-request")
+      .map((part) => [part.toolCallId, part.approvalId]),
+  );
+  const messageParts = step.response.messages.flatMap(
+    ({ content }): unknown[] => (typeof content === "string" ? [] : content),
+  );
+  for (const part of [...step.content, ...messageParts] as (Part & {
+    toolCall?: { toolCallId: string };
+  })[]) {
+    if (part.type !== "tool-approval-request") continue;
+    part.approvalId =
+      saved.get(part.toolCallId ?? part.toolCall?.toolCallId) ??
+      part.approvalId;
+  }
 }
 
 export async function startTurnGeneration<
@@ -374,6 +405,13 @@ export async function startTurnGeneration<
   if (turnHandle !== undefined && (!threadId || saveMessages === "none")) {
     throw new Error("A turn's generation saves its reply in the turn's thread");
   }
+  // Text and objects from one agent are two replies: neither reads as the other.
+  const kind = _operation?.endsWith("Object") ? "object" : "text";
+  const replyKey =
+    _operation && args.promptMessageId && turnHandle === undefined
+      ? `${kind}:${(args as { replyKey?: string }).replyKey ?? opts.agentName}`
+      : undefined;
+  const { regenerate } = args as { regenerate?: boolean };
   const { promptMessageId, pendingMessage, savedMessages, streamId, resume } =
     threadId && saveMessages !== "none"
       ? await saveInputMessages(ctx, component, {
@@ -386,6 +424,7 @@ export async function startTurnGeneration<
           promptMessageId: args.promptMessageId,
           storageOptions: { saveMessages },
           generationId,
+          reuseReply: regenerate ? undefined : replyKey,
           turn: turnHandle,
           createStream: opts.createStream && {
             ...opts.createStream,
@@ -412,9 +451,11 @@ export async function startTurnGeneration<
   if (resume) {
     generationId = resume.generationId;
     plan = replayPlan(resume);
+    // A plain generation's finished reply stays in the context: with a decided
+    // approval last instead, the AI SDK would run the approved call again.
     fetched = await contextFor(
       resume.promptMessageId,
-      reemitted(resume.replay),
+      turnHandle === undefined ? undefined : reemitted(resume.replay),
     );
   }
   fetched ??= await contextFor(args.promptMessageId);
@@ -596,7 +637,7 @@ export async function startTurnGeneration<
           threadId,
           generationId,
           initialMessages: context.messages,
-          turn,
+          turn: turnHandle === undefined ? undefined : turn,
           decisions,
           savedCalls,
           onSaveMessages,
@@ -661,10 +702,14 @@ export async function startTurnGeneration<
     instructions: _instructions,
     onStepFinish: _onStepFinish,
     [TURN]: _turn,
+    regenerate: _regenerate,
+    replyKey: _replyKey,
     ...aiCallArgs
   } = argsWithoutSystem as typeof argsWithoutSystem & {
     onStepFinish?: unknown;
     [TURN]?: string;
+    regenerate?: boolean;
+    replyKey?: string;
   };
   const include = rawRequestResponseInclude(
     aiCallArgs as {
@@ -778,6 +823,7 @@ export async function startTurnGeneration<
             finishStreamId,
             onSaveMessages,
             generationId,
+            replyKey,
             ...(turn
               ? {
                   turn: turn.handle,
@@ -852,7 +898,10 @@ export async function startTurnGeneration<
     },
     fail: (reason, cause = reason) => settle({ error: reason, cause }),
     endStep: async (step, error) => {
-      if (turn && steps[step.stepNumber].replayed) return;
+      if (turn && steps[step.stepNumber].replayed) {
+        restoreApprovalIds(step, resume!.replay);
+        return;
+      }
       // A step that ends after the generation did is only reported.
       if (!ending) {
         held = {
@@ -894,7 +943,7 @@ export async function startTurnGeneration<
        */
       finishStreamId?: string,
     ) => {
-      if (turn && entryOf(toSave)?.replayed) return;
+      if (resume?.done || (turn && entryOf(toSave)?.replayed)) return;
       // The approved calls' results a job's own prepareStep kept from answer
       // are saved with its step. A caller may save a plain step again, but
       // not those results, nor a turn's step.

@@ -144,6 +144,7 @@ export async function addMessages(
     onSaveMessages?: string;
     createStream?: AddMessagesArgs["createStream"];
     generationId?: string;
+    reuseReply?: string;
     turn?: string;
     generate?: string;
   },
@@ -182,6 +183,7 @@ export async function addMessages(
         onSaveMessages: args.onSaveMessages,
         createStream: args.createStream,
         generationId: args.generationId,
+        reuseReply: args.reuseReply,
         turn: args.turn,
         generate: args.generate,
       }),

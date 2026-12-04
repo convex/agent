@@ -143,6 +143,7 @@ export function publicMessage(message: Doc<"messages">): MessageDoc {
     step: _step,
     turnPrompt: _turnPrompt,
     answer: _answer,
+    replyKey: _replyKey,
     ...doc
   } = withText(message);
   return withDerivedReasoning(doc);
@@ -508,6 +509,11 @@ const addMessagesArgs = {
   pendingMessageId: v.optional(v.id("messages")),
   // The generation saving: stamped on the pending message the save adds.
   generationId: v.optional(v.string()),
+  // A plain generation's step: its call's replyKey, kept on the rows it saves.
+  replyKey: v.optional(v.string()),
+  // A plain generation's begin: if the prompt has a finished reply with this
+  // replyKey, the save returns that reply and adds nothing.
+  reuseReply: v.optional(v.string()),
   // A turn's handle: this begin opens the generation that answers the turn.
   turn: v.optional(v.string()),
   // With the turn's handle: the turn's generation saving a step, and the
@@ -552,6 +558,20 @@ export const addMessages = mutation({
     ) {
       return generations.save(ctx, args, pending);
     }
+    const reply = await finishedReply(ctx, args);
+    if (reply) {
+      const messages = [publicMessage(reply)];
+      return {
+        messages,
+        resume: {
+          generationId: args.generationId,
+          generation: 0,
+          promptMessageId: args.promptMessageId,
+          done: true,
+          replay: [{ step: 0, messages }],
+        },
+      };
+    }
     return addMessagesHandler(ctx, args, undefined, undefined, pending);
   },
   returns: v.object({
@@ -563,6 +583,50 @@ export const addMessages = mutation({
 });
 
 export { addMessagesArgs };
+
+/**
+ * The finished reply to the prompt that has the begin's replyKey, if any. A
+ * reply that ends in a tool result isn't finished. One that ends in a tool call
+ * waits on the app, and is finished only while nothing was saved after it.
+ */
+async function finishedReply(
+  ctx: QueryCtx,
+  args: ObjectType<typeof addMessagesArgs>,
+) {
+  const { reuseReply, promptMessageId, threadId } = args;
+  if (!reuseReply || !promptMessageId) return null;
+  const prompt = await getInScope(ctx, "messages", promptMessageId, {
+    threadId,
+  });
+  if (!prompt) return null;
+  let newest: Doc<"messages"> | undefined;
+  let reply: Doc<"messages"> | undefined;
+  for (const tool of [false, true]) {
+    const rows = ctx.db
+      .query("messages")
+      .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+        q
+          .eq("threadId", threadId)
+          .eq("status", "success")
+          .eq("tool", tool)
+          .eq("order", prompt.order)
+          .gt("stepOrder", prompt.stepOrder),
+      )
+      .order("desc");
+    for await (const row of rows) {
+      if (!newest || row.stepOrder > newest.stepOrder) newest = row;
+      if (
+        row.replyKey === reuseReply &&
+        row.parentMessageId === promptMessageId
+      ) {
+        if (!reply || row.stepOrder > reply.stepOrder) reply = row;
+        break;
+      }
+    }
+  }
+  if (reply?.message?.role !== "assistant") return null;
+  return !reply.tool || reply._id === newest?._id ? reply : null;
+}
 
 export type Saved = {
   messages: MessageDoc[];
@@ -620,6 +684,7 @@ export async function addMessagesHandler(
     onSaveMessages,
     createStream: streamToCreate,
     generationId,
+    reuseReply: _reuseReply,
     turn: _turn,
     generation: _generation,
     step: _step,

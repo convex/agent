@@ -1199,7 +1199,13 @@ test.each([
       return Promise.all(Array.from({ length: n }, (_, i) => one(i)));
     });
     const later = textModel("Later.");
-    await continueAt(messageId, later);
+    await t.action(async (ctx) => {
+      await agent.generateText(
+        ctx,
+        { threadId },
+        { promptMessageId: messageId, model: later, regenerate: true },
+      );
+    });
     // The first claim on a call wins; a later one on the same args is a
     // second AI SDK call. Another start() is another generation.
     const refused = how === "same" && !prior;
@@ -1228,7 +1234,14 @@ test("after the call's runner died past its effect, before answering, the next c
   const first = textModel("First.");
   const second = textModel("Second.");
   await continueAt(messageId, first);
-  await continueAt(messageId, second);
+  // A plain retry would return the first continuation's reply.
+  await t.action(async (ctx) => {
+    await agent.generateText(
+      ctx,
+      { threadId },
+      { promptMessageId: messageId, model: second, regenerate: true },
+    );
+  });
   const next = textModel("Next.");
   await t.action(async (ctx) => {
     await agent.generateText(

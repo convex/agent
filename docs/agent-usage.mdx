@@ -132,6 +132,9 @@ a few benefits:
   `promptMessageId` is used for multiple generations, any previous responses
   will automatically be included as context, so the LLM can continue where it
   left off. See [workflows](./workflows.mdx) for more details.
+- An action that runs again after it answered returns the reply it saved,
+  without calling the model. See
+  [Retrying a generation](#retrying-a-generation).
 - Thanks to the idempotent guarantees of mutations, the client can safely retry
   mutations for days until they run exactly once. Actions can transiently fail.
 
@@ -175,6 +178,44 @@ Note that the action doesn't need to return anything. All messages are saved by
 default, so any client subscribed to the thread messages will receive the new
 message as it is generated asynchronously.
 
+### Retrying a generation
+
+A call with `promptMessageId` is safe to retry, for example from a Workpool job
+with `retry: true`. If an earlier run failed, the call continues after the steps
+that run saved. If it answered, the call returns the saved reply. It doesn't
+call the model or save a second reply.
+
+Each agent has one reply per message. If the same agent replies to a message
+more than once, for example to shorten its first reply, give each extra reply a
+`replyKey`:
+
+```ts
+await agent.generateText(ctx, { threadId }, { promptMessageId });
+await agent.generateText(
+  ctx,
+  { threadId },
+  { promptMessageId, prompt: "Make it shorter", replyKey: "shorter" },
+);
+```
+
+Without it, the second call returns the first reply. Run the calls one after the
+other: two at once for the same message cancel each other.
+
+To get a new reply on purpose, pass `regenerate: true`:
+
+```ts
+await agent.generateText(
+  ctx,
+  { threadId },
+  { promptMessageId, regenerate: true },
+);
+```
+
+A tool in a step that was cut off before it was saved runs again. If that isn't
+safe, use a [durable generation](./durable-generations.mdx) with a `mutation`
+tool. A call that stops right after a tool result, at its step limit, hasn't
+answered yet, so running it again continues from there.
+
 ### Generating an object
 
 As with the AI SDK, pass an `output` to `generateText` or `streamText` to get
@@ -199,9 +240,9 @@ deprecated, as the AI SDK deprecated `generateObject` and `streamObject`.
 ## Customizing the agent
 
 The agent by default only needs a `languageModel` to be configured. However, for
-vector search, you'll need an `embeddingModel`. A `name` is helpful to
-attribute each message to a specific agent. Other options are defaults that can
-be over-ridden at each LLM call-site.
+vector search, you'll need an `embeddingModel`. A `name` is helpful to attribute
+each message to a specific agent. Other options are defaults that can be
+over-ridden at each LLM call-site.
 
 ```ts
 import { tool, stepCountIs } from "ai";
