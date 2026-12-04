@@ -143,6 +143,7 @@ export function publicMessage(message: Doc<"messages">): MessageDoc {
     step: _step,
     turnPrompt: _turnPrompt,
     answer: _answer,
+    replyKey: _replyKey,
     ...doc
   } = withText(message);
   return withDerivedReasoning(doc);
@@ -153,7 +154,8 @@ export const REPLACED = "Replaced by a new answer to its prompt";
 /**
  * A new answer at the prompt replaces the old one, as the AI SDK's regenerate
  * does: a new turn's send replaces the answer of `turn`, the turn the prompt's
- * pointer names, and every new answer replaces a finished one no turn wrote.
+ * pointer names, and every finished one no turn wrote. A plain generation with
+ * `regenerate: true` replaces only its own reply, whose rows `replaces` takes.
  * An unfinished one, ending in a tool result or an open tool call, is what a
  * plain generation continues, so it stays. The rows answering those go too,
  * whoever wrote them, except another plain generation's pending reply, which
@@ -165,6 +167,7 @@ export async function replaceAnswer(
   prompt: Doc<"messages">,
   turn: Id<"turns"> | undefined,
   onSaveMessages: string | undefined,
+  replaces: (row: Doc<"messages">) => boolean = () => true,
 ): Promise<SavedMessage[]> {
   const rows = await orderedMessagesStream(ctx, {
     threadId: prompt.threadId,
@@ -173,7 +176,7 @@ export async function replaceAnswer(
     startOrderBound: "eq",
     afterStepOrder: prompt.stepOrder,
   }).collect();
-  const plain = answering(prompt, rows, (row) => !row.turnId);
+  const plain = answering(prompt, rows, (row) => !row.turnId && replaces(row));
   const last = plain.filter((row) => row.status === "success").at(-1);
   const plainGoes = !!last && finishesAnswer(last);
   const deleted = [
@@ -551,6 +554,17 @@ const addMessagesArgs = {
   pendingMessageId: v.optional(v.id("messages")),
   // The generation saving: stamped on the pending message the save adds.
   generationId: v.optional(v.string()),
+  // A plain generation's step: its call's replyKey, kept on the rows it saves.
+  replyKey: v.optional(v.string()),
+  // A plain generation's begin: if the prompt has a finished reply with this
+  // replyKey, the save returns that reply and adds nothing.
+  reuseReply: v.optional(v.string()),
+  // The begin of a call with regenerate: true, which deletes the prompt's
+  // finished reply with this key. With legacyAgentName, also one that agent
+  // saved before rows had a replyKey.
+  replaceReply: v.optional(
+    v.object({ key: v.string(), legacyAgentName: v.optional(v.string()) }),
+  ),
   // A turn's handle: this begin opens the generation that answers the turn.
   turn: v.optional(v.string()),
   // With the turn's handle: the turn's generation saving a step, and the
@@ -595,6 +609,21 @@ export const addMessages = mutation({
     ) {
       return generations.save(ctx, args, pending);
     }
+    const reply = await finishedReply(ctx, args);
+    if (reply) {
+      const messages = [publicMessage(reply)];
+      return {
+        messages,
+        resume: {
+          generationId: args.generationId,
+          generation: 0,
+          promptMessageId: args.promptMessageId,
+          order: reply.order,
+          done: true,
+          replay: [{ step: 0, messages }],
+        },
+      };
+    }
     return addMessagesHandler(ctx, args, undefined, undefined, pending);
   },
   returns: v.object({
@@ -606,6 +635,50 @@ export const addMessages = mutation({
 });
 
 export { addMessagesArgs };
+
+/**
+ * The finished reply to the prompt that has the begin's replyKey, if any. A
+ * reply that ends in a tool result isn't finished. One that ends in a tool call
+ * waits on the app, and is finished only while nothing was saved after it.
+ */
+async function finishedReply(
+  ctx: QueryCtx,
+  args: ObjectType<typeof addMessagesArgs>,
+) {
+  const { reuseReply, promptMessageId, threadId } = args;
+  if (!reuseReply || !promptMessageId) return null;
+  const prompt = await getInScope(ctx, "messages", promptMessageId, {
+    threadId,
+  });
+  if (!prompt) return null;
+  let newest: Doc<"messages"> | undefined;
+  let reply: Doc<"messages"> | undefined;
+  for (const tool of [false, true]) {
+    const rows = ctx.db
+      .query("messages")
+      .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+        q
+          .eq("threadId", threadId)
+          .eq("status", "success")
+          .eq("tool", tool)
+          .eq("order", prompt.order)
+          .gt("stepOrder", prompt.stepOrder),
+      )
+      .order("desc");
+    for await (const row of rows) {
+      if (!newest || row.stepOrder > newest.stepOrder) newest = row;
+      if (
+        row.replyKey === reuseReply &&
+        row.parentMessageId === promptMessageId
+      ) {
+        if (!reply || row.stepOrder > reply.stepOrder) reply = row;
+        break;
+      }
+    }
+  }
+  if (reply?.message?.role !== "assistant") return null;
+  return !reply.tool || reply._id === newest?._id ? reply : null;
+}
 
 export type Saved = {
   messages: MessageDoc[];
@@ -663,6 +736,8 @@ export async function addMessagesHandler(
     onSaveMessages,
     createStream: streamToCreate,
     generationId,
+    reuseReply: _reuseReply,
+    replaceReply,
     turn: _turn,
     generation: _generation,
     step: _step,
@@ -698,11 +773,21 @@ export async function addMessagesHandler(
   const saved: SavedMessage[] = [];
   if (failPendingSteps) {
     assert(args.threadId, "threadId is required to fail pending steps");
-    // A generation starting at the prompt, not an app's save at it. The
-    // restart reads the pending rows after it, as it may delete a turn's.
-    if (promptMessage && !pendingMessageId && generationId !== undefined) {
+    // The restart reads the pending rows after it, as it may delete a turn's.
+    if (promptMessage && !pendingMessageId && replaceReply) {
+      const { key, legacyAgentName } = replaceReply;
       saved.push(
-        ...(await replaceAnswer(ctx, promptMessage, undefined, onSaveMessages)),
+        ...(await replaceAnswer(
+          ctx,
+          promptMessage,
+          undefined,
+          onSaveMessages,
+          (row) =>
+            row.replyKey === key ||
+            (row.replyKey === undefined &&
+              legacyAgentName !== undefined &&
+              row.agentName === legacyAgentName),
+        )),
       );
     }
     // Only the prompt's turn: a read of the thread's pending messages would

@@ -36,6 +36,10 @@ export async function saveInputMessages(
     /** Starts the generation's stream with its pending message. */
     createStream?: Parameters<typeof saveAgentMessages>[2]["createStream"];
     generationId?: string;
+    /** The call's replyKey, if it takes a finished reply over a new one. */
+    reuseReply?: string;
+    /** The reply a call with `regenerate: true` deletes. */
+    replaceReply?: { key: string; legacyAgentName?: string };
     turn?: string;
   } & Pick<
     Config,
@@ -104,9 +108,22 @@ export async function saveInputMessages(
     onSaveMessages: args.onSaveMessagesHandle,
     createStream: args.createStream,
     generationId: args.generationId,
+    reuseReply: args.reuseReply,
+    replaceReply: args.replaceReply,
     turn: args.turn,
   });
   const resume = saved.resume as Resume | undefined;
+  // A plain generation with a finished reply saves nothing: that reply came
+  // back in saved.messages, and replays.
+  if (resume?.done) {
+    return {
+      streamId: undefined,
+      promptMessageId: resume.promptMessageId,
+      pendingMessage: undefined,
+      savedMessages: saved.messages,
+      resume,
+    };
+  }
   return {
     streamId: saved.streamId,
     promptMessageId: toSave.length

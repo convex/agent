@@ -283,11 +283,80 @@ export async function startGeneration<
   } = await startTurnGeneration<T, Tools, CustomCtx, RUNTIME_CONTEXT>(
     ctx,
     component,
-    args,
+    // The caller runs the AI SDK itself, and may run it more than once, so its
+    // generation always runs.
+    { ...args, regenerate: true },
     { threadId, endsFromHooks, ...opts },
     _operation,
   );
   return { ...call, fail: (reason) => fail(reason) };
+}
+
+type ReplyArgs = { prompt?: unknown; messages?: unknown[]; replyKey?: string };
+
+/** Whether the call asks something new at its promptMessageId. */
+const isFollowUp = ({ prompt, messages }: ReplyArgs) =>
+  prompt !== undefined || !!messages?.length;
+
+/**
+ * Names a call's reply among those to its promptMessageId: the same call made
+ * again has the same key. Another agent, a new `prompt` like "Make it shorter",
+ * or an object instead of text is another reply.
+ */
+async function replyKeyOf(
+  args: ReplyArgs,
+  agentName: string,
+  operation: string | undefined,
+) {
+  const kind = !operation
+    ? "start"
+    : operation.endsWith("Object")
+      ? "object"
+      : "text";
+  if (args.replyKey !== undefined) return `${kind}:key:${args.replyKey}`;
+  const key = `${kind}:agent:${agentName}`;
+  if (!isFollowUp(args)) return key;
+  // JSON.stringify writes every ArrayBuffer, such as an image's, as {}.
+  const input = JSON.stringify([args.prompt, args.messages], (_, value) =>
+    value instanceof ArrayBuffer ? new Uint8Array(value) : value,
+  );
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(input),
+  );
+  const hash = Array.from(new Uint8Array(digest), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+  return `${key}:${hash}`;
+}
+
+/**
+ * The AI SDK gives a replayed step's approval requests new ids. The result
+ * names the saved ones, which approveToolCall and denyToolCall look up.
+ */
+function restoreApprovalIds(
+  step: { content: unknown[]; response: { messages: ModelMessage[] } },
+  replay: Resume["replay"],
+) {
+  type Part = { type: string; approvalId?: string; toolCallId?: string };
+  const saved = new Map(
+    replay
+      .flatMap((r) => r.messages)
+      .flatMap((doc) => partsOf(doc) as Part[])
+      .filter((part) => part.type === "tool-approval-request")
+      .map((part) => [part.toolCallId, part.approvalId]),
+  );
+  const messageParts = step.response.messages.flatMap(
+    ({ content }): unknown[] => (typeof content === "string" ? [] : content),
+  );
+  for (const part of [...step.content, ...messageParts] as (Part & {
+    toolCall?: { toolCallId: string };
+  })[]) {
+    if (part.type !== "tool-approval-request") continue;
+    part.approvalId =
+      saved.get(part.toolCallId ?? part.toolCall?.toolCallId) ??
+      part.approvalId;
+  }
 }
 
 export async function startTurnGeneration<
@@ -381,6 +450,11 @@ export async function startTurnGeneration<
   if (turnHandle !== undefined && (!threadId || saveMessages === "none")) {
     throw new Error("A turn's generation saves its reply in the turn's thread");
   }
+  const { regenerate } = args as { regenerate?: boolean };
+  const replyKey =
+    args.promptMessageId && turnHandle === undefined
+      ? await replyKeyOf(args, opts.agentName, _operation)
+      : undefined;
   const { promptMessageId, pendingMessage, savedMessages, streamId, resume } =
     threadId && saveMessages !== "none"
       ? await saveInputMessages(ctx, component, {
@@ -393,6 +467,19 @@ export async function startTurnGeneration<
           promptMessageId: args.promptMessageId,
           storageOptions: { saveMessages },
           generationId,
+          reuseReply: regenerate ? undefined : replyKey,
+          replaceReply:
+            regenerate && replyKey !== undefined
+              ? {
+                  key: replyKey,
+                  // A reply without a key can't be told from a follow-up's.
+                  legacyAgentName:
+                    isFollowUp(args) ||
+                    (args as ReplyArgs).replyKey !== undefined
+                      ? undefined
+                      : opts.agentName,
+                }
+              : undefined,
           turn: turnHandle,
           createStream: opts.createStream && {
             ...opts.createStream,
@@ -419,23 +506,28 @@ export async function startTurnGeneration<
   if (resume) {
     generationId = resume.generationId;
     plan = replayPlan(resume);
-    fetched = await contextFor(
-      resume.promptMessageId,
-      reemitted(resume.replay),
-    ).catch(async (error: unknown) => {
-      // Its begin opened the generation, so it reports this failure as it
-      // does a model's.
-      await ctx.runMutation(component.messages.finalizeGeneration, {
-        threadId: threadId!,
-        order: resume.order,
-        generationId,
-        generation: resume.generation,
-        result: { status: "failed", error: errorToString(error) },
-        onSaveMessages,
-        failure: failureOf(error),
+    // A plain generation's finished reply stays in the context, read below: with
+    // a decided approval last instead, the AI SDK would run the approved call
+    // again.
+    if (!resume.done) {
+      fetched = await contextFor(
+        resume.promptMessageId,
+        reemitted(resume.replay),
+      ).catch(async (error: unknown) => {
+        // Its begin opened the generation, so it reports this failure as it
+        // does a model's.
+        await ctx.runMutation(component.messages.finalizeGeneration, {
+          threadId: threadId!,
+          order: resume.order,
+          generationId,
+          generation: resume.generation,
+          result: { status: "failed", error: errorToString(error) },
+          onSaveMessages,
+          failure: failureOf(error),
+        });
+        throw error;
       });
-      throw error;
-    });
+    }
   }
   fetched ??= await contextFor(args.promptMessageId).catch(
     async (error: unknown) => {
@@ -643,7 +735,7 @@ export async function startTurnGeneration<
           threadId,
           generationId,
           initialMessages: context.messages,
-          turn,
+          turn: turnHandle === undefined ? undefined : turn,
           decisions,
           savedCalls,
           onSaveMessages,
@@ -737,10 +829,14 @@ export async function startTurnGeneration<
     instructions: _instructions,
     onStepFinish: _onStepFinish,
     [TURN]: _turn,
+    regenerate: _regenerate,
+    replyKey: _replyKey,
     ...aiCallArgs
   } = argsWithoutSystem as typeof argsWithoutSystem & {
     onStepFinish?: unknown;
     [TURN]?: string;
+    regenerate?: boolean;
+    replyKey?: string;
   };
   const include = rawRequestResponseInclude(
     aiCallArgs as {
@@ -868,6 +964,7 @@ export async function startTurnGeneration<
             finishStreamId,
             onSaveMessages,
             generationId,
+            replyKey,
             ...(turn
               ? {
                   turn: turn.handle,
@@ -942,7 +1039,10 @@ export async function startTurnGeneration<
     },
     fail: (reason, cause = reason) => settle({ error: reason, cause }),
     endStep: async (step, error) => {
-      if (turn && steps[step.stepNumber].replayed) return;
+      if (turn && steps[step.stepNumber].replayed) {
+        restoreApprovalIds(step, resume!.replay);
+        return;
+      }
       // A step that ends after the generation did is only reported.
       if (!ending) {
         held = {
@@ -985,7 +1085,7 @@ export async function startTurnGeneration<
        */
       finishStreamId?: string,
     ) => {
-      if (turn && entryOf(toSave)?.replayed) return;
+      if (resume?.done || (turn && entryOf(toSave)?.replayed)) return;
       // The approved calls' results a job's own prepareStep kept from answer
       // are saved with its step. A caller may save a plain step again, but
       // not those results, nor a turn's step.

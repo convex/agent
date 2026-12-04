@@ -157,9 +157,8 @@ earlier turn stops if it is still running, and the rows it wrote, the rows
 answering those, and their streams are deleted, reported to `onSaveMessages` as
 deletes. Later turns no longer read the replaced answer. A new turn at an
 approval decision replaces only that decision's continuation. A finished reply a
-plain generation saved at the prompt is replaced too, as a new plain generation
-at the prompt replaces it. Later prompts and their answers stay: delete them
-first to start over from the prompt.
+plain generation saved at the prompt is replaced too. Later prompts and their
+answers stay: delete them first to start over from the prompt.
 
 There is no query for a turn's status yet: the reply's message and stream show
 how it is going, as they do without durability. The Agent's `onSaveMessages`

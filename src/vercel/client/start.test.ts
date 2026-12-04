@@ -690,7 +690,7 @@ test("a user-wide search treats another user's prompt like a missing one", async
 
 // https://github.com/convex/agent/issues/562
 // https://github.com/convex/agent/issues/573
-describe("a plain generation at an answered prompt", () => {
+describe("a plain generation at an answered prompt, with regenerate: true", () => {
   const ran: string[] = [];
   const agent = new Agent(components.agent, {
     name: "again",
@@ -759,6 +759,7 @@ describe("a plain generation at an answered prompt", () => {
           model: MockLanguageModel;
           promptMessageId?: string;
           prompt?: string;
+          regenerate?: boolean;
         }) => {
           if (method === "generateText") {
             await agent.generateText(ctx, { threadId }, args);
@@ -771,7 +772,11 @@ describe("a plain generation at an answered prompt", () => {
           promptMessageId: messageId,
           model: answer(call("look", { q: "planets" }), "Mars"),
         });
-        await generate({ promptMessageId: messageId, model: again });
+        await generate({
+          promptMessageId: messageId,
+          model: again,
+          regenerate: true,
+        });
         await generate({ prompt: "Another one?", model: next });
         return texts(ctx, threadId);
       });
@@ -817,7 +822,7 @@ describe("a plain generation at an answered prompt", () => {
         await agent.generateText(
           ctx,
           { threadId },
-          { promptMessageId: messageId, model },
+          { promptMessageId: messageId, model, regenerate: true },
         );
       }
       return texts(ctx, threadId);

@@ -112,6 +112,18 @@ export type AgentPrompt = {
    */
   promptMessageId?: string | undefined;
   /**
+   * Replace the reply this call saved at `promptMessageId` with a new one. By
+   * default, a call made again returns the reply it saved, without calling the
+   * model, so an action can be retried safely.
+   */
+  regenerate?: boolean;
+  /**
+   * Names this reply among several to one `promptMessageId`. By default each
+   * agent has one reply, and one more for each new `prompt` or `messages`. Pass
+   * a key when an agent replies twice and only its `instructions` differ.
+   */
+  replyKey?: string;
+  /**
    * The model to use for the LLM calls. This will override the languageModel
    * specified in the Agent config.
    */
