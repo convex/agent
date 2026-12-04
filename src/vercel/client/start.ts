@@ -8,6 +8,7 @@ import {
   type PrepareStepFunction,
   type StepResult,
   type StopCondition,
+  type ToolCallRepairFunction,
   type ToolSet,
 } from "ai";
 import type { LanguageModelV4Content } from "@ai-sdk/provider";
@@ -42,6 +43,7 @@ import { errorToString } from "./utils.js";
 import {
   GENERATION,
   modelInputsOf,
+  recordingRepairs,
   replayPlan,
   failureOf,
   stepModels,
@@ -709,6 +711,11 @@ export async function startTurnGeneration<
     Boolean(opts.rawRequestResponseHandler),
     _operation,
   );
+  const { repairToolCall, experimental_repairToolCall } = aiCallArgs as {
+    repairToolCall?: ToolCallRepairFunction<Tools>;
+    experimental_repairToolCall?: ToolCallRepairFunction<Tools>;
+  };
+  const repair = repairToolCall ?? experimental_repairToolCall;
   const aiArgs = {
     ...opts.callSettings,
     providerOptions,
@@ -726,6 +733,7 @@ export async function startTurnGeneration<
     ],
     tools,
     ...(include ? { include } : {}),
+    ...(repair ? { repairToolCall: recordingRepairs(repair, generation) } : {}),
     prepareStep,
   } as unknown as WithoutModel<T> & {
     model: AgentLanguageModel;

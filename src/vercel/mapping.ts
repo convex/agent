@@ -368,7 +368,7 @@ export type StepToolDetails = {
   tools?: ToolSet;
   /** Saved calls the step answers, such as the ones an approval continues. */
   savedCalls?: Map<string, ToolDetails>;
-  /** Each call's input as the step's model made it, which a replay returns. */
+  /** Each call's input as the AI SDK accepted it, which a replay returns. */
   modelInputs?: Map<string, { toolName: string; input: unknown }>;
 };
 

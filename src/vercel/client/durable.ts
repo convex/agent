@@ -15,7 +15,12 @@ import {
   isAbortError,
   type ToolResultOutput,
 } from "@ai-sdk/provider-utils";
-import type { LanguageModel, ModelMessage } from "ai";
+import type {
+  LanguageModel,
+  ModelMessage,
+  ToolCallRepairFunction,
+  ToolSet,
+} from "ai";
 import { RetryError } from "ai";
 import { resolveLanguageModel } from "ai/internal";
 import { ConvexError } from "convex/values";
@@ -133,7 +138,10 @@ export type GenerationState = {
   turn?: { handle: string; generation: number };
   /** The turn's step the calls starting now belong to, which records them. */
   step?: number;
-  /** The content the model has produced in the current step so far. */
+  /**
+   * The content the model has produced in the current step so far, a repaired
+   * call as its repair returned it.
+   */
   content: LanguageModelV4Content[];
   /** The current step started an `execute` tool, which a rerun runs again. */
   executed?: boolean;
@@ -204,7 +212,7 @@ function fileDataOf(data: unknown): LanguageModelV4File["data"] | undefined {
 }
 
 /**
- * Each call's input as the step's model made it, before its tool's schema ran,
+ * Each call's input as the AI SDK accepted it, before its tool's schema ran,
  * parsed as the AI SDK parses it.
  */
 export function modelInputsOf(content: LanguageModelV4Content[]) {
@@ -518,6 +526,29 @@ function recording(
     };
   };
   return wrapped;
+}
+
+/**
+ * The app's repair, keeping its repaired call in the step's content in place
+ * of the model's: a replay returns the call the AI SDK accepted, and never
+ * repairs it again.
+ */
+export function recordingRepairs<TOOLS extends ToolSet>(
+  repair: ToolCallRepairFunction<TOOLS>,
+  state: GenerationState,
+): ToolCallRepairFunction<TOOLS> {
+  return async (options) => {
+    const repaired = await repair(options);
+    if (repaired) {
+      const { toolCallId } = options.toolCall;
+      state.content = state.content.map((part) =>
+        part.type === "tool-call" && part.toolCallId === toolCallId
+          ? repaired
+          : part,
+      );
+    }
+    return repaired;
+  };
 }
 
 /**
