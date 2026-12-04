@@ -1471,6 +1471,44 @@ describe("plain streams with their pending message", () => {
       ]);
     },
   );
+  test.each([
+    ["stopped by order", "at once", api.streams.deleteStreamSync],
+    ["stopped by order", "in batches", api.streams.deleteStreamAsync],
+    ["stopped by its id", "at once", api.streams.deleteStreamSync],
+    ["timed out", "at once", api.streams.deleteStreamSync],
+  ] as const)(
+    "a plain reply whose stream %s keeps what it streamed when the stream is deleted %s before its fill runs",
+    async (end, _, deleteStream) => {
+      vi.useFakeTimers();
+      const t = initConvexTest();
+      const { threadId, reply, streamId } = await streamedReply(t, cutStep);
+      if (end === "stopped by order") {
+        await t.mutation(api.streams.abortByOrder, {
+          threadId,
+          order: reply.order,
+          reason: "Stopped",
+        });
+      } else if (end === "stopped by its id") {
+        await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+      } else {
+        await t.mutation(internal.streams.timeoutStream, { streamId });
+      }
+      await t.mutation(deleteStream, { streamId });
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      const [row] = await t.query(api.messages.getMessagesByIds, {
+        messageIds: [reply._id as Id<"messages">],
+      });
+      const stream = await t.run((ctx) =>
+        ctx.db.get("streamingMessages", streamId),
+      );
+      expect([row?.status, row?.error, row?.text, stream]).toEqual([
+        "failed",
+        end === "timed out" ? "Stream timed out" : "Stopped",
+        "Theirs.",
+        null,
+      ]);
+    },
+  );
   test.each(["an orphan's ending", "its own writer"] as const)(
     "a reply filled by %s keeps no vector it had before, as none is orphaned",
     async (by) => {

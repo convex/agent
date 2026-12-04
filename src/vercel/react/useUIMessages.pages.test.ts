@@ -73,9 +73,7 @@ const queries = {
   uiSuccessOnly: makeFunctionReference<"query">(
     "chat:listUIMessagesSuccessOnly",
   ),
-  uiAllStreams: makeFunctionReference<"query">(
-    "chat:listUIMessagesAllStreams",
-  ),
+  uiAllStreams: makeFunctionReference<"query">("chat:listUIMessagesAllStreams"),
 };
 type Shape = keyof typeof queries;
 
@@ -360,13 +358,18 @@ async function startReply(parts: unknown[]) {
       parts: [{ type: "start" }, { type: "start-step" }, ...parts],
     }),
   );
-  const stop = () =>
+  const stop = (by: "order" | "streamId" = "order") =>
     client.t.run((ctx) =>
-      ctx.runMutation(components.agent.streams.abortByOrder, {
-        threadId,
-        order: pending.order,
-        reason: "Stopped",
-      }),
+      by === "order"
+        ? ctx.runMutation(components.agent.streams.abortByOrder, {
+            threadId,
+            order: pending.order,
+            reason: "Stopped",
+          })
+        : ctx.runMutation(components.agent.streams.abort, {
+            streamId,
+            reason: "Stopped",
+          }),
     );
   return { promptDoc, pending, streamId, stop };
 }
@@ -387,23 +390,26 @@ const callingWeather = [
 ];
 
 describe("useUIMessages when a stream ends", () => {
-  test("a stop while a tool runs keeps what the reply streamed", async () => {
-    const { stop } = await startReply(callingWeather);
-    const ui = renderUIMessages("ui", 10);
-    await ui.sync();
-    await stop();
-    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
-    await client.t.finishInProgressScheduledFunctions();
-    await ui.sync();
-    expect(ui.messages()).toEqual([
-      prompt,
-      {
-        role: "assistant",
-        status: "failed",
-        parts: ["checking", 'tool-weather {"city":"NYC"} -> undefined'],
-      },
-    ]);
-  });
+  test.each(["order", "streamId"] as const)(
+    "a stop by %s while a tool runs keeps what the reply streamed",
+    async (by) => {
+      const { stop } = await startReply(callingWeather);
+      const ui = renderUIMessages("ui", 10);
+      await ui.sync();
+      await stop(by);
+      await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+      await client.t.finishInProgressScheduledFunctions();
+      await ui.sync();
+      expect(ui.messages()).toEqual([
+        prompt,
+        {
+          role: "assistant",
+          status: "failed",
+          parts: ["checking", 'tool-weather {"city":"NYC"} -> undefined'],
+        },
+      ]);
+    },
+  );
 
   test("a stream stopped with no further delta stops showing as streaming", async () => {
     const { stop } = await startReply(checking);
