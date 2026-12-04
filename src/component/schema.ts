@@ -117,11 +117,13 @@ export const schema = defineSchema({
 
   // Saves made with an idempotencyKey. Its own table, so a message saved without
   // one writes nothing more, and upgrading builds no index over messages.
+  // Scoped by user too: another user's save in a shared thread is its own.
   savedKeys: defineTable({
     threadId: v.id("threads"),
+    userId: v.optional(v.string()),
     key: v.string(),
     messageIds: v.array(v.id("messages")),
-  }).index("threadId_key", ["threadId", "key"]),
+  }).index("threadId_userId_key", ["threadId", "userId", "key"]),
 
   // The last order handed out in a thread. Kept off the thread document so
   // that a new turn doesn't re-run every query reading the thread.

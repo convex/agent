@@ -119,3 +119,21 @@ test("saveMessage without an Agent takes the key too, and a deleted message is s
   expect(await save()).toMatchObject({ repeated: true });
   expect(await s.rows()).toEqual(["user"]);
 });
+
+test("another user in the thread with the same key saves its own message", async () => {
+  const s = await setup();
+  const save = (userId: string) =>
+    s.t.mutation((ctx) =>
+      saveMessage(ctx, component, {
+        threadId: s.threadId,
+        userId,
+        prompt: `Hello from ${userId}`,
+        idempotencyKey: "1",
+      }),
+    );
+  const a = await save("a");
+  const b = await save("b");
+  expect(b).toMatchObject({ repeated: false, message: { userId: "b" } });
+  expect(b.messageId).not.toBe(a.messageId);
+  expect(await save("b")).toMatchObject({ messageId: b.messageId });
+});

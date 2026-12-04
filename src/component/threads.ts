@@ -316,7 +316,7 @@ async function deleteKeysOfThread(
     budget,
     ctx.db
       .query("savedKeys")
-      .withIndex("threadId_key", (q) => q.eq("threadId", args.threadId)),
+      .withIndex("threadId_userId_key", (q) => q.eq("threadId", args.threadId)),
   );
   await Promise.all(
     keys.page.map((key) => ctx.db.delete("savedKeys", key._id)),

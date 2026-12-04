@@ -77,8 +77,8 @@ export type SaveMessagesArgs = {
   order?: MessageOrder;
   /**
    * Identifies this save, like a webhook's event ID. Saving again in the thread
-   * with the same key adds nothing and starts no reply: it returns the messages
-   * saved the first time, with `repeated: true`.
+   * for the same user with the same key adds nothing and starts no reply: it
+   * returns the messages saved the first time, with `repeated: true`.
    */
   idempotencyKey?: string;
   /**
@@ -192,8 +192,8 @@ export type SaveMessageArgs = {
   order?: MessageOrder;
   /**
    * Identifies this save, like a webhook's event ID. Saving again in the thread
-   * with the same key adds nothing and starts no reply: it returns the messages
-   * saved the first time, with `repeated: true`.
+   * for the same user with the same key adds nothing and starts no reply: it
+   * returns the messages saved the first time, with `repeated: true`.
    */
   idempotencyKey?: string;
   /**
