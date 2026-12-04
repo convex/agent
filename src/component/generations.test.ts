@@ -2087,3 +2087,26 @@ test("a save by the turn's generation that names no step is refused, even with n
   );
   expect(saved).toBe(REFUSED);
 });
+
+test("a job whose generation failed retryably and whose next generation is still open when it returns leaves its turn failed: a retry runs it again", async () => {
+  const s = await sent();
+  jobs.push(async (ctx, ids) => {
+    await begin(ctx, ids);
+    await fail(ctx, ids, "retryable");
+    await begin(ctx, ids);
+  });
+  await s.drain();
+  expect(await s.retry()).toBe(true);
+});
+
+test("a final failure stays its attempt's answer through a later generation of it: once its job crashed, a retry runs nothing", async () => {
+  const s = await sent();
+  jobs.push(async (ctx, ids) => {
+    await begin(ctx, ids);
+    await fail(ctx, ids, "final");
+    await begin(ctx, ids);
+    return "crash";
+  });
+  await s.drain();
+  expect(await s.retry()).toBe(false);
+});
