@@ -530,6 +530,45 @@ test("a continuation whose claim fails leaves the approved call to the next one,
   expect(outputs(await results())).toEqual(placedBook);
 });
 
+test("agent.start with its own prepareStep, whose claim fails, fails its generation as a failed step save does: the next continuation runs the call", async () => {
+  const { t, threadId, continueAt, messageId, results } = await approved();
+  const returned = await t.action(async (ctx) => {
+    const runMutation = (async (ref: never, args: object) => {
+      if ("approvalId" in args && "toolCallId" in args)
+        throw new Error("Claim failed.");
+      return ctx.runMutation(ref, args as never);
+    }) as typeof ctx.runMutation;
+    const { args, save } = await agent.start(
+      { ...ctx, runMutation },
+      { promptMessageId: messageId, model: textModel("Done.") },
+      { threadId },
+    );
+    const r = await generateText({
+      ...args,
+      prepareStep: async () => undefined,
+      onStepEnd: (step) => save({ step }),
+    });
+    return r.text;
+  });
+  const unsaved = (
+    await t.query((ctx) =>
+      ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+        threadId,
+        order: "asc",
+      }),
+    )
+  ).page
+    .filter((m) => m.status !== "success")
+    .map((m) => [m.status, m.error]);
+  await continueAt(messageId);
+  expect({ returned, unsaved, placed }).toEqual({
+    returned: "Done.",
+    unsaved: [["failed", expect.stringContaining("Claim failed.")]],
+    placed: ["book"],
+  });
+  expect(outputs(await results())).toEqual(placedBook);
+});
+
 test("an approved call whose toModelOutput throws after it ran keeps no error as its result: the retry doesn't run it again", async () => {
   const { continueAt, messageId, results, settled } = await approved(
     ["book"],
