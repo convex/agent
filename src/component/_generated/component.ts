@@ -136,6 +136,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     generations: {
+      holdCrash: FunctionReference<
+        "mutation",
+        "internal",
+        { step?: number; threadId: string; turn: string },
+        null,
+        Name
+      >;
       returned: FunctionReference<
         "mutation",
         "internal",

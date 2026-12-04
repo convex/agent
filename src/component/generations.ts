@@ -1,7 +1,9 @@
 import { v, type Infer, type ObjectType } from "convex/values";
 import type { FunctionHandle } from "convex/server";
+import { internal } from "./_generated/api.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
+  internalMutation,
   mutation,
   type MutationCtx,
   type QueryCtx,
@@ -45,6 +47,9 @@ const RESTARTING = "Restarting";
 const MAX_RETRIES = 4;
 // The delay before each automatic run again: one run per delay.
 const RETRY_DELAYS_MS = [2_000, 10_000];
+// How often checkJob looks for a job that crashed.
+const CHECK_INTERVAL_MS = 60_000;
+const CRASHED = "Crashed";
 
 type Args = ObjectType<typeof addMessagesArgs>;
 type Turn = Doc<"turns">;
@@ -163,7 +168,8 @@ export async function requestStepOf(
     : undefined;
 }
 
-function schedule(
+/** Schedules an attempt's job, and the first check that it hasn't crashed. */
+async function schedule(
   ctx: MutationCtx,
   turn: Pick<Turn, "threadId" | "action" | "promptMessageId" | "userId"> & {
     anchorMessageId?: Id<"messages">;
@@ -171,9 +177,9 @@ function schedule(
   turnId: Id<"turns">,
   attempt: number,
   delayMs = 0,
-): Promise<Id<"_scheduled_functions">> {
+): Promise<Turn["job"]> {
   // The app's generateAction: it records its own return (returned).
-  return ctx.scheduler.runAfter(
+  const id = await ctx.scheduler.runAfter(
     delayMs,
     turn.action as FunctionHandle<"action">,
     {
@@ -183,7 +189,66 @@ function schedule(
       userId: turn.userId,
     },
   );
+  const checkId = await ctx.scheduler.runAfter(
+    delayMs + CHECK_INTERVAL_MS,
+    internal.generations.checkJob,
+    { turnId, attempt },
+  );
+  return { id, checkId };
 }
+
+/**
+ * Ends the turn of a job that crashed, which never called `returned`, or runs
+ * it again. `returned` cancels this check, so it runs only for a job that
+ * crashed or took over a minute. A job still running is checked again later.
+ */
+export const checkJob = internalMutation({
+  args: { turnId: v.id("turns"), attempt: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { turnId, attempt }): Promise<null> => {
+    const turn = await ctx.db.get("turns", turnId);
+    if (turn?.status !== "live" || turn.attempt !== attempt) return null;
+    const job = await ctx.db.system.get("_scheduled_functions", turn.job.id!);
+    const kind = job?.state.kind;
+    if (kind === "pending" || kind === "inProgress") {
+      const checkId = await ctx.scheduler.runAfter(
+        CHECK_INTERVAL_MS,
+        internal.generations.checkJob,
+        { turnId, attempt },
+      );
+      await ctx.db.patch("turns", turnId, { job: { ...turn.job, checkId } });
+    } else if (kind === "failed") {
+      const { manual } = turn.job;
+      const held =
+        manual === "job" || (manual !== undefined && manual === turn.openStep);
+      await jobOver(ctx, turn, held ? "retryable" : "transient", CRASHED);
+    }
+    return null;
+  },
+});
+
+/**
+ * Leaves a crash of the turn's job to retryGeneration. The job calls this as it
+ * starts if it set `retryFailures: false`, and otherwise before a step runs an
+ * `execute` tool.
+ */
+export const holdCrash = mutation({
+  args: {
+    threadId: v.id("threads"),
+    turn: v.string(),
+    step: v.optional(v.number()),
+  },
+  returns: v.null(),
+  handler: async (ctx, args): Promise<null> => {
+    const turn = await turnOf(ctx, args.turn, args.threadId);
+    if (turn?.status === "live" && turn.job.manual !== "job") {
+      await ctx.db.patch("turns", turn._id, {
+        job: { ...turn.job, manual: args.step ?? "job" },
+      });
+    }
+    return null;
+  },
+});
 
 /**
  * Ends a row. A stop never reads the deltas of a stream its writer may still
@@ -269,27 +334,38 @@ export const returned = mutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     const turn = await turnOf(ctx, args.turn, args.threadId);
+    await cancelQueued(ctx, turn?.job.checkId);
     if (!turn || turn.status === "ended" || turn.status === "waiting") {
       if (turn?.status === "ended") await writerEnded(ctx, turn);
       return null;
     }
     const job =
       args.failure ?? (args.error === undefined ? undefined : "retryable");
-    const kinds = [turn.job.failure?.kind, job].filter((k) => k !== undefined);
-    const delayMs =
-      turn.job.generation === undefined &&
-      kinds.length > 0 &&
-      kinds.every((k) => k === "transient")
-        ? RETRY_DELAYS_MS[turn.retries]
-        : undefined;
-    if (delayMs === undefined) {
+    // A generation still open when the job returned may still be writing.
+    if (turn.job.generation !== undefined) {
       await endReturned(ctx, turn, args.error);
-      return null;
+    } else {
+      await jobOver(ctx, turn, job, args.error);
     }
-    await runAgain(ctx, turn, delayMs);
     return null;
   },
 });
+
+/** Runs a returned or crashed job again if all its failures allow it. */
+async function jobOver(
+  ctx: MutationCtx,
+  turn: Turn,
+  job: Failure["kind"] | undefined,
+  error: string | undefined,
+) {
+  const kinds = [turn.job.failure?.kind, job].filter((k) => k !== undefined);
+  const delayMs =
+    kinds.length > 0 && kinds.every((k) => k === "transient")
+      ? RETRY_DELAYS_MS[turn.retries]
+      : undefined;
+  if (delayMs === undefined) await endReturned(ctx, turn, error);
+  else await runAgain(ctx, turn, delayMs);
+}
 
 /**
  * The one way a turn's job runs again, as its next attempt, which counts:
@@ -749,8 +825,8 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
     openStep: 0,
     firstStep: 0,
   });
-  const id = await schedule(ctx, turn, turnId, 1);
-  await ctx.db.patch("turns", turnId, { job: { id } });
+  const job = await schedule(ctx, turn, turnId, 1);
+  await ctx.db.patch("turns", turnId, { job });
   await writeMessage(ctx, prompt, { turnPrompt: true, answer: turnId });
   return saved;
 }
@@ -831,6 +907,7 @@ export async function retry(
     // A job waiting out its delay is cancelled, and runs again at once.
     if (kind === "pending" && job!.scheduledTime > Date.now()) {
       await ctx.scheduler.cancel(job!._id);
+      await cancelQueued(ctx, turn.job.checkId);
     } else if (kind === "pending" || kind === "inProgress") return true;
     // A final failure is the turn's answer, whether or not its job returned.
     if (kind === "success" || turn.job.failure?.kind === "final") {
@@ -846,7 +923,7 @@ export async function retry(
     return false;
   }
   if (turn.retries >= MAX_RETRIES) {
-    await endTurn(ctx, turn, "exhausted", turn.outcome?.reason ?? "Crashed", {
+    await endTurn(ctx, turn, "exhausted", turn.outcome?.reason ?? CRASHED, {
       hook: args.onSaveMessages,
     });
     return false;
@@ -863,14 +940,14 @@ async function nextAttempt(
   delayMs = 0,
 ) {
   const attempt = turn.attempt + 1;
-  const id = await schedule(
+  const job = await schedule(
     ctx,
     { ...turn, ...patch },
     turn._id,
     attempt,
     delayMs,
   );
-  await ctx.db.patch("turns", turn._id, { ...patch, attempt, job: { id } });
+  await ctx.db.patch("turns", turn._id, { ...patch, attempt, job });
 }
 
 /**

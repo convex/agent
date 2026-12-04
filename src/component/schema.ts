@@ -222,6 +222,11 @@ export const schema = defineSchema({
       // generations failed other than transiently, a later transient failure
       // is retryable.
       failure: v.optional(v.object({ kind: vFailureKind, reason: v.string() })),
+      // The scheduled checkJob, which looks for a crash of this job.
+      checkId: v.optional(v.id("_scheduled_functions")),
+      // A crash waits for retryGeneration: the job set retryFailures: false, or
+      // called an execute tool in this step, which would run again.
+      manual: v.optional(v.union(v.literal("job"), v.number())),
     }),
     generations: v.number(),
     // Step numbers only go up. A step is open from its allocation until a

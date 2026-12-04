@@ -40,6 +40,7 @@ import { approvalClaims } from "./approvalClaims.js";
 import { errorToString } from "./utils.js";
 import {
   GENERATION,
+  MUTATION,
   replayPlan,
   failureOf,
   stepModels,
@@ -605,6 +606,31 @@ export async function startTurnGeneration<
       : undefined;
   const wrapped = wrapTools(toolCtx, generation, args.tools);
   const tools = (claims ? claims.tools(wrapped) : wrapped) as Tools;
+  if (turn) {
+    const runsExecute = (tool: ToolSet[string] | undefined) =>
+      !!tool?.execute && !(MUTATION in tool);
+    // repairToolCall may send a call to another tool.
+    const repairs =
+      "repairToolCall" in args || "experimental_repairToolCall" in args;
+    let heldStep: number | undefined;
+    generation.beforeCalls = async (calls) => {
+      const { step, known } = generation;
+      const reruns = calls
+        .filter((call) => !known.has(call.toolCallId))
+        .some((call) =>
+          repairs
+            ? Object.values(wrapped).some(runsExecute)
+            : runsExecute(wrapped[call.toolName]),
+        );
+      if (!reruns || step === undefined || heldStep === step) return;
+      heldStep = step;
+      await ctx.runMutation(component.generations.holdCrash, {
+        threadId: threadId!,
+        turn: turn.handle,
+        step,
+      });
+    };
+  }
   type PrepareStepArgs = Parameters<
     PrepareStepFunction<Tools, RUNTIME_CONTEXT>
   >[0];

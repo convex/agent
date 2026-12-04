@@ -75,13 +75,13 @@ that crashed.
 
 A turn whose generation failed, such as a model stream that broke partway, or
 whose job threw before its generation began, runs again by itself after 2
-seconds, then after 10. A reply it left shows as failed until then. These are
-left to `retryGeneration` instead:
+seconds, then after 10. So does one whose job crashed, which is noticed within a
+minute. A reply it left shows as failed until then. These are left to
+`retryGeneration` instead:
 
 - a `ConvexError`, such as a rate limit's or a spending limit's
 - a step cut off after one of its `execute` tools started, which a retry runs
   again
-- a job that crashed without recording its return
 
 The delays count every time the turn ran again, `retryGeneration`'s included: a
 first failure waits 2 seconds, one after the turn ran again once waits 10, and
@@ -173,8 +173,7 @@ const placeOrder = createTool({
 ```
 
 A durable job runs without the caller's `ctx.auth`, and so do its tools'
-mutations: pass the turn's `userId` to the mutation in `mutationArgs`, as
-above.
+mutations: pass the turn's `userId` to the mutation in `mutationArgs`, as above.
 
 A retry whose deploy changed the tool's mutation gets the result the first one
 recorded: the call's effect already ran.

@@ -158,6 +158,7 @@ async function sent(name = "respond") {
     chat.saveMessage(ctx, { threadId, prompt: "Go.", generate: job(name) }),
   );
   return {
+    t,
     /** Runs what is due now, and nothing that waits for a delay. */
     now: () => t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1)),
     /** Runs everything, however far in the future. */
@@ -348,5 +349,106 @@ test("a timeout runs again by itself, even after a step that ran an execute tool
       ["success", undefined],
       ["success", "Found."],
     ],
+  });
+});
+
+/** Until restored, jobs die without reporting anything, as in a crash. */
+function crashing() {
+  const real = chat.component;
+  const without = <T extends object>(module: T, name: string) =>
+    new Proxy(module, {
+      get: (target, key) =>
+        (target as Record<string | symbol, unknown>)[
+          key === name ? "missing" : key
+        ],
+    });
+  const generations = without(real.generations, "returned");
+  const messages = without(real.messages, "finalizeGeneration");
+  chat.component = new Proxy(real, {
+    get: (target, key) =>
+      key === "generations"
+        ? generations
+        : key === "messages"
+          ? messages
+          : (target as Record<string | symbol, unknown>)[key],
+  });
+  return () => (chat.component = real);
+}
+
+test("a job that crashed without recording its return runs again", async () => {
+  const s = await sent();
+  steps.push(new Error("socket hang up"), answer("Hello."));
+  const restore = crashing();
+  await s.now();
+  restore();
+  const before = modelCalls;
+  await s.drain();
+  expect({ before, modelCalls, replies: await s.replies() }).toEqual({
+    before: 1,
+    modelCalls: 2,
+    replies: [["success", "Hello."]],
+  });
+});
+
+test("a job that crashed after a mutation tool ran runs again, the mutation once", async () => {
+  const s = await sent();
+  steps.push(
+    call("place", { item: "book" }),
+    new Error("socket hang up"),
+    answer("Placed."),
+  );
+  const restore = crashing();
+  await s.now();
+  restore();
+  await s.drain();
+  expect({
+    orders: (await s.orders()).length,
+    last: (await s.replies()).at(-1),
+  }).toEqual({ orders: 1, last: ["success", "Placed."] });
+});
+
+test.each(["an execute tool ran in its step", "it set retryFailures: false"])(
+  "a crash ends the reply failed and waits for retryGeneration when %s",
+  async (why) => {
+    const manual = why.startsWith("it set");
+    const s = await sent(manual ? "manual" : "respond");
+    cutAfterLookup = !manual;
+    steps.push(manual ? new Error("cut") : call("lookup"));
+    const restore = crashing();
+    await s.now();
+    restore();
+    const ran = lookups;
+    steps.push(answer("Found."));
+    await s.drain();
+    const waiting = { lookups, last: (await s.replies()).at(-1)![0] };
+    expect(waiting).toEqual({ lookups: ran, last: "failed" });
+    steps = manual ? steps : [call("lookup"), answer("Found.")];
+    expect(await s.retry()).toBe(true);
+    await s.drain();
+    expect((await s.replies()).at(-1)).toEqual(["success", "Found."]);
+  },
+);
+
+test("a job still running after a minute is not run again", async () => {
+  const s = await sent();
+  let finish!: () => void;
+  const held = new Promise<void>((resolve) => (finish = resolve));
+  const real = chat.streamText.bind(chat);
+  const spy = vi
+    .spyOn(chat, "streamText")
+    .mockImplementation(async (...args: any[]) => {
+      await held;
+      return (real as any)(...args);
+    });
+  steps.push(answer("Hello."));
+  const started = Date.now();
+  await s.t.finishAllScheduledFunctions(() => {
+    vi.advanceTimersByTime(30_000);
+    if (Date.now() > started + 5 * 60_000) finish();
+  });
+  spy.mockRestore();
+  expect({ modelCalls, replies: await s.replies() }).toEqual({
+    modelCalls: 1,
+    replies: [["success", "Hello."]],
   });
 });
