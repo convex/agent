@@ -86,6 +86,12 @@ export type SaveMessagesArgs = {
    */
   order?: MessageOrder;
   /**
+   * Identifies this save, like a webhook's event ID. Saving again in the thread
+   * for the same user with the same key adds nothing and starts no reply: it
+   * returns the messages saved the first time, with `repeated: true`.
+   */
+  idempotencyKey?: string;
+  /**
    * The message that these messages are in response to. They will be
    * the same "order" as this message, at increasing stepOrder(s).
    */
@@ -129,9 +135,9 @@ export async function saveMessages(
     /** A handle to the Agent's `onSaveMessages`. */
     onSaveMessages?: string;
   },
-): Promise<{ messages: MessageDoc[] }> {
-  const { messages } = await addMessages(ctx, component, args);
-  return { messages };
+): Promise<{ messages: MessageDoc[]; repeated: boolean }> {
+  const { messages, repeated } = await addMessages(ctx, component, args);
+  return { messages, repeated: !!repeated };
 }
 
 // Not exported from the package: a save that can also start a stream, with
@@ -178,6 +184,7 @@ export async function addMessages(
         agentName: args.agentName,
         promptMessageId: args.promptMessageId,
         order: args.order,
+        idempotencyKey: args.idempotencyKey,
         pendingMessageId: args.pendingMessageId,
         embeddings,
         messages,

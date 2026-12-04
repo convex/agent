@@ -277,7 +277,8 @@ export async function deleteThreadStep(
     messages.isDone && (await deleteClaimsOfThread(ctx, args, budget));
   const turnsDone =
     claimsDone && (await deleteTurnsOf(ctx, args.threadId, budget));
-  const streams = turnsDone
+  const keysDone = turnsDone && (await deleteKeysOfThread(ctx, args, budget));
+  const streams = keysDone
     ? await deleteStreamsPageForThreadId(
         ctx,
         args,
@@ -304,6 +305,23 @@ export async function deleteThreadStep(
       onSaveMessages: args.onSaveMessages,
     },
   };
+}
+
+async function deleteKeysOfThread(
+  ctx: MutationCtx,
+  args: DeleteThreadArgs,
+  budget: DeleteBudget,
+): Promise<boolean> {
+  const keys = await readWithin(
+    budget,
+    ctx.db
+      .query("savedKeys")
+      .withIndex("threadId_userId_key", (q) => q.eq("threadId", args.threadId)),
+  );
+  await Promise.all(
+    keys.page.map((key) => ctx.db.delete("savedKeys", key._id)),
+  );
+  return keys.isDone;
 }
 
 async function deleteClaimsOfThread(

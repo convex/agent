@@ -2591,6 +2591,30 @@ describe("abandoning a save whose prompt was deleted (issue #300)", () => {
     expect(saved.messages).toEqual([]);
   });
 
+  test("a keyed save abandoned with its thread keeps no key", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, { userId: "u" });
+    const threadId = thread._id as Id<"threads">;
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "hello" } }],
+    });
+    await t.action(api.threads.deleteAllForThreadIdSync, { threadId });
+
+    const saved = await t.mutation(api.messages.addMessages, {
+      threadId,
+      userId: "u",
+      promptMessageId: messages[0]._id as Id<"messages">,
+      abandonIfPromptMissing: true,
+      idempotencyKey: "evt1",
+      messages: [{ message: { role: "assistant", content: "answer" } }],
+    });
+    expect(saved.messages).toEqual([]);
+    expect(await t.run((ctx) => ctx.db.query("savedKeys").collect())).toEqual(
+      [],
+    );
+  });
+
   test("still throws for a caller that did not opt in", async () => {
     const t = initConvexTest();
     const thread = await t.mutation(api.threads.createThread, { userId: "u" });

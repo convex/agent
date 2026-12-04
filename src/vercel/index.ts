@@ -1059,7 +1059,7 @@ export class Agent<
       generate?: GenerateAction;
     },
   ) {
-    const { messages } = await this.saveMessages(ctx, {
+    const { messages, repeated } = await this.saveMessages(ctx, {
       generate: args.generate,
       threadId: args.threadId,
       userId: args.userId,
@@ -1074,10 +1074,11 @@ export class Agent<
       skipEmbeddings: args.skipEmbeddings,
       promptMessageId: args.promptMessageId,
       order: args.order,
+      idempotencyKey: args.idempotencyKey,
       pendingMessageId: args.pendingMessageId,
     });
     const message = messages.at(-1)!;
-    return { messageId: message._id, message };
+    return { messageId: message._id, message, repeated };
   }
 
   /**
@@ -1123,7 +1124,7 @@ export class Agent<
        */
       generate?: GenerateAction;
     },
-  ): Promise<{ messages: MessageDoc[] }> {
+  ): Promise<{ messages: MessageDoc[]; repeated: boolean }> {
     let embeddings: { vectors: (number[] | null)[]; model: string } | undefined;
     const { skipEmbeddings, generate, ...rest } = args;
     if (args.embeddings) {
@@ -1144,6 +1145,24 @@ export class Agent<
             "You can explicitly generate them asynchronously by using the scheduler to run an action later that calls `agent.generateAndSaveEmbeddings`.",
         );
       } else {
+        // A repeat returns before it embeds: the save would discard them. A
+        // keyed save of no messages, or a fill, goes on to the save, which
+        // refuses it or checks its pending message.
+        if (
+          args.idempotencyKey !== undefined &&
+          args.messages.length > 0 &&
+          args.pendingMessageId === undefined
+        ) {
+          const saved = await ctx.runQuery(
+            this.component.messages.getSavedMessages,
+            {
+              threadId: args.threadId,
+              userId: args.userId ?? undefined,
+              idempotencyKey: args.idempotencyKey,
+            },
+          );
+          if (saved) return { messages: saved, repeated: true };
+        }
         embeddings = await this.generateEmbeddings(
           ctx,
           { userId: args.userId ?? undefined, threadId: args.threadId },
@@ -1151,13 +1170,18 @@ export class Agent<
         );
       }
     }
-    return saveAgentMessages(ctx, this.component, {
-      ...rest,
-      generate: await jobHandle(generate),
-      agentName: this.options.name,
-      embeddings,
-      onSaveMessages: await this.onSaveMessagesHandle(),
-    });
+    const { messages, repeated } = await saveAgentMessages(
+      ctx,
+      this.component,
+      {
+        ...rest,
+        generate: await jobHandle(generate),
+        agentName: this.options.name,
+        embeddings,
+        onSaveMessages: await this.onSaveMessagesHandle(),
+      },
+    );
+    return { messages, repeated: !!repeated };
   }
 
   /**
