@@ -285,3 +285,32 @@ test.each([
     });
   },
 );
+
+test("a later step's call reusing a recorded call's id doesn't get its output", async () => {
+  firstTools = { place };
+  cutAfterPlace = true;
+  const callPlace: LanguageModelV4StreamPart[] = [
+    { type: "stream-start", warnings: [] },
+    {
+      type: "tool-call",
+      toolCallId: "order",
+      toolName: "place",
+      input: JSON.stringify({ item: "tea" }),
+    },
+    finish("tool-calls"),
+  ];
+  steps = [
+    callPlace,
+    callPlace,
+    [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "Done." },
+      { type: "text-end", id: "t" },
+      finish("stop"),
+    ],
+  ];
+  await answer("research");
+  expect(orders).toHaveLength(1);
+  expect(resultsOf(prompts[2]).order).toMatchObject({ type: "error-text" });
+});
