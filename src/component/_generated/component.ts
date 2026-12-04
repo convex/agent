@@ -147,14 +147,16 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
+          approvalId?: string;
           args: any;
           content?: any;
-          generation: number;
+          generation?: number;
+          generationId?: string;
           handle: string;
-          step: number;
+          step?: number;
           threadId: string;
           toolCallId: string;
-          turn: string;
+          turn?: string;
         },
         any,
         Name
@@ -1734,6 +1736,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
+          generation?: number;
           generationId: string;
           onSaveMessages?: string;
           results: Array<{
@@ -1856,6 +1859,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             };
           }>;
           threadId: string;
+          turn?: string;
         },
         null,
         Name
@@ -1865,12 +1869,15 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           approvalId: string;
+          generation?: number;
           generationId: string;
           messageId: string;
           threadId: string;
+          tool: "execute" | "mutation";
           toolCallId: string;
+          turn?: string;
         },
-        | { kind: "run" }
+        | { keyed: boolean; kind: "run" }
         | {
             kind: "result";
             part: {
@@ -2778,6 +2785,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         { embedding?: Array<number>; embeddingModel?: string; text?: string },
         Name
       >;
+      getRequestMessageId: FunctionReference<
+        "query",
+        "internal",
+        { messageId: string; threadId: string },
+        string | null,
+        Name
+      >;
       listMessagesByThreadId: FunctionReference<
         "query",
         "internal",
@@ -3579,6 +3593,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             approved: boolean;
             reason?: string;
           }>;
+          generate?: string;
           onSaveMessages?: string;
           outputs?: Array<{
             output:

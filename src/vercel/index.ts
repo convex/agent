@@ -1360,9 +1360,11 @@ export class Agent<
   /**
    * Approve a tool call that requires human approval.
    * Saves a `tool-approval-response` message to the thread.
-   * After calling this, call `agent.streamText` or `agent.generateText`
+   * Without `generate`, call `agent.streamText` or `agent.generateText`
    * with `promptMessageId` set to the returned `messageId` to continue
    * generation — the AI SDK will automatically execute the approved tool.
+   * With `generate`, the generation continues on its own: don't also
+   * continue it.
    *
    * The approval response is attached to the same generation order as the
    * original approval request, preserving tool_call/tool_result adjacency in
@@ -1372,11 +1374,19 @@ export class Agent<
    * @param args.threadId The thread containing the tool call.
    * @param args.approvalId The approval ID from the tool-approval-request part.
    * @param args.reason Optional reason for approval.
+   * @param args.generate Continues durably with this job once every decision
+   * of the step is in: a waiting turn continues, and a plain generation's
+   * step starts a turn at its last decision, so pass it with that one.
    * @returns The messageId of the saved approval response message.
    */
   async approveToolCall(
     ctx: MutationCtx,
-    args: { threadId: string; approvalId: string; reason?: string },
+    args: {
+      threadId: string;
+      approvalId: string;
+      reason?: string;
+      generate?: GenerateAction;
+    },
   ): Promise<{ messageId: string }> {
     return this.respondToToolCallApproval(ctx, { ...args, approved: true });
   }
@@ -1384,20 +1394,30 @@ export class Agent<
   /**
    * Deny a tool call that requires human approval.
    * Saves a `tool-approval-response` message to the thread.
-   * After calling this, call `agent.streamText` or `agent.generateText`
+   * Without `generate`, call `agent.streamText` or `agent.generateText`
    * with `promptMessageId` set to the returned `messageId` to continue
    * generation — the AI SDK will automatically create an `execution-denied`
    * result and let the model respond accordingly.
+   * With `generate`, the generation continues on its own: don't also
+   * continue it.
    *
    * @param ctx A ctx object from a mutation.
    * @param args.threadId The thread containing the tool call.
    * @param args.approvalId The approval ID from the tool-approval-request part.
    * @param args.reason Optional reason for denial.
+   * @param args.generate Continues durably with this job once every decision
+   * of the step is in: a waiting turn continues, and a plain generation's
+   * step starts a turn at its last decision, so pass it with that one.
    * @returns The messageId of the saved denial response message.
    */
   async denyToolCall(
     ctx: MutationCtx,
-    args: { threadId: string; approvalId: string; reason?: string },
+    args: {
+      threadId: string;
+      approvalId: string;
+      reason?: string;
+      generate?: GenerateAction;
+    },
   ): Promise<{ messageId: string }> {
     return this.respondToToolCallApproval(ctx, { ...args, approved: false });
   }
@@ -1406,29 +1426,41 @@ export class Agent<
     ctx: MutationCtx,
     {
       threadId,
+      generate,
       ...decision
     }: {
       threadId: string;
       approvalId: string;
       approved: boolean;
       reason?: string;
+      generate?: GenerateAction;
     },
   ): Promise<{ messageId: string }> {
     return this.respondToToolCallApprovals(ctx, {
       threadId,
       decisions: [decision],
+      generate,
     });
   }
 
   /**
    * Save approval decisions from one assistant request message atomically.
-   * Continue generation explicitly with the returned messageId.
+   * Without `generate`, continue generation explicitly with the returned
+   * messageId.
    */
   async respondToToolCallApprovals(
     ctx: MutationCtx,
     args: {
       threadId: string;
       decisions: ToolCallApprovalDecision[];
+      /**
+       * Continues durably once every decision the step asked for is in,
+       * scheduling this action in the same transaction. A waiting turn
+       * continues if any one decision of its step carried it; a plain
+       * generation's step starts a turn at its last decision, so pass it
+       * with that one.
+       */
+      generate?: GenerateAction;
     },
   ): Promise<{ messageId: string }> {
     return ctx.runMutation(this.component.messages.respondToToolCallApprovals, {
@@ -1436,6 +1468,7 @@ export class Agent<
       agentName: this.options.name,
       decisions: args.decisions,
       onSaveMessages: await this.onSaveMessagesHandle(),
+      generate: await jobHandle(args.generate),
     });
   }
 
@@ -1444,7 +1477,8 @@ export class Agent<
    * Saves a `tool-result` message on the call's generation order, so it stays
    * next to its call even if newer thread messages exist. Once every client
    * call in the step has an output, continue generation with
-   * `promptMessageId` set to the returned `messageId`. Continuing earlier
+   * `promptMessageId` set to the returned `messageId`, or pass `generate` with
+   * the last output instead of continuing it yourself. Continuing earlier
    * leaves the calls without outputs out of the step, and rejects their
    * outputs afterwards.
    *
@@ -1471,12 +1505,15 @@ export class Agent<
       tool,
       toolCallId,
       tools,
+      generate,
       ...result
     }: {
       threadId: string;
       tool: string;
       toolCallId: string;
       tools?: ToolSet;
+      /** Starts a durable turn at this output: this action is its job. */
+      generate?: GenerateAction;
     } & (
       | { state?: "output-available"; output: unknown; errorText?: never }
       | { state: "output-error"; errorText: string; output?: never }
@@ -1512,6 +1549,7 @@ export class Agent<
         },
       ],
       onSaveMessages: await this.onSaveMessagesHandle(),
+      generate: await jobHandle(generate),
     });
   }
 

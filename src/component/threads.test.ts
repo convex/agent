@@ -432,6 +432,7 @@ describe("threads", () => {
         job: {},
         generations: 0,
         nextStep: 0,
+        firstStep: 0,
       });
       for (let i = 0; i < 30; i++) {
         await ctx.db.insert("records", {
@@ -455,7 +456,7 @@ describe("threads", () => {
     const first = await left();
     await t.finishAllScheduledFunctions(vi.runAllTimers);
     expect({ first, last: await left() }).toEqual({
-      first: { records: 21, turns: 1 },
+      first: { records: 22, turns: 1 },
       last: { records: 0, turns: 0 },
     });
     vi.useRealTimers();
@@ -482,6 +483,7 @@ describe("threads", () => {
         job: {},
         generations: 0,
         nextStep: 0,
+        firstStep: 0,
       });
       for (const n of [0, 1]) {
         await ctx.db.insert("records", {
@@ -544,6 +546,7 @@ describe("threads", () => {
         job: {},
         generations: 0,
         nextStep: 0,
+        firstStep: 0,
       }),
     );
     const output = "x".repeat(800_000);

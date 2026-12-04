@@ -41,6 +41,7 @@ async function approvedRequest() {
   const decision = messageId as Id<"messages">;
   const claim = (generationId: string) =>
     t.mutation(api.messages.claimApproval, {
+      tool: "execute",
       threadId,
       approvalId: "a0",
       toolCallId: "c0",
@@ -77,7 +78,7 @@ async function approvedRequest() {
 
 test("the claimant's result replaces a stand-in, and no other generation's result replaces a result", async () => {
   const { claim, answer, results } = await approvedRequest();
-  expect(await claim("first")).toEqual({ kind: "run" });
+  expect(await claim("first")).toEqual({ kind: "run", keyed: false });
   expect(await claim("second")).toEqual({ kind: "refused" });
   await answer("second", "not run again");
   expect(await results()).toEqual(["not run again"]);

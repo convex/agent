@@ -21,7 +21,14 @@ import type {
 import type { ProviderOptions } from "../../validators.js";
 import type { Agent } from "../index.js";
 import { createFunctionHandle } from "convex/server";
-import { GENERATION, recordable, type GenerationState } from "./durable.js";
+import {
+  APPROVED,
+  GENERATION,
+  recordable,
+  MUTATION,
+  type Approved,
+  type GenerationState,
+} from "./durable.js";
 
 const MIGRATION_URL = "node_modules/@convex-dev/agent/MIGRATION.md";
 const warnedDeprecations = new Set<string>();
@@ -434,6 +441,9 @@ export function createTool<
       : {}),
     outputSchema: def.outputSchema,
   });
+  if (mutation) {
+    (t as { [MUTATION]?: true })[MUTATION] = true;
+  }
   if (def.onInputStart) {
     const origOnInputStart = def.onInputStart;
     t.onInputStart = function (
@@ -481,7 +491,10 @@ function getCtx<Ctx extends ToolCtx>(tool: any): Ctx {
  * A mutation tool's call runs its one mutation, so the call is the mutation's
  * identity. In a turn's generation it goes through the component, which runs
  * it once per call and records its result in the same transaction. The key's
- * step is the one the call started in.
+ * step is the one the call started in, or for an approved call, the step its
+ * claim holds. A plain generation's approved call whose claim holds none runs
+ * it with the caller's ctx: the caller's identity does not reach an app
+ * mutation the component calls.
  */
 async function runRecorded(
   ctx: ToolCtx,
@@ -490,16 +503,24 @@ async function runRecorded(
   args: unknown,
 ): Promise<unknown> {
   const generation = (ctx as { [GENERATION]?: GenerationState })[GENERATION];
-  const step = generation?.turn && generation.step;
-  if (step === undefined) {
-    return ctx.runMutation(ref, args as DefaultFunctionArgs);
-  }
-  const { component, threadId, turn, content } = generation!;
+  const approved = (options as { [APPROVED]?: Approved })[APPROVED];
+  const turn = generation?.turn;
+  const step = generation?.step;
+  const keyed =
+    generation &&
+    (approved ? approved.keyed || turn : turn && step !== undefined);
+  if (!keyed) return ctx.runMutation(ref, args as DefaultFunctionArgs);
+  const { component, threadId, content } = generation!;
   return ctx.runMutation(component.generations.runMutation, {
     threadId,
-    turn: turn!.handle,
-    generation: turn!.generation,
-    step,
+    turn: turn?.handle,
+    generation: turn?.generation,
+    ...(approved
+      ? {
+          approvalId: approved.approvalId,
+          generationId: approved.generationId,
+        }
+      : { step }),
     handle: await createFunctionHandle(ref),
     args,
     content: recordable(content),

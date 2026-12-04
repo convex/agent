@@ -570,8 +570,9 @@ export async function startTurnGeneration<
     await settle({ error, cause: error }).catch(() => {});
     throw error;
   };
-  // A plain generation is one without a handle: nothing replays, and none of
-  // its calls are recorded.
+  // A plain generation is one without a handle: nothing replays. An approval
+  // continuation's approved calls run before its first step, recorded under
+  // their claims when the step that requested them was a turn's.
   const generation: GenerationState = {
     component,
     threadId: threadId!,
@@ -595,6 +596,7 @@ export async function startTurnGeneration<
           threadId,
           generationId,
           initialMessages: context.messages,
+          turn,
           decisions,
           savedCalls,
           onSaveMessages,
@@ -624,7 +626,7 @@ export async function startTurnGeneration<
   const prepareStep = async (step: PrepareStepArgs) => {
     const at = step.stepNumber;
     // A refused AI SDK call's approved call results are its refusal: it saves
-    // none.
+    // none, and fails here before it can take the generation's one call.
     if (claims && at === 0) {
       await claims.answer(step);
     }

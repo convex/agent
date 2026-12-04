@@ -1531,6 +1531,7 @@ async function turnIn(state: Partial<Doc<"turns">>) {
       generations: 1,
       nextStep: 1,
       openStep: 0,
+      firstStep: 0,
       ...state,
     }),
   );
