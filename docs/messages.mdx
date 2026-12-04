@@ -339,7 +339,9 @@ thread. Reports can arrive out of order, so re-read messages that still exist by
 id. A `delete` entry's message is already gone, and the report carries its
 `order`, `stepOrder` and `status`. If the Agent can't resolve the mutation, for
 example after a deploy removed it, the call fails before it saves. Writes made
-without the Agent aren't reported.
+without the Agent aren't reported. When a
+[durable turn](./durable-generations.mdx) ends, the hook also gets a call with
+`messages: []` and `ended`.
 
 ```ts
 import { Agent, vOnSaveMessagesArgs } from "@convex-dev/agent";

@@ -31,7 +31,7 @@ import {
 } from "./streams.js";
 import { vFailureKind } from "./schema.js";
 import { cancelQueued, turnOfRow, turnsAt } from "./stamps.js";
-import type { MessageDoc } from "../validators.js";
+import type { MessageDoc, OnSaveMessagesArgs } from "../validators.js";
 
 // The durable module: a turn is answered by the one generation its job hands
 // the turn's handle. Nothing here infers which generation that is.
@@ -40,6 +40,8 @@ export const REFUSED = "The turn ended or was retried";
 export const USED =
   "This turn's handle has a generation open or answered: pass it to one generation at a time";
 const UNANSWERED = "The generation returned without answering";
+const ANSWERED = "Answered";
+const UNDECIDED = "Its decisions carried no generate";
 const RESTARTING = "Restarting";
 // How many times a turn's job runs again, automatically or by a retry.
 const MAX_RETRIES = 4;
@@ -224,9 +226,8 @@ async function endTurn(
   reason: string,
   how: { stop?: boolean; hook?: string; running?: boolean } = {},
 ) {
-  const hook = how.hook ?? turn.onSaveMessages;
   // Ended first: the rows it ends report to the outcome's hook.
-  await ctx.db.patch("turns", turn._id, ended(kind, reason, hook));
+  await markEnded(ctx, turn, kind, reason, how.hook);
   // The job's own return needs no cancel. A queued job is no writer.
   const job = how.running ? null : await cancelQueued(ctx, turn.job.id);
   const stopsWriter = !!how.stop && job?.state.kind === "inProgress";
@@ -235,15 +236,34 @@ async function endTurn(
   }
 }
 
-/** A turn's ending. */
-export const ended = (
+/**
+ * A turn's ending, the one place a turn ends: its hook, the ending call's or
+ * else the turn's, hears it in the same transaction. A turn that had already
+ * ended, like a failed one a retry finds out of retries, isn't heard again.
+ */
+export async function markEnded(
+  ctx: MutationCtx,
+  turn: Turn,
   kind: NonNullable<Turn["outcome"]>["kind"],
   reason: string,
   onSaveMessages?: string,
-) => ({
-  status: "ended" as const,
-  outcome: { kind, reason, onSaveMessages },
-});
+) {
+  const hook = onSaveMessages ?? turn.onSaveMessages;
+  await ctx.db.patch("turns", turn._id, {
+    status: "ended",
+    outcome: { kind, reason, onSaveMessages: hook },
+  });
+  if (turn.status === "ended" || !hook) return;
+  await ctx.scheduler.runAfter(
+    0,
+    hook as FunctionHandle<"mutation", OnSaveMessagesArgs>,
+    {
+      threadId: turn.threadId,
+      messages: [],
+      ended: { promptMessageId: turn.promptMessageId, outcome: kind, reason },
+    },
+  );
+}
 
 /** The turn's pending rows. */
 async function rowsOf(ctx: MutationCtx, turn: Turn) {
@@ -310,17 +330,26 @@ async function runAgain(ctx: MutationCtx, turn: Turn, delayMs = 0) {
   );
 }
 
-async function endReturned(ctx: MutationCtx, turn: Turn, error?: string) {
+async function endReturned(
+  ctx: MutationCtx,
+  turn: Turn,
+  error?: string,
+  hook?: string,
+) {
   const failure = turn.job.failure;
-  const how = { running: true };
+  const how = { running: true, hook };
+  // A failure no retry may run again is out of retries.
+  const failed = turn.retries >= MAX_RETRIES ? "exhausted" : "failed";
   if (failure?.kind === "final") {
-    await endTurn(ctx, turn, "answered", failure.reason, how);
+    await endTurn(ctx, turn, "exhausted", failure.reason, how);
   } else if (error !== undefined) {
-    await endTurn(ctx, turn, "failed", error, how);
+    await endTurn(ctx, turn, failed, error, how);
   } else if (failure) {
-    await endTurn(ctx, turn, "failed", failure.reason, how);
+    await endTurn(ctx, turn, failed, failure.reason, how);
   } else {
-    await endTurn(ctx, turn, "answered", UNANSWERED, how);
+    // Its last save closed its step: it answered.
+    const reason = turn.openStep === undefined ? ANSWERED : UNANSWERED;
+    await endTurn(ctx, turn, "answered", reason, how);
   }
 }
 
@@ -400,7 +429,7 @@ const failureAfter = (prior: Failure | undefined, next: Failure): Failure =>
 
 /**
  * A turn generation's failure, reported with its handle and id: a retryable
- * one a retry may answer, a final one the turn's answer. Only the turn's
+ * one a retry may answer, a final one ends the turn. Only the turn's
  * current generation's counts, and ends its reply, and only while the turn is
  * live. A stopped turn's writer ends with it.
  */
@@ -833,9 +862,9 @@ export async function retry(
     if (kind === "pending" && job!.scheduledTime > Date.now()) {
       await ctx.scheduler.cancel(job!._id);
     } else if (kind === "pending" || kind === "inProgress") return true;
-    // A final failure is the turn's answer, whether or not its job returned.
+    // A final failure ends the turn, whether or not its job returned.
     if (kind === "success" || turn.job.failure?.kind === "final") {
-      await endReturned(ctx, turn);
+      await endReturned(ctx, turn, undefined, args.onSaveMessages);
       turn = (await ctx.db.get("turns", turn._id))!;
     }
   }
@@ -948,6 +977,7 @@ export async function endTurnsOf(
   ctx: MutationCtx,
   threadId: Id<"threads">,
   budget: DeleteBudget,
+  onSaveMessages: string | undefined,
 ) {
   for (const status of ["live", "waiting"] as const) {
     const open = await readWithin(
@@ -960,7 +990,7 @@ export async function endTurnsOf(
     );
     for (const turn of open.page) {
       await cancelQueued(ctx, turn.job.id);
-      await ctx.db.patch("turns", turn._id, ended("deleted", "Thread deleted"));
+      await markEnded(ctx, turn, "deleted", "Thread deleted", onSaveMessages);
     }
     if (!open.isDone) return false;
   }
@@ -1101,7 +1131,8 @@ export async function respond(
     return { messageId };
   }
   if (!continuation) {
-    await endTurn(ctx, turn, "answered", UNANSWERED, {
+    // The app continues it, as without durability: nothing answered it.
+    await endTurn(ctx, turn, "stopped", UNDECIDED, {
       hook: args.onSaveMessages,
     });
     return { messageId };

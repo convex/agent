@@ -37,6 +37,17 @@ export type MessageStatus = Infer<typeof vMessageStatus>;
  * messages that still exist by id for their current state, and place them by
  * `order` and `stepOrder` rather than by arrival. A `delete` entry's message
  * is gone, and the entry carries its `order`, `stepOrder` and `status`.
+ *
+ * `ended` comes once each time a durable turn ends, with `messages: []`,
+ * scheduled in the transaction that ends it. `promptMessageId` is the turn's
+ * prompt. A turn waiting on an approval hasn't ended. The outcomes:
+ * - `"answered"`: its generation finished the reply.
+ * - `"failed"`: it failed, and `retryGeneration` can run it again.
+ * - `"exhausted"`: it failed, and no retry may run it again: it is out of
+ *   retries, or its model error isn't retryable.
+ * - `"stopped"`: a stop ended it, or its decisions carried no `generate`.
+ * - `"replaced"`: a new answer to its prompt, or a later prompt, replaced it.
+ * - `"deleted"`: its prompt, its reply, or its thread was deleted.
  */
 export const vOnSaveMessagesArgs = v.object({
   threadId: v.string(),
@@ -51,6 +62,20 @@ export const vOnSaveMessagesArgs = v.object({
       order: v.number(),
       stepOrder: v.number(),
       status: vMessageStatus,
+    }),
+  ),
+  ended: v.optional(
+    v.object({
+      promptMessageId: v.string(),
+      outcome: v.union(
+        v.literal("answered"),
+        v.literal("failed"),
+        v.literal("exhausted"),
+        v.literal("stopped"),
+        v.literal("replaced"),
+        v.literal("deleted"),
+      ),
+      reason: v.string(),
     }),
   ),
 });
