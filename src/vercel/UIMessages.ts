@@ -696,21 +696,19 @@ function createAssistantUIMessage<
             typeof typedPart.output?.type === "string"
               ? typedPart.output.value
               : typedPart.output;
-          // Check for error at both the content part level (isError) and message level
-          // isError may exist on stored tool results but isn't in ToolResultPart type
+          // isError may exist on stored tool results but isn't in ToolResultPart type.
+          // A failed row's `error` says why its step ended, not how this call
+          // did, so it never marks a result as failed.
           const outputType = typedPart.output?.type;
           const hasError =
             (contentPart as { isError?: boolean }).isError ||
-            message.error ||
             outputType === "error-text" ||
             outputType === "error-json";
-          const errorText =
-            message.error ||
-            (hasError
-              ? outputType === "error-json" && typeof output !== "string"
-                ? JSON.stringify(output)
-                : String(output)
-              : undefined);
+          const errorText = hasError
+            ? outputType === "error-json" && typeof output !== "string"
+              ? JSON.stringify(output)
+              : String(output)
+            : undefined;
           const call = findToolPart(allParts, contentPart);
           const resultProviderMetadata =
             metadataOf(contentPart).providerMetadata;
