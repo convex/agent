@@ -11,6 +11,7 @@ import type {
   LanguageModelV4Prompt,
   LanguageModelV4StreamPart,
 } from "@ai-sdk/provider";
+import { convertUint8ArrayToBase64 } from "@ai-sdk/provider-utils";
 import { stepCountIs } from "ai";
 import { z } from "zod/v4";
 import componentTest from "../../test.js";
@@ -24,6 +25,7 @@ import {
 } from "../index.js";
 import type { MessageDoc } from "../../validators.js";
 import type { ActionCtx } from "./types.js";
+import { limitDocumentSize } from "./setup.test.js";
 
 const usage = {
   inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
@@ -195,6 +197,7 @@ const job = (name: string) =>
 
 beforeEach(() => {
   vi.useFakeTimers();
+  limitDocumentSize();
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(console, "warn").mockImplementation(() => {});
   steps = [];
@@ -219,6 +222,35 @@ async function sent(name = "respond") {
   await t.mutation((ctx) =>
     chat.saveMessage(ctx, { threadId, prompt: "Go.", generate: job(name) }),
   );
+  const assistantDocs = async () =>
+    (
+      (
+        await t.query((ctx) =>
+          ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+            threadId,
+            order: "asc",
+          }),
+        )
+      ).page as MessageDoc[]
+    ).filter((m) => m.message?.role === "assistant");
+  /** A storage URL's bytes, as the deployment serves them. */
+  const served = async (url: string) => {
+    const sha256 = decodeURIComponent(url.split("/api/storage/")[1] ?? "");
+    const bytes = await t.run(async (ctx) => {
+      const [file] = (await ctx.db.system.query("_storage").collect()).filter(
+        (f) => f.sha256 === sha256,
+      );
+      return file && (await (await ctx.storage.get(file._id))?.arrayBuffer());
+    });
+    return bytes && new Uint8Array(bytes);
+  };
+  // A replayed step's generated file is downloaded from its URL.
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const bytes = await served(
+      String(input instanceof Request ? input.url : input),
+    );
+    return bytes ? new Response(bytes) : new Response(null, { status: 404 });
+  });
   const approvalId = async () => {
     const docs = (
       await t.query((ctx) =>
@@ -272,6 +304,38 @@ async function sent(name = "respond") {
         .filter((m) => m.message?.role === "assistant")
         .map((m) => [m.status, m.text]),
     orders: () => t.run((ctx) => ctx.db.query("orders").collect()),
+    /** Each generated file the replies hold, and whether a reply owns it. */
+    files: async () =>
+      Promise.all(
+        (await assistantDocs()).flatMap((doc) =>
+          (Array.isArray(doc.message?.content)
+            ? (doc.message.content as { type: string; data?: unknown }[])
+            : []
+          )
+            .filter((part) => part.type === "file")
+            .map(async ({ data }) => {
+              const bytes =
+                typeof data === "string" && data.startsWith("https://")
+                  ? await served(data)
+                  : undefined;
+              return {
+                picture:
+                  !!bytes && convertUint8ArrayToBase64(bytes) === picture,
+                owned: (doc.fileIds ?? []).length,
+              };
+            }),
+        ),
+      ),
+    /** The files nothing owns, which an app's cleanup would delete. */
+    unused: async () =>
+      (
+        await t.query((ctx) =>
+          ctx.runQuery(components.agent.files.getFilesToDelete, {
+            paginationOpts: { cursor: null, numItems: 10 },
+            lastTouchedBefore: Date.now(),
+          }),
+        )
+      ).page.length,
     retry: () => t.mutation((ctx) => chat.retryGeneration(ctx, { threadId })),
     failReply: async () => {
       const [reply] = (
@@ -504,8 +568,16 @@ test("a timeout runs again by itself, even after a step that ran an execute tool
  * Until restored, a job dies where its generation fails, reporting nothing:
  * no return, no failure, and its stream left streaming, as in a crash.
  */
-function crashing(also: { messages?: string[]; threads?: string[] } = {}) {
+function crashing(
+  also: {
+    messages?: string[];
+    threads?: string[];
+    /** Functions that work this many times before the crash. */
+    streams?: Record<string, number>;
+  } = {},
+) {
   const real = chat.component;
+  const left = { ...also.streams };
   const without = <T extends object>(module: T, ...names: string[]) =>
     new Proxy(module, {
       get: (target, key) =>
@@ -520,7 +592,12 @@ function crashing(also: { messages?: string[]; threads?: string[] } = {}) {
       "finalizeGeneration",
       ...(also.messages ?? []),
     ),
-    streams: without(real.streams, "fail", "finish"),
+    streams: new Proxy(without(real.streams, "fail", "finish"), {
+      get: (target, key) =>
+        typeof key === "string" && key in left && left[key]-- <= 0
+          ? undefined
+          : (target as Record<string | symbol, unknown>)[key],
+    }),
     threads: without(real.threads, ...(also.threads ?? [])),
   };
   chat.component = new Proxy(real, {
@@ -775,4 +852,98 @@ test("a charge's key never answers a mutation call whose id ends like it", async
     charges: charges.length,
     orders: (await s.orders()).length,
   }).toEqual({ charges: 1, orders: 1 });
+});
+
+// A generated picture past the 1 MiB a document holds, once base64 encoded.
+const picture = convertUint8ArrayToBase64(
+  Uint8Array.from({ length: 800_000 }, (_, i) => i % 251),
+);
+const pictured = (
+  parts: LanguageModelV4StreamPart[],
+): LanguageModelV4StreamPart[] => [
+  parts[0],
+  {
+    type: "file",
+    mediaType: "image/png",
+    data: { type: "data", data: picture },
+  },
+  ...parts.slice(1),
+];
+
+test("a step's generated file past a document's size is saved in file storage", async () => {
+  const s = await sent();
+  steps.push(pictured(answer("Here.")));
+  await s.now();
+  expect({ replies: await s.replies(), files: await s.files() }).toEqual({
+    replies: [["success", "Here."]],
+    files: [{ picture: true, owned: 1 }],
+  });
+});
+
+test("a mutation tool runs once in a step with a generated file past a document's size, and its retry replays the file", async () => {
+  const s = await sent();
+  const placeOnce = async (prompt: LanguageModelV4Prompt) =>
+    prompt.some((m) => m.role === "tool")
+      ? answer("Placed.")
+      : pictured(call("place", { item: "book" }));
+  steps.push(async (prompt) => {
+    await s.failReply();
+    return placeOnce(prompt);
+  }, placeOnce);
+  await s.now();
+  await s.after(2_000);
+  expect({
+    modelCalls,
+    orders: (await s.orders()).length,
+    replies: await s.replies(),
+    files: await s.files(),
+  }).toEqual({
+    modelCalls: 2,
+    orders: 1,
+    replies: [
+      ["success", undefined],
+      ["success", "Placed."],
+    ],
+    files: [{ picture: true, owned: 1 }],
+  });
+});
+
+test("a crashed step's generated file past a document's size is kept for retryGeneration, which replays it with its charge's key", async () => {
+  const s = await sent();
+  cutAfterCharge = true;
+  // It crashes after its stream's first write, before the next has the file.
+  const [start, ...rest] = pictured(call("charge", { amount: 5 }));
+  steps.push([start, ...answer("Painting.").slice(1, 4), ...rest]);
+  const restore = crashing({ streams: { addDelta: 1 } });
+  await s.now();
+  restore();
+  // Its stream times out, and a day passes.
+  await s.after(10 * 60_000);
+  vi.advanceTimersByTime(25 * 60 * 60_000);
+  const unused = await s.unused();
+  const next = async (prompt: LanguageModelV4Prompt) =>
+    prompt.some((m) => m.role === "tool")
+      ? answer("Paid.")
+      : call("charge", { amount: 7 }, "charge2");
+  steps.push(next, next);
+  expect(await s.retry()).toBe(true);
+  await s.now();
+  const after = {
+    charges,
+    last: (await s.replies()).at(-1),
+    files: await s.files(),
+  };
+  // Its thread's deletion lets the file go.
+  await s.t.mutation((ctx) => chat.deleteThreadAsync(ctx, s));
+  await s.after(1);
+  expect({ unused, ...after, deleted: await s.unused() }).toEqual({
+    unused: 0,
+    deleted: 1,
+    charges: [
+      [expect.any(String), 5],
+      [charges[0]?.[0], 5],
+    ],
+    last: ["success", "Paid."],
+    files: [{ picture: true, owned: 1 }],
+  });
 });
