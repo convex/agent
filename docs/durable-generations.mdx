@@ -59,6 +59,29 @@ export const research = agent.generateAction({
 });
 ```
 
+For args that need `ctx`, such as tools or a step limit that depend on the
+user, pass `prepareCall`. Its args override the others. It runs on each of the
+job's attempts:
+
+```ts
+export const respond = agent.generateAction({
+  prepareCall: async (ctx, { userId }) => {
+    const plan = await ctx.runQuery(internal.users.plan, { userId });
+    const pro = plan === "pro";
+    return {
+      tools: { search: searchTool({ maxResults: pro ? 20 : 5 }) },
+      stopWhen: stepCountIs(pro ? 20 : 5),
+    };
+  },
+});
+```
+
+Keep the tools a saved step used across attempts: a retry replays saved steps
+through them.
+
+To pick each step's model or instructions with `ctx`, use the Agent's
+`prepareStep(ctx, step)`.
+
 An Agent with a custom ctx type passes `customCtx`, as with `asTextAction`:
 
 ```ts
