@@ -130,7 +130,8 @@ job does after the stop continues the turn. It stops a turn with no stream too,
 like one waiting on an approval. Aborting the reply's stream by its `streamId`
 stops the turn while the stream is still streaming. Deleting the prompt, or the
 thread, ends the turn, including a failed one, which can then no longer be
-retried.
+retried. Deleting any row of a running turn's reply, like a failed one waiting
+to run again by itself, ends the turn too.
 
 To generate a new reply to a prompt that was already answered, start a new turn
 at it:
@@ -236,8 +237,8 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
 - `generate` is typed to take only an action made with `generateAction`. Cast to
   `any`, another action gets past that check. It never records its return, so
   its turn stays live until a retry reads the job's scheduled state.
-- Deleting a finished step in the middle of a turn that is still running shifts
-  the turn's replay: a retry replays the steps after it in its place.
+- Deleting a finished step in the middle of a failed turn shifts the turn's
+  replay: a retry replays the steps after it in its place.
 - Mutation calls committed in the step a turn ends with unsaved (out of retries,
   stopped or refused) stay out of the thread's history.
 - A turn's start reads every message at its prompt's order, so plain messages

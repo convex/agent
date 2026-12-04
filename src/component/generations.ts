@@ -924,9 +924,10 @@ export async function stop(
 
 /**
  * A delete ends a turn when it took the turn's prompt or anchor (`prompted`),
- * a pending row of its reply, or the request row it waits on, and a failed
- * turn when it took its prompt or anchor. Older complete rows leave it alone.
- * Each turn is read again, so one the delete ended already is left.
+ * any row of a live turn's reply, a failed one waiting to run again included,
+ * or the request row a waiting turn waits on, and a failed turn when it took
+ * its prompt or anchor. A waiting turn's other rows leave it alone. Each turn
+ * is read again, so one the delete ended already is left.
  */
 export async function endTurnsDeleted(
   ctx: MutationCtx,
@@ -960,7 +961,7 @@ export async function endTurnsDeleted(
     }
     // The request a waiting turn waits on, by its own row: a decision's
     // delete leaves its call undecided, and the turn waiting.
-    if (!row || row.status === "pending" || row._id === turn.requestMessageId) {
+    if (!row || turn.status === "live" || row._id === turn.requestMessageId) {
       await endTurn(ctx, turn, "deleted", "Message deleted", {
         stop: true,
         hook: onSaveMessages,
