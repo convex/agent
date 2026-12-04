@@ -279,7 +279,6 @@ test("a stopped step reloads the tool results it streamed", async () => {
       threadId: s.threadId,
       paginationOpts: { cursor: null, numItems: 10 },
     });
-    // A reloaded error part also keeps its output, as it did before.
     const view = (parts: readonly object[]) =>
       (parts as Record<string, unknown>[])
         .filter((p) => p.type !== "step-start")
@@ -291,6 +290,20 @@ test("a stopped step reloads the tool results it streamed", async () => {
           ...(state === "output-available" ? { output } : {}),
         }));
     const assistant = reloaded.page.filter((m) => m.role === "assistant");
+    const broken = (messages: typeof live) =>
+      messages.flatMap((m) => m.parts).find((p) => p.type === "tool-broken");
+    expect(broken(live)).toEqual({
+      type: "tool-broken",
+      toolCallId: "broken",
+      state: "output-error",
+      input: {},
+      errorText: "Error: lookup failed",
+    });
+    // A reloaded error part also keeps its output, as it did before.
+    expect(broken(assistant)).toEqual({
+      ...broken(live),
+      output: "Error: lookup failed",
+    });
     expect(view(assistant.flatMap((m) => m.parts))).toEqual(
       view(live.flatMap((m) => m.parts)),
     );
