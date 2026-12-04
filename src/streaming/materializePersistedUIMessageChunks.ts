@@ -10,7 +10,7 @@ import {
   encodeStoredToolCall,
   encodeToolJsonFields,
   messageProviderMetadata,
-  storeApprovalInput,
+  storeInputSchemaInput,
 } from "./toolJson.js";
 import {
   resultDetails,
@@ -213,7 +213,7 @@ export function projectPersistedUIMessageChunkParts(
               : {}),
             ...(part.approval.inputSchemaInput !== undefined
               ? {
-                  providerOptions: storeApprovalInput(
+                  providerOptions: storeInputSchemaInput(
                     part.approval.inputSchemaInput,
                   ),
                 }

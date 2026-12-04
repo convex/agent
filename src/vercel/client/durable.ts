@@ -20,6 +20,7 @@ import { RetryError } from "ai";
 import { resolveLanguageModel } from "ai/internal";
 import { ConvexError } from "convex/values";
 import type { MessageDoc, Usage } from "../../validators.js";
+import { loadInputSchemaInput } from "../../streaming/toolJson.js";
 import { docsToModelMessages } from "../mapping.js";
 import type { ActionCtx, AgentComponent } from "./types.js";
 import { errorToString } from "./utils.js";
@@ -202,8 +203,30 @@ function fileDataOf(data: unknown): LanguageModelV4File["data"] | undefined {
     : undefined;
 }
 
+/**
+ * Each call's input as the step's model made it, before its tool's schema ran,
+ * parsed as the AI SDK parses it.
+ */
+export function modelInputsOf(content: LanguageModelV4Content[]) {
+  const inputs = new Map<string, { toolName: string; input: unknown }>();
+  for (const part of content) {
+    if (part.type !== "tool-call") continue;
+    const text = part.input.trim();
+    try {
+      const input = text === "" ? {} : JSON.parse(text);
+      inputs.set(part.toolCallId, { toolName: part.toolName, input });
+    } catch {
+      // The AI SDK keeps input that isn't JSON as the model sent it.
+    }
+  }
+  return inputs;
+}
+
 /** A saved step's model output, as the model returned it. */
-function contentOf(messages: ModelMessage[]): LanguageModelV4Content[] {
+function contentOf(
+  messages: ModelMessage[],
+  modelInputs: Map<string, unknown>,
+): LanguageModelV4Content[] {
   return messages.flatMap((m): LanguageModelV4Content[] => {
     if (m.role !== "assistant") return [];
     if (typeof m.content === "string") {
@@ -230,7 +253,11 @@ function contentOf(messages: ModelMessage[]): LanguageModelV4Content[] {
             type: "tool-call",
             toolCallId: p.toolCallId,
             toolName: p.toolName,
-            input: JSON.stringify(p.input ?? {}),
+            input: JSON.stringify(
+              modelInputs.has(p.toolCallId)
+                ? modelInputs.get(p.toolCallId)
+                : (p.input ?? {}),
+            ),
             providerExecuted: p.providerExecuted,
             ...meta,
           },
@@ -261,8 +288,19 @@ function contentOf(messages: ModelMessage[]): LanguageModelV4Content[] {
 
 /** A saved step, with the usage, finish and metadata its row kept. */
 function stepOf(docs: MessageDoc[]): Step {
+  const modelInputs = new Map<string, unknown>();
+  for (const doc of docs) {
+    if (!Array.isArray(doc.message?.content)) continue;
+    for (const part of doc.message.content) {
+      if (part.type !== "tool-call") continue;
+      const { inputSchemaInput } = loadInputSchemaInput(part.providerOptions);
+      if (inputSchemaInput !== undefined) {
+        modelInputs.set(part.toolCallId, inputSchemaInput);
+      }
+    }
+  }
   const content = [
-    ...contentOf(docsToModelMessages(docs)),
+    ...contentOf(docsToModelMessages(docs), modelInputs),
     ...docs.flatMap((d) =>
       (d.sources ?? []).map(
         ({ providerOptions: _, ...source }) =>

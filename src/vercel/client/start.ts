@@ -10,6 +10,7 @@ import {
   type StopCondition,
   type ToolSet,
 } from "ai";
+import type { LanguageModelV4Content } from "@ai-sdk/provider";
 import type { Context } from "@ai-sdk/provider-utils";
 import {
   serializeResponseMessages,
@@ -40,6 +41,7 @@ import { approvalClaims } from "./approvalClaims.js";
 import { errorToString } from "./utils.js";
 import {
   GENERATION,
+  modelInputsOf,
   replayPlan,
   failureOf,
   stepModels,
@@ -475,6 +477,7 @@ export async function startTurnGeneration<
         step: StepResult<ToolSet, RUNTIME_CONTEXT>;
         responseMessages: ModelMessage[];
         error?: string;
+        content: LanguageModelV4Content[];
       }
     | undefined;
   // The last step save, the caller's too. The end waits for it, to know which
@@ -495,6 +498,7 @@ export async function startTurnGeneration<
     const saved = persist(toSave, createPendingMessage, {
       finishStreamId,
       error: toSave.error,
+      content: toSave.content,
     })
       .then((stoppedBy) => {
         if (stoppedBy) throw new Error(stoppedBy);
@@ -744,7 +748,15 @@ export async function startTurnGeneration<
   const persist = async <TOOLS extends ToolSet>(
     toSave: ToSave<TOOLS>,
     createPendingMessage: boolean | undefined,
-    { finishStreamId, error }: { finishStreamId?: string; error?: string },
+    {
+      finishStreamId,
+      error,
+      content = [],
+    }: {
+      finishStreamId?: string;
+      error?: string;
+      content?: LanguageModelV4Content[];
+    },
   ): Promise<string | undefined> => {
     if (threadId && saveMessages !== "none") {
       const step = turn && entryOf(toSave)?.step;
@@ -771,7 +783,7 @@ export async function startTurnGeneration<
           toSave.step,
           activeModel,
           responseMessagesToSave,
-          { tools, savedCalls },
+          { tools, savedCalls, modelInputs: modelInputsOf(content) },
         );
       }
       if (error !== undefined) {
@@ -893,6 +905,7 @@ export async function startTurnGeneration<
             ...step.response.messages,
           ],
           error,
+          content: generation.content,
         };
       }
       initialResponseMessages = [];
@@ -930,10 +943,14 @@ export async function startTurnGeneration<
       // are saved with its step. A caller may save a plain step again, but
       // not those results, nor a turn's step.
       let persisting = false;
+      const { content } = generation;
       saving = (async () => {
         if (claims && "step" in toSave) await claims.answerRan();
         persisting = true;
-        return persist(toSave, createPendingMessage, { finishStreamId });
+        return persist(toSave, createPendingMessage, {
+          finishStreamId,
+          content,
+        });
       })();
       try {
         await saving;

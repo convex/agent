@@ -189,6 +189,10 @@ function around<T extends Tool>(
 }
 // Holds the next approved place before it runs, while a test races it.
 let holding: { began: () => void; opened: Promise<void> } | undefined;
+// A schema whose output its own input check refuses.
+const named = z
+  .object({ name: z.string() })
+  .transform(({ name }) => ({ item: name }));
 const tools = {
   soldOut: createTool({
     inputSchema: z.object({ item: z.string() }),
@@ -204,6 +208,11 @@ const tools = {
       ran.push("lookup");
       return "found";
     },
+  }),
+  placeNamed: createTool({ inputSchema: named, mutation: placeRef }),
+  lookupNamed: createTool({
+    inputSchema: named,
+    execute: async (_ctx, { item }) => `found ${item}`,
   }),
   boom: createTool({
     inputSchema: z.object({}),
@@ -859,6 +868,41 @@ test("a replayed step sends the next real step what the model returned: a reason
     warnings: [{ type: "other", message: "Slow." }],
   });
 });
+test.each(["lookupNamed", "placeNamed"])(
+  "a replayed %s call whose schema transforms its input sends the next real step the prompt the live run sent",
+  async (tool) => {
+    const prompts: unknown[] = [];
+    const next = (then: Step) =>
+      mockModel({
+        doStream: async (options) => {
+          prompts.push(options.prompt);
+          return scripted(then).doStream(options);
+        },
+      }) as MockModel;
+    job.push(async (ctx, ids) => {
+      const first = scripted(
+        toolStep([{ id: "c1", tool, input: { name: "book" } }]),
+      );
+      const second = next(new Error("socket hang up"));
+      let call = 0;
+      const model = mockModel({
+        doStream: (options) =>
+          (call++ === 0 ? first : second).doStream(options),
+      }) as MockModel;
+      await text(ctx, ids, model).catch(() => {});
+      throw new Error("crashed");
+    });
+    job.push(async (ctx, ids) => {
+      await text(ctx, ids, next("Done."));
+    });
+    const s = await sent(custom);
+    await s.drain();
+    await s.retry();
+    await s.drain();
+    expect(prompts[1]).toEqual(prompts[0]);
+  },
+);
+
 test("a replayed mutation tool's ConvexError reaches the next real step as the live run's model got it", async () => {
   const prompts: unknown[] = [];
   const recording = (then: Step) =>
