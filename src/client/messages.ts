@@ -144,6 +144,8 @@ export async function addMessages(
     onSaveMessages?: string;
     createStream?: AddMessagesArgs["createStream"];
     generationId?: string;
+    turn?: string;
+    generate?: string;
   },
 ): Promise<FunctionReturnType<AgentComponent["messages"]["addMessages"]>> {
   let embeddings: MessageEmbeddingsWithDimension | undefined;
@@ -180,6 +182,8 @@ export async function addMessages(
         onSaveMessages: args.onSaveMessages,
         createStream: args.createStream,
         generationId: args.generationId,
+        turn: args.turn,
+        generate: args.generate,
       }),
   );
 }

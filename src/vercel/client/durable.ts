@@ -1,0 +1,467 @@
+import type {
+  LanguageModelV4,
+  LanguageModelV4Content,
+  LanguageModelV4File,
+  LanguageModelV4FinishReason,
+  LanguageModelV4StreamPart,
+  LanguageModelV4ToolResult,
+  LanguageModelV4Usage,
+  SharedV4ProviderMetadata,
+  SharedV4Warning,
+} from "@ai-sdk/provider";
+import { APICallError } from "@ai-sdk/provider";
+import {
+  convertUint8ArrayToBase64,
+  type ToolResultOutput,
+} from "@ai-sdk/provider-utils";
+import type { LanguageModel, ModelMessage } from "ai";
+import { RetryError } from "ai";
+import { resolveLanguageModel } from "ai/internal";
+import type { MessageDoc, Usage } from "../../validators.js";
+import { docsToModelMessages } from "../mapping.js";
+import type { ActionCtx, AgentComponent } from "./types.js";
+import { errorToString } from "./utils.js";
+
+/**
+ * What a turn's begin hands its generation (component-internal): its id, the
+ * saved steps, which replay, and the one open step it runs first, with the
+ * model content its recorded calls had read.
+ */
+export type Resume = {
+  generationId: string;
+  generation: number;
+  turnId: string;
+  promptMessageId: string;
+  replay: { step: number; messages: MessageDoc[] }[];
+  steps?: { step: number; calls: { content?: LanguageModelV4Content[] }[] }[];
+};
+
+/**
+ * On the default job's streamText args: the turn handle its generation
+ * answers the turn with.
+ */
+export const TURN = Symbol("turn");
+
+/**
+ * A turn generation's failure: a retry may answer it, unless it is a model's
+ * non-retryable error, which is the turn's answer.
+ */
+export function failureOf(error: unknown): "retryable" | "final" {
+  const cause = RetryError.isInstance(error) ? error.lastError : error;
+  return APICallError.isInstance(cause) && !cause.isRetryable
+    ? "final"
+    : "retryable";
+}
+
+/**
+ * Runs a turn's job and records its return, so a job that crashed is one
+ * that never recorded it.
+ */
+export async function runTurnJob(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  { threadId, turn }: { threadId: string; turn: string },
+  run: () => Promise<void>,
+) {
+  let error: string | undefined;
+  try {
+    await run();
+  } catch (e) {
+    error = errorToString(e);
+    throw e;
+  } finally {
+    const returned = ctx.runMutation(component.generations.returned, {
+      threadId,
+      turn,
+      error,
+    });
+    if (error === undefined) {
+      await returned;
+    } else {
+      // The job's error is its own. Unrecorded, the job reads as crashed,
+      // which a retry runs again.
+      await returned.catch((e: unknown) =>
+        console.error(
+          "[@convex-dev/agent] A generateAction's error wasn't recorded:",
+          e,
+        ),
+      );
+    }
+  }
+}
+
+/** On a tool ctx: the generation its calls belong to. */
+export const GENERATION = Symbol("generation");
+
+export type GenerationState = {
+  component: AgentComponent;
+  threadId: string;
+  /** The turn's handle and the generation's id: none for a plain one. */
+  turn?: { handle: string; generation: number };
+  /** The turn's step the calls starting now belong to, which records them. */
+  step?: number;
+  /** The content the model has produced in the current step so far. */
+  content: LanguageModelV4Content[];
+  /**
+   * What the running step's replayed calls gave the model, by call. A later
+   * real step may reuse a replayed call's id.
+   */
+  known: Map<string, ToolResultOutput>;
+};
+
+type Step = {
+  content: LanguageModelV4Content[];
+  finishReason: LanguageModelV4FinishReason;
+  usage: LanguageModelV4Usage;
+  providerMetadata?: SharedV4ProviderMetadata;
+  warnings?: SharedV4Warning[];
+};
+
+const noUsage: LanguageModelV4Usage = {
+  inputTokens: {
+    total: undefined,
+    noCache: undefined,
+    cacheRead: undefined,
+    cacheWrite: undefined,
+  },
+  outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+};
+
+function usageOf(u: Usage | undefined): LanguageModelV4Usage {
+  if (!u) return noUsage;
+  return {
+    inputTokens: {
+      total: u.promptTokens,
+      noCache: u.nonCachedInputTokens,
+      cacheRead: u.cachedInputTokens,
+      cacheWrite: u.cacheWriteInputTokens,
+    },
+    outputTokens: {
+      total: u.completionTokens,
+      text: u.textOutputTokens,
+      reasoning: u.reasoningTokens,
+    },
+    raw: u.raw as LanguageModelV4Usage["raw"],
+  };
+}
+
+const finishOf = (content: LanguageModelV4Content[], unified?: string) => ({
+  unified: (unified ??
+    (content.some((c) => c.type === "tool-call")
+      ? "tool-calls"
+      : "stop")) as LanguageModelV4FinishReason["unified"],
+  raw: undefined,
+});
+
+/** A saved file's data as the model returned it: its bytes or its URL. */
+function fileDataOf(data: unknown): LanguageModelV4File["data"] | undefined {
+  if (data instanceof URL) return { type: "url", url: data };
+  if (typeof data === "string" || data instanceof Uint8Array) {
+    return { type: "data", data };
+  }
+  if (data instanceof ArrayBuffer) {
+    return { type: "data", data: new Uint8Array(data) };
+  }
+  const tagged = data as { type?: string };
+  return tagged.type === "data" || tagged.type === "url"
+    ? (tagged as LanguageModelV4File["data"])
+    : undefined;
+}
+
+/** A saved step's model output, as the model returned it. */
+function contentOf(messages: ModelMessage[]): LanguageModelV4Content[] {
+  return messages.flatMap((m): LanguageModelV4Content[] => {
+    if (m.role !== "assistant") return [];
+    if (typeof m.content === "string") {
+      return m.content ? [{ type: "text", text: m.content }] : [];
+    }
+    return m.content.flatMap((p): LanguageModelV4Content[] => {
+      const meta = {
+        providerMetadata: (p as { providerOptions?: SharedV4ProviderMetadata })
+          .providerOptions,
+      };
+      if (p.type === "text") return [{ type: "text", text: p.text, ...meta }];
+      if (p.type === "reasoning") {
+        return [{ type: "reasoning", text: p.text, ...meta }];
+      }
+      if (p.type === "file" || p.type === "reasoning-file") {
+        const data = fileDataOf(p.data);
+        return data
+          ? [{ type: p.type, mediaType: p.mediaType, data, ...meta }]
+          : [];
+      }
+      if (p.type === "tool-call") {
+        return [
+          {
+            type: "tool-call",
+            toolCallId: p.toolCallId,
+            toolName: p.toolName,
+            input: JSON.stringify(p.input ?? {}),
+            providerExecuted: p.providerExecuted,
+            ...meta,
+          },
+        ];
+      }
+      // A provider-executed tool's result is the model's output, not a call's.
+      if (p.type === "tool-result") {
+        const { output } = p;
+        return [
+          {
+            type: "tool-result",
+            toolCallId: p.toolCallId,
+            toolName: p.toolName,
+            result: ("value" in output
+              ? output.value
+              : output) as LanguageModelV4ToolResult["result"],
+            ...(output.type === "error-text" || output.type === "error-json"
+              ? { isError: true }
+              : {}),
+            ...meta,
+          },
+        ];
+      }
+      return [];
+    });
+  });
+}
+
+/** A saved step, with the usage, finish and metadata its row kept. */
+function stepOf(docs: MessageDoc[]): Step {
+  const content = [
+    ...contentOf(docsToModelMessages(docs)),
+    ...docs.flatMap((d) =>
+      (d.sources ?? []).map(
+        ({ providerOptions: _, ...source }) =>
+          ({ ...source, type: "source" }) as LanguageModelV4Content,
+      ),
+    ),
+  ];
+  const assistant = docs.find((d) => d.message?.role === "assistant");
+  return {
+    content,
+    finishReason: finishOf(content, assistant?.finishReason),
+    usage: usageOf(assistant?.usage),
+    providerMetadata: assistant?.providerMetadata,
+    // A turn's rows are saved by serializeWarnings: the AI SDK's own types.
+    warnings: assistant?.warnings as SharedV4Warning[] | undefined,
+  };
+}
+
+function outputsOf(messages: ModelMessage[]) {
+  const out = new Map<string, ToolResultOutput>();
+  for (const m of messages) {
+    if (m.role !== "tool") continue;
+    for (const p of m.content) {
+      if (p.type === "tool-result") out.set(p.toolCallId, p.output);
+    }
+  }
+  return out;
+}
+
+/** An open step's replay of what its mutation tools recorded, if any. */
+export function recordedStep(
+  content: LanguageModelV4Content[] | null | undefined,
+): Step | undefined {
+  return content?.length
+    ? { content, finishReason: finishOf(content), usage: noUsage }
+    : undefined;
+}
+
+/**
+ * A step's content as a record's args carry it: a generated file's bytes as
+ * base64, as its saved message holds them, and its URL as a string.
+ */
+export function recordable(content: LanguageModelV4Content[]) {
+  return content.map((part) => {
+    if (part.type !== "file" && part.type !== "reasoning-file") return part;
+    const { data } = part;
+    return {
+      ...part,
+      data:
+        data.type === "url"
+          ? { type: "url", url: data.url.href }
+          : {
+              type: "data",
+              data:
+                typeof data.data === "string"
+                  ? data.data
+                  : convertUint8ArrayToBase64(data.data),
+            },
+    };
+  });
+}
+
+/** A recorded step's content as the model returned it. */
+function restored(content: LanguageModelV4Content[]) {
+  return content.map((part) =>
+    (part.type === "file" || part.type === "reasoning-file") &&
+    part.data.type === "url"
+      ? { ...part, data: { ...part.data, url: new URL(part.data.url) } }
+      : part,
+  );
+}
+
+/**
+ * The steps a turn's generation already has: complete ones from their saved
+ * rows, and the crashed one from what its mutation tools recorded. Each
+ * replays without a model call, at its own step index.
+ */
+export function replayPlan(resume: Resume) {
+  const steps: Step[] = [];
+  const known: Map<string, ToolResultOutput>[] = [];
+  for (const { messages } of resume.replay) {
+    steps.push(stepOf(messages));
+    known.push(outputsOf(docsToModelMessages(messages)));
+  }
+  const recorded = recordedStep(
+    restored(
+      (resume.steps?.[0]?.calls ?? [])
+        .map((c) => c.content ?? [])
+        .sort((a, b) => b.length - a.length)[0] ?? [],
+    ),
+  );
+  if (recorded) steps.push(recorded);
+  return { steps, known };
+}
+
+function partsOf(step: Step): LanguageModelV4StreamPart[] {
+  const parts: LanguageModelV4StreamPart[] = [
+    { type: "stream-start", warnings: step.warnings ?? [] },
+  ];
+  step.content.forEach((c, i) => {
+    const id = `r${i}`;
+    if (c.type === "text" || c.type === "reasoning") {
+      const meta = { providerMetadata: c.providerMetadata };
+      parts.push(
+        { type: `${c.type}-start`, id, ...meta },
+        { type: `${c.type}-delta`, id, delta: c.text },
+        { type: `${c.type}-end`, id, ...meta },
+      );
+    } else {
+      parts.push(c as LanguageModelV4StreamPart);
+    }
+  });
+  const { content: _, warnings: __, ...end } = step;
+  parts.push({ type: "finish", ...end });
+  return parts;
+}
+
+function replayed(
+  model: LanguageModelV4,
+  step: Step,
+  state: GenerationState,
+): LanguageModelV4 {
+  const wrapped = Object.create(model) as LanguageModelV4;
+  wrapped.doGenerate = async () => {
+    state.content = step.content;
+    return { ...step, warnings: step.warnings ?? [] };
+  };
+  wrapped.doStream = async () => {
+    state.content = step.content;
+    const parts = partsOf(step);
+    return {
+      stream: new ReadableStream({
+        start(c) {
+          parts.forEach((p) => c.enqueue(p));
+          c.close();
+        },
+      }),
+    };
+  };
+  return wrapped;
+}
+
+/** The content a step's records keep: what a replay of the step returns. */
+const kept = (part: { type: string }) =>
+  [
+    "text",
+    "reasoning",
+    "file",
+    "reasoning-file",
+    "tool-call",
+    "tool-result",
+    "source",
+  ].includes(part.type);
+
+/** A real step's model, recording its content for the step's records. */
+function recording(
+  model: LanguageModelV4,
+  state: GenerationState,
+): LanguageModelV4 {
+  const wrapped = Object.create(model) as LanguageModelV4;
+  wrapped.doGenerate = async (options) => {
+    state.content = [];
+    const result = await model.doGenerate(options);
+    state.content = result.content.filter(kept);
+    return result;
+  };
+  wrapped.doStream = async (options) => {
+    state.content = [];
+    const result = await model.doStream(options);
+    const open = new Map<
+      string,
+      Extract<LanguageModelV4Content, { type: "text" | "reasoning" }>
+    >();
+    return {
+      ...result,
+      stream: result.stream.pipeThrough(
+        new TransformStream<
+          LanguageModelV4StreamPart,
+          LanguageModelV4StreamPart
+        >({
+          transform(part, controller) {
+            if (part.type === "text-start" || part.type === "reasoning-start") {
+              open.set(part.id, {
+                type: part.type === "text-start" ? "text" : "reasoning",
+                text: "",
+                providerMetadata: part.providerMetadata,
+              });
+            } else if (
+              part.type === "text-delta" ||
+              part.type === "reasoning-delta"
+            ) {
+              // As the AI SDK merges them: a delta's metadata replaces what
+              // came before (Anthropic's signature_delta).
+              const o = open.get(part.id)!;
+              o.text += part.delta;
+              if (part.providerMetadata != null) {
+                o.providerMetadata = part.providerMetadata;
+              }
+            } else if (
+              part.type === "text-end" ||
+              part.type === "reasoning-end"
+            ) {
+              const o = open.get(part.id)!;
+              state.content.push({
+                ...o,
+                providerMetadata: part.providerMetadata ?? o.providerMetadata,
+              });
+            } else if (kept(part)) {
+              state.content.push(part as LanguageModelV4Content);
+            }
+            controller.enqueue(part);
+          },
+        }),
+      ),
+    };
+  };
+  return wrapped;
+}
+
+/**
+ * The model for step `stepNumber` of a turn's generation, whichever model the
+ * step chose: a replayed step returns what it returned, a real one records.
+ * One step index for every model, so a `prepareStep` model switch replays the
+ * same steps.
+ */
+export function stepModels(
+  plan: ReturnType<typeof replayPlan>,
+  state: GenerationState,
+): (stepNumber: number, chosen: LanguageModel) => LanguageModel {
+  return (stepNumber: number, chosen: LanguageModel): LanguageModelV4 => {
+    const model = resolveLanguageModel(chosen);
+    const step = plan.steps[stepNumber];
+    if (step) return replayed(model, step, state);
+    return recording(model, state);
+  };
+}

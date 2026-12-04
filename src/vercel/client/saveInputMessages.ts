@@ -11,6 +11,7 @@ import { saveAgentMessages } from "./messages.js";
 import type { Message } from "../../validators.js";
 import { assert } from "convex-helpers";
 import type { VectorDimension } from "../../component/vector/tables.js";
+import type { Resume } from "./durable.js";
 
 export async function saveInputMessages(
   ctx: MutationCtx | ActionCtx,
@@ -35,15 +36,17 @@ export async function saveInputMessages(
     /** Starts the generation's stream with its pending message. */
     createStream?: Parameters<typeof saveAgentMessages>[2]["createStream"];
     generationId?: string;
+    turn?: string;
   } & Pick<
     Config,
     "usageHandler" | "textEmbeddingModel" | "embeddingModel" | "callSettings"
   >,
 ): Promise<{
   promptMessageId: string | undefined;
-  pendingMessage: MessageDoc;
+  pendingMessage: MessageDoc | undefined;
   savedMessages: MessageDoc[];
   streamId: string | undefined;
+  resume?: Resume;
 }> {
   const shouldSave = args.storageOptions?.saveMessages ?? "promptAndOutput";
   // If only a promptMessageId is provided, this will be empty.
@@ -95,19 +98,22 @@ export async function saveInputMessages(
       ...Array.from({ length: toSave.length }, () => ({})),
       { status: "pending" },
     ],
-    failPendingSteps: !!args.promptMessageId,
+    failPendingSteps: !!args.promptMessageId || args.turn !== undefined,
     promptMessageId: args.promptMessageId,
     embeddings,
     onSaveMessages: args.onSaveMessagesHandle,
     createStream: args.createStream,
     generationId: args.generationId,
+    turn: args.turn,
   });
+  const resume = saved.resume as Resume | undefined;
   return {
     streamId: saved.streamId,
     promptMessageId: toSave.length
       ? saved.messages.at(-2)!._id
-      : args.promptMessageId,
-    pendingMessage: saved.messages.at(-1)!,
+      : (resume?.promptMessageId ?? args.promptMessageId),
+    pendingMessage: saved.messages.at(-1),
     savedMessages: saved.messages.slice(0, -1),
+    resume,
   };
 }
