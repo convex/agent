@@ -543,6 +543,47 @@ describe("threads", () => {
     expect(await t.query(api.threads.getThread, { threadId })).toBeNull();
   });
 
+  test("deleteAllForThreadIdSync's steps take a stream's deltas a thousand at a time, past the message page size", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, { userId: "u" });
+    const threadId = thread._id as Id<"threads">;
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "Hi" } }],
+    });
+    await t.run(async (ctx) => {
+      const streamId = await ctx.db.insert("streamingMessages", {
+        threadId,
+        order: 0,
+        stepOrder: 0,
+        format: "UIMessageChunk",
+        state: { kind: "finished", endedAt: Date.now() },
+      });
+      for (let i = 0; i < 1000; i++) {
+        await ctx.db.insert("streamDeltas", {
+          streamId,
+          start: i,
+          end: i + 1,
+          parts: [{ type: "text-delta", id: "t", delta: "x" }],
+        });
+      }
+    });
+
+    let next = { threadId } as Parameters<
+      typeof t.mutation<typeof internal.threads._deleteThreadStep>
+    >[1];
+    let steps = 0;
+    for (let isDone = false; !isDone; steps++) {
+      ({ isDone, next } = await t.mutation(
+        internal.threads._deleteThreadStep,
+        next,
+      ));
+    }
+
+    expect(steps).toBe(3);
+    expect(await t.query(api.threads.getThread, { threadId })).toBeNull();
+  });
+
   test("deleteAllForThreadIdAsync deletes a message saved behind its cursor", async () => {
     vi.useFakeTimers();
 
