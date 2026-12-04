@@ -1,8 +1,9 @@
-import { describe, expect, test } from "vitest";
-import { Agent, createThread } from "../index.js";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
+import { Agent, createThread, saveMessage } from "../index.js";
 import { v } from "convex/values";
 import { APICallError, type LanguageModelV4Source } from "@ai-sdk/provider";
-import { app, components } from "./setup.test.js";
+import { convertUint8ArrayToBase64 } from "@ai-sdk/provider-utils";
+import { app, components, limitDocumentSize } from "./setup.test.js";
 import { mockModel } from "./mockModel.js";
 import { runStreamCleanup } from "./streamText.js";
 import type { StreamingOptions } from "./streaming.js";
@@ -581,6 +582,52 @@ const streamTextStoppedBeforeStart = app.action({
   },
 });
 
+// A generated picture past the 1 MiB a document holds, once base64 encoded.
+const picture = convertUint8ArrayToBase64(
+  Uint8Array.from({ length: 800_000 }, (_, i) => i % 251),
+);
+const streamTextGeneratedFile = app.action({
+  args: { type: v.union(v.literal("file"), v.literal("reasoning-file")) },
+  handler: async (ctx, { type }) => {
+    const painter = new Agent(components.agent, {
+      name: "painter",
+      languageModel: mockModel({
+        content: [
+          {
+            type,
+            mediaType: "image/png",
+            data: { type: "data", data: picture },
+          },
+          { type: "text", text: "Here." },
+        ],
+      }),
+    });
+    const threadId = await createThread(ctx, components.agent, {});
+    const result = await painter.streamText(
+      ctx,
+      { threadId },
+      { prompt: "Paint." },
+      { saveStreamDeltas: true },
+    );
+    await result.consumeStream();
+    const { page } = await painter.listMessages(ctx, {
+      threadId,
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+    return page
+      .filter((m) => m.message?.role === "assistant")
+      .map((m) => ({
+        status: m.status,
+        files: (
+          m.message!.content as { type: string; data?: unknown; url?: string }[]
+        )
+          .filter((p) => p.type === type)
+          .map((p) => String(p.url ?? p.data).startsWith("https://")),
+        owned: m.fileIds?.length ?? 0,
+      }));
+  },
+});
+
 const { api, createTest } = app.defineModules({
   streamText: {
     streamTextStoppedBeforeStart,
@@ -600,8 +647,23 @@ const { api, createTest } = app.defineModules({
     streamTextWithSources,
     streamTextFinalSaveRejected,
     streamTextThreadDeletedBeforeStream,
+    streamTextGeneratedFile,
   },
 });
+
+test.each(["file", "reasoning-file"] as const)(
+  "streamText saves a generated %s past a document's size in file storage",
+  async (type) => {
+    limitDocumentSize();
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+    });
+    const t = createTest();
+    expect(
+      await t.action(api.streamText.streamTextGeneratedFile, { type }),
+    ).toEqual([{ status: "success", files: [true], owned: 1 }]);
+  },
+);
 
 describe("streamText source visibility", () => {
   test.each([
@@ -1252,4 +1314,59 @@ test("a saved generation's stream has the call's provider options over the Agent
     }),
   );
   expect(streams.map((s) => s.providerOptions)).toEqual([providerOptions]);
+});
+
+test.each(["file", "reasoning-file"] as const)(
+  "a mutation saves a %s's bytes inline, as it can't store them",
+  async (type) => {
+    const t = createTest();
+    const bytes = Uint8Array.from({ length: 100_000 }, (_, i) => i % 251);
+    const saved = await t.mutation(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const { message } = await saveMessage(ctx, components.agent, {
+        threadId,
+        message: {
+          role: "assistant",
+          content: [{ type, mediaType: "image/png", data: bytes }],
+        },
+      });
+      return message;
+    });
+    const [part] = saved.message!.content as { data?: unknown }[];
+    expect({
+      inline: part.data instanceof ArrayBuffer,
+      owned: saved.fileIds?.length ?? 0,
+    }).toEqual({ inline: true, owned: 0 });
+  },
+);
+
+test("a mutation saves base64 files past the inline budget inline, as it can't store them", async () => {
+  const t = createTest();
+  // Four files of about 150 KiB of base64 each: 600 KiB in all.
+  const files = Array.from({ length: 4 }, (_, n) =>
+    convertUint8ArrayToBase64(
+      Uint8Array.from({ length: 112_000 }, (_, i) => (i * (n + 1)) % 251),
+    ),
+  );
+  const saved = await t.mutation(async (ctx) => {
+    const threadId = await createThread(ctx, components.agent, {});
+    const { message } = await saveMessage(ctx, components.agent, {
+      threadId,
+      message: {
+        role: "user",
+        content: files.map((data) => ({
+          type: "file" as const,
+          mediaType: "image/png",
+          data,
+        })),
+      },
+    });
+    return message;
+  });
+  expect({
+    inline: (saved.message!.content as { data?: unknown }[]).map(
+      (part, i) => part.data === files[i],
+    ),
+    owned: saved.fileIds?.length ?? 0,
+  }).toEqual({ inline: [true, true, true, true], owned: 0 });
 });

@@ -289,6 +289,8 @@ export const schema = defineSchema({
     // Its parts: a step's content only grows, so the step's record with the
     // most holds all its calls read.
     contentParts: v.number(),
+    // The files its content keeps in file storage, which it owns.
+    fileIds: v.optional(v.array(v.id("files"))),
   })
     .index("key", ["key"])
     .index("turnId_step_contentParts", ["turnId", "step", "contentParts"]),

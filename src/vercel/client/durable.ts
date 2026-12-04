@@ -28,6 +28,12 @@ import { ConvexError } from "convex/values";
 import type { MessageDoc, Usage } from "../../validators.js";
 import { loadInputSchemaInput } from "../../streaming/toolJson.js";
 import { docsToModelMessages } from "../mapping.js";
+import {
+  bytesToStore,
+  inlineBudget,
+  storeBytes,
+  type MaterializedFileRef,
+} from "../fileMaterialization.js";
 import type { ActionCtx, AgentComponent } from "./types.js";
 import { errorToString } from "./utils.js";
 
@@ -365,28 +371,52 @@ export function recordedStep(
     : undefined;
 }
 
+// A step's calls each record its content: each of its files is stored once.
+const storedFiles = new WeakMap<object, Promise<MaterializedFileRef>>();
+
 /**
- * A step's content as a record's args carry it: a generated file's bytes as
- * base64, as its saved message holds them, and its URL as a string.
+ * A step's content as a record's args carry it: a generated file's URL as a
+ * string, and its bytes as base64, or past what a message keeps inline, in
+ * file storage as its saved message keeps them. A stored file's part names
+ * its file, which the record owns.
  */
-export function recordable(content: LanguageModelV4Content[]) {
-  return content.map((part) => {
-    if (part.type !== "file" && part.type !== "reasoning-file") return part;
-    const { data } = part;
-    return {
-      ...part,
-      data:
-        data.type === "url"
-          ? { type: "url", url: data.url.href }
-          : {
+export function recordable(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  content: LanguageModelV4Content[],
+) {
+  // Each part decides before the first await, in order: a step's content only
+  // grows, so a part's call decides it as its earlier calls did.
+  const budget = inlineBudget();
+  return Promise.all(
+    content.map(async (part) => {
+      if (part.type !== "file" && part.type !== "reasoning-file") return part;
+      const { data } = part;
+      if (data.type === "url") {
+        return { ...part, data: { type: "url", url: data.url.href } };
+      }
+      let stored = storedFiles.get(part);
+      const bytes = stored ? undefined : bytesToStore(ctx, data.data, budget);
+      if (bytes) {
+        stored = storeBytes(ctx, component, bytes, part.mediaType);
+        storedFiles.set(part, stored);
+        stored.catch(() => storedFiles.delete(part));
+      }
+      const file = await stored;
+      return file
+        ? { ...part, data: { type: "url", url: file.url }, fileId: file.fileId }
+        : {
+            ...part,
+            data: {
               type: "data",
               data:
                 typeof data.data === "string"
                   ? data.data
                   : convertUint8ArrayToBase64(data.data),
             },
-    };
-  });
+          };
+    }),
+  );
 }
 
 /** A recorded step's content as the model returned it. */

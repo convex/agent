@@ -29,6 +29,7 @@ import {
   spend,
   type DeleteBudget,
 } from "./streams.js";
+import { changeRefcount } from "./files.js";
 import { vFailureKind } from "./schema.js";
 import { cancelQueued, turnOfRow, turnsAt } from "./stamps.js";
 import type { MessageDoc, OnSaveMessagesArgs } from "../validators.js";
@@ -1079,17 +1080,16 @@ export async function deleteTurnsOf(
     const left = spend(budget, turn);
     // A turn goes after the last of its records, so none outlives it. Each
     // step deletes at least one of them, or the turn, even past the budget's
-    // rows, as readWithin reads at least one row.
-    const records = await readWithin(
-      budget,
-      ctx.db
-        .query("records")
-        .withIndex("turnId_step_contentParts", (q) => q.eq("turnId", turn._id)),
-    );
-    await Promise.all(
-      records.page.map((record) => ctx.db.delete("records", record._id)),
-    );
-    if (!records.isDone) return false;
+    // rows. A record's files are read and written with it, under the budget.
+    // One at a time: a step's records share its files' refcounts.
+    for await (const record of ctx.db
+      .query("records")
+      .withIndex("turnId_step_contentParts", (q) => q.eq("turnId", turn._id))) {
+      const files = await changeRefcount(ctx, record.fileIds ?? [], []);
+      await ctx.db.delete("records", record._id);
+      const spent = [record, ...files].map((doc) => spend(budget, doc));
+      if (spent.includes(false)) return false;
+    }
     await ctx.db.delete("turns", turn._id);
     if (!left) return false;
   }
@@ -1220,6 +1220,25 @@ export async function respond(
   return { messageId };
 }
 
+/** A call's record, which owns the files its step's content stores. */
+async function insertRecord(
+  ctx: MutationCtx,
+  record: Omit<Doc<"records">, "_id" | "_creationTime" | "contentParts">,
+) {
+  const parts: { fileId?: Id<"files"> }[] = Array.isArray(record.content)
+    ? record.content
+    : [];
+  const fileIds = [
+    ...new Set(parts.flatMap((p) => (p.fileId ? [p.fileId] : []))),
+  ];
+  await changeRefcount(ctx, [], fileIds);
+  await ctx.db.insert("records", {
+    ...record,
+    contentParts: parts.length,
+    ...(fileIds.length ? { fileIds } : {}),
+  });
+}
+
 /**
  * A tool call's idempotency key, for an effect outside Convex. The model's calls
  * are recorded first: a retry of the step runs these calls again, with these
@@ -1247,13 +1266,12 @@ export const callKey = mutation({
       .withIndex("key", (q) => q.eq("key", key))
       .first();
     if (!record) {
-      await ctx.db.insert("records", {
+      await insertRecord(ctx, {
         key,
         turnId: turn._id,
         step: args.step,
         output: null,
         content: args.content,
-        contentParts: args.content.length,
       });
     }
     return callKey;
@@ -1322,13 +1340,12 @@ export const runMutation = mutation({
     );
     // Recorded whatever the turn's status, for the turn's life: a plain
     // continuation that reaches the key after the turn ended finds it.
-    await ctx.db.insert("records", {
+    await insertRecord(ctx, {
       key,
       turnId: at.turnId,
       step: at.step,
       output: output ?? null,
       content: args.content,
-      contentParts: Array.isArray(args.content) ? args.content.length : 0,
     });
     return output;
   },

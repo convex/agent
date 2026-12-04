@@ -50,7 +50,11 @@ import {
 import type { ActionCtx, AgentComponent } from "./client/types.js";
 import type { MutationCtx } from "./client/types.js";
 import { MAX_FILE_SIZE, storeFile } from "./client/files.js";
-import { materializeCanonicalToolResultContentFiles } from "./fileMaterialization.js";
+import {
+  inlineBudget,
+  materializeCanonicalToolResultContentFiles,
+  materializeInlineFile,
+} from "./fileMaterialization.js";
 import type { Infer } from "convex/values";
 import {
   decodeToolJsonFields,
@@ -600,6 +604,7 @@ export async function serializeContent(
     return { content };
   }
   const fileIds: string[] = [];
+  const budget = inlineBudget();
   const serialized = await Promise.all(
     content.map(async (part) => {
       const metadata: {
@@ -652,12 +657,14 @@ export async function serializeContent(
           let data =
             toStoredProviderReference(part.data) ??
             serializeDataOrUrl(part.data);
-          if (data instanceof ArrayBuffer && data.byteLength > MAX_FILE_SIZE) {
-            const { file } = await storeFile(
-              ctx,
-              component,
-              new Blob([data], { type: getMimeOrMediaType(part) }),
-            );
+          const file = await materializeInlineFile(
+            ctx,
+            component,
+            data,
+            getMimeOrMediaType(part) ?? "",
+            budget,
+          );
+          if (file) {
             data = file.url;
             fileIds.push(file.fileId);
           }
@@ -695,6 +702,7 @@ export async function serializeContent(
             ctx,
             component,
             output,
+            budget,
           );
           fileIds.push(...materialized.fileRefs.map((ref) => ref.fileId));
           return serializeToolResult(
@@ -714,9 +722,20 @@ export async function serializeContent(
           } satisfies Infer<typeof vReasoningPart>;
         }
         case "reasoning-file": {
+          const { url, data } = serializeReasoningFile(part);
+          const file =
+            data !== undefined &&
+            (await materializeInlineFile(
+              ctx,
+              component,
+              data,
+              part.mediaType,
+              budget,
+            ));
+          if (file) fileIds.push(file.fileId);
           return {
             type: part.type,
-            ...serializeReasoningFile(part),
+            ...(file ? { url: file.url } : { url, data }),
             mediaType: part.mediaType,
             ...metadata,
           } satisfies Infer<typeof vReasoningFilePart>;
