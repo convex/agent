@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { isStepCount } from "ai";
+import { isStepCount, Output } from "ai";
 import { z } from "zod/v4";
 import type { LanguageModelV4Content } from "@ai-sdk/provider";
 import { Agent, createThread, createTool, listStreams } from "../index.js";
@@ -18,6 +18,12 @@ const text = (text: string): LanguageModelV4Content[] => [
 const call = (toolName: string): LanguageModelV4Content[] => [
   { type: "tool-call", toolCallId: `${toolName}1`, toolName, input: "{}" },
 ];
+
+const all = async <T>(stream: AsyncIterable<T>) => {
+  const parts: T[] = [];
+  for await (const part of stream) parts.push(part);
+  return parts;
+};
 
 /** An agent whose model gives these outputs in order, at a saved prompt. */
 async function setup(...outputs: (LanguageModelV4Content[] | Error)[]) {
@@ -43,6 +49,7 @@ async function setup(...outputs: (LanguageModelV4Content[] | Error)[]) {
           start(c) {
             c.enqueue({ type: "stream-start", warnings: [] });
             for (const part of content) {
+              if (part.type === "tool-call") c.enqueue(part);
               if (part.type !== "text") continue;
               c.enqueue({ type: "text-start", id: "t" });
               c.enqueue({ type: "text-delta", id: "t", delta: part.text });
@@ -318,6 +325,74 @@ test("a retry while a tool call waits for approval asks nothing again, and the d
     "Approved",
   ]);
   expect(s.counts).toMatchObject({ model: 2, guarded: 1 });
+});
+
+test("a retry waiting for approval returns its request after another agent answers the prompt", async () => {
+  const s = await setup(call("guarded"), text("Other"), text("Again"));
+  const approvalOf = () =>
+    s.run(async (ctx) =>
+      (
+        await s.agent.generateText(ctx, { threadId: s.threadId }, s.at)
+      ).content.flatMap((part) =>
+        part.type === "tool-approval-request" ? [part.approvalId] : [],
+      ),
+    );
+  const [approvalId] = await approvalOf();
+  await s.generate({}, s.other);
+  expect({ retried: await approvalOf(), model: s.counts.model }).toEqual({
+    retried: [approvalId],
+    model: 2,
+  });
+});
+
+test("streamText replaying an approval request streams its saved approval id", async () => {
+  const s = await setup(call("guarded"), text("Again"));
+  const streamed = () =>
+    s.run(async (ctx) => {
+      const result = await s.agent.streamText(
+        ctx,
+        { threadId: s.threadId },
+        s.at,
+      );
+      const [full, ui] = await Promise.all([
+        all(result.fullStream),
+        all(result.toUIMessageStream()),
+      ]);
+      return {
+        full: full.flatMap((part) =>
+          part.type === "tool-approval-request" ? [part.approvalId] : [],
+        ),
+        ui: ui.flatMap((chunk) =>
+          chunk.type === "tool-approval-request" ? [chunk.approvalId] : [],
+        ),
+      };
+    });
+  const first = await streamed();
+  expect(await streamed()).toEqual(first);
+  expect(first.full).toHaveLength(1);
+  expect(s.counts.model).toBe(1);
+});
+
+test("a structured-output call at a prompt a prose call answered gets its own reply", async () => {
+  const s = await setup(text("Words"), text('{"n":1}'));
+  expect(await s.generate()).toBe("Words");
+  const output = await s.run(
+    async (ctx) =>
+      (
+        await s.agent.generateText(
+          ctx,
+          { threadId: s.threadId },
+          {
+            ...s.at,
+            output: Output.object({ schema: z.object({ n: z.number() }) }),
+          },
+        )
+      ).output,
+  );
+  expect({ output, model: s.counts.model }).toEqual({
+    output: { n: 1 },
+    model: 2,
+  });
 });
 
 test("two runs of the call at once save one reply", async () => {

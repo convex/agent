@@ -643,7 +643,7 @@ export { addMessagesArgs };
 /**
  * The finished reply to the prompt that has the begin's replyKey, if any. A
  * reply that ends in a tool result isn't finished. One that ends in a tool call
- * waits on the app, and is finished only while nothing was saved after it.
+ * waits on the app, and is finished until a decision or output answers it.
  */
 async function finishedReply(
   ctx: QueryCtx,
@@ -655,10 +655,8 @@ async function finishedReply(
     threadId,
   });
   if (!prompt) return null;
-  let newest: Doc<"messages"> | undefined;
-  let reply: Doc<"messages"> | undefined;
-  for (const tool of [false, true]) {
-    const rows = ctx.db
+  const after = (tool: boolean, stepOrder: number) =>
+    ctx.db
       .query("messages")
       .withIndex("threadId_status_tool_order_stepOrder", (q) =>
         q
@@ -666,11 +664,11 @@ async function finishedReply(
           .eq("status", "success")
           .eq("tool", tool)
           .eq("order", prompt.order)
-          .gt("stepOrder", prompt.stepOrder),
-      )
-      .order("desc");
-    for await (const row of rows) {
-      if (!newest || row.stepOrder > newest.stepOrder) newest = row;
+          .gt("stepOrder", stepOrder),
+      );
+  let reply: Doc<"messages"> | undefined;
+  for (const tool of [false, true]) {
+    for await (const row of after(tool, prompt.stepOrder).order("desc")) {
       if (
         row.replyKey === reuseReply &&
         row.parentMessageId === promptMessageId
@@ -681,7 +679,11 @@ async function finishedReply(
     }
   }
   if (reply?.message?.role !== "assistant") return null;
-  return !reply.tool || reply._id === newest?._id ? reply : null;
+  if (!reply.tool) return reply;
+  for await (const row of after(true, reply.stepOrder)) {
+    if (row.parentMessageId === reply._id) return null;
+  }
+  return reply;
 }
 
 export type Saved = {

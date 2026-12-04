@@ -1,4 +1,5 @@
 import {
+  asSchema,
   isStepCount,
   type GenerateObjectResult,
   type IdGenerator,
@@ -278,6 +279,7 @@ export async function startGeneration<
 }> {
   const {
     replayed: _,
+    savedApproval: __,
     fail,
     ...call
   } = await startTurnGeneration<T, Tools, CustomCtx, RUNTIME_CONTEXT>(
@@ -292,16 +294,46 @@ export async function startGeneration<
   return { ...call, fail: (reason) => fail(reason) };
 }
 
-type ReplyArgs = { prompt?: unknown; messages?: unknown[]; replyKey?: string };
+type ReplyArgs = {
+  prompt?: unknown;
+  messages?: unknown[];
+  replyKey?: string;
+  output?: unknown;
+  schema?: unknown;
+  enum?: unknown;
+};
 
 /** Whether the call asks something new at its promptMessageId. */
 const isFollowUp = ({ prompt, messages }: ReplyArgs) =>
   prompt !== undefined || !!messages?.length;
 
+/** What the call asks for beyond text: its output's format, or its object. */
+async function outputOf({ output, schema, enum: values }: ReplyArgs) {
+  if (typeof output === "object" && output !== null) {
+    const format = await (output as { responseFormat?: unknown })
+      .responseFormat;
+    return (format as { type?: string } | undefined)?.type === "text"
+      ? undefined
+      : format;
+  }
+  if (output === undefined && schema === undefined && values === undefined) {
+    return undefined;
+  }
+  return {
+    output,
+    schema:
+      schema === undefined
+        ? undefined
+        : await asSchema(schema as Parameters<typeof asSchema>[0]).jsonSchema,
+    enum: values,
+  };
+}
+
 /**
  * Names a call's reply among those to its promptMessageId: the same call made
  * again has the same key. Another agent, a new `prompt` like "Make it shorter",
- * or an object instead of text is another reply.
+ * or another output format is another reply. `agentOnly` is set for the key
+ * an agent's keyless rows from before replies had keys may be.
  */
 async function replyKeyOf(
   args: ReplyArgs,
@@ -313,11 +345,18 @@ async function replyKeyOf(
     : operation.endsWith("Object")
       ? "object"
       : "text";
-  if (args.replyKey !== undefined) return `${kind}:key:${args.replyKey}`;
+  if (args.replyKey !== undefined) {
+    return { key: `${kind}:key:${args.replyKey}`, agentOnly: false };
+  }
   const key = `${kind}:agent:${agentName}`;
-  if (!isFollowUp(args)) return key;
+  const output = await outputOf(args);
+  if (!isFollowUp(args) && output === undefined) {
+    return { key, agentOnly: true };
+  }
+  const asked = [args.prompt, args.messages];
+  if (output !== undefined) asked.push(output);
   // JSON.stringify writes every ArrayBuffer, such as an image's, as {}.
-  const input = JSON.stringify([args.prompt, args.messages], (_, value) =>
+  const input = JSON.stringify(asked, (_, value) =>
     value instanceof ArrayBuffer ? new Uint8Array(value) : value,
   );
   const digest = await crypto.subtle.digest(
@@ -327,35 +366,42 @@ async function replyKeyOf(
   const hash = Array.from(new Uint8Array(digest), (b) =>
     b.toString(16).padStart(2, "0"),
   ).join("");
-  return `${key}:${hash}`;
+  return { key: `${key}:${hash}`, agentOnly: false };
 }
 
-/**
- * The AI SDK gives a replayed step's approval requests new ids. The result
- * names the saved ones, which approveToolCall and denyToolCall look up.
- */
-function restoreApprovalIds(
-  step: { content: unknown[]; response: { messages: ModelMessage[] } },
-  replay: Resume["replay"],
-) {
-  type Part = { type: string; approvalId?: string; toolCallId?: string };
-  const saved = new Map(
+export type SavedApproval = { approvalId: string; signature?: string };
+
+/** The approval requests the replayed rows saved, by their toolCallId. */
+function savedApprovals(replay: Resume["replay"]) {
+  type Part = SavedApproval & { type: string; toolCallId: string };
+  return new Map(
     replay
       .flatMap((r) => r.messages)
       .flatMap((doc) => partsOf(doc) as Part[])
       .filter((part) => part.type === "tool-approval-request")
-      .map((part) => [part.toolCallId, part.approvalId]),
+      .map(({ toolCallId, approvalId, signature }): [string, SavedApproval] => [
+        toolCallId,
+        signature === undefined ? { approvalId } : { approvalId, signature },
+      ]),
   );
+}
+
+/** Gives a replayed generateText step's approval requests their saved ids. */
+function restoreApprovalIds(
+  step: { content: unknown[]; response: { messages: ModelMessage[] } },
+  saved: (toolCallId: string) => SavedApproval | undefined,
+) {
+  type Part = {
+    type: string;
+    toolCallId?: string;
+    toolCall?: { toolCallId: string };
+  };
   const messageParts = step.response.messages.flatMap(
     ({ content }): unknown[] => (typeof content === "string" ? [] : content),
   );
-  for (const part of [...step.content, ...messageParts] as (Part & {
-    toolCall?: { toolCallId: string };
-  })[]) {
+  for (const part of [...step.content, ...messageParts] as Part[]) {
     if (part.type !== "tool-approval-request") continue;
-    part.approvalId =
-      saved.get(part.toolCallId ?? part.toolCall?.toolCallId) ??
-      part.approvalId;
+    Object.assign(part, saved(part.toolCallId ?? part.toolCall!.toolCallId));
   }
 }
 
@@ -383,6 +429,14 @@ export async function startTurnGeneration<
     fail: (reason: unknown, cause?: unknown) => Promise<void>;
     /** Whether a step, by its stepNumber, replays one an earlier attempt saved. */
     replayed: (stepNumber: number) => boolean;
+    /**
+     * The saved approval request of a replayed step's call. The AI SDK gives
+     * the replayed request a new id, which approveToolCall can't find.
+     */
+    savedApproval: (
+      stepNumber: number,
+      toolCallId: string,
+    ) => SavedApproval | undefined;
   }
 > {
   const saveMessages = opts.storageOptions?.saveMessages ?? "promptAndOutput";
@@ -451,10 +505,11 @@ export async function startTurnGeneration<
     throw new Error("A turn's generation saves its reply in the turn's thread");
   }
   const { regenerate } = args as { regenerate?: boolean };
-  const replyKey =
+  const reply =
     args.promptMessageId && turnHandle === undefined
       ? await replyKeyOf(args, opts.agentName, _operation)
       : undefined;
+  const replyKey = reply?.key;
   const { promptMessageId, pendingMessage, savedMessages, streamId, resume } =
     threadId && saveMessages !== "none"
       ? await saveInputMessages(ctx, component, {
@@ -469,15 +524,11 @@ export async function startTurnGeneration<
           generationId,
           reuseReply: regenerate ? undefined : replyKey,
           replaceReply:
-            regenerate && replyKey !== undefined
+            regenerate && reply
               ? {
-                  key: replyKey,
+                  key: reply.key,
                   // A reply without a key can't be told from a follow-up's.
-                  legacyAgentName:
-                    isFollowUp(args) ||
-                    (args as ReplyArgs).replyKey !== undefined
-                      ? undefined
-                      : opts.agentName,
+                  legacyAgentName: reply.agentOnly ? opts.agentName : undefined,
                 }
               : undefined,
           turn: turnHandle,
@@ -556,6 +607,9 @@ export async function startTurnGeneration<
     ...(first ? [{ step: first.step, replayed: false }] : []),
   ];
   const steps: { step: number; replayed: boolean }[] = [];
+  const approvals = savedApprovals(resume?.replay ?? []);
+  const savedApproval = (stepNumber: number, toolCallId: string) =>
+    steps[stepNumber]?.replayed ? approvals.get(toolCallId) : undefined;
   // The turn's step a save is for: only streamText answers a turn.
   const entryOf = (
     toSave: { step: { stepNumber: number } } | { object: unknown },
@@ -1039,8 +1093,8 @@ export async function startTurnGeneration<
     },
     fail: (reason, cause = reason) => settle({ error: reason, cause }),
     endStep: async (step, error) => {
-      if (resume && steps[step.stepNumber]?.replayed) {
-        restoreApprovalIds(step, resume.replay);
+      if (steps[step.stepNumber]?.replayed) {
+        restoreApprovalIds(step, (id) => savedApproval(step.stepNumber, id));
         return;
       }
       // A step that ends after the generation did is only reported.
@@ -1115,5 +1169,6 @@ export async function startTurnGeneration<
       await report(toSave);
     },
     replayed: (stepNumber) => !!steps[stepNumber]?.replayed,
+    savedApproval,
   };
 }

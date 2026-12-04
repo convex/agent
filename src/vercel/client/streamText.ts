@@ -111,6 +111,7 @@ export async function streamText<
     promptMessageId,
     streamId,
     replayed: replayedStep,
+    savedApproval,
     fail,
     ...call
   } = await startTurnGeneration<
@@ -378,6 +379,22 @@ export async function streamText<
     });
   };
 
+  // A replayed approval request streams with its saved id, ahead of every
+  // other transform and the step it ends.
+  const keepApprovalIds: StreamTextTransform<Tools> = () => {
+    let stepNumber = -1;
+    return new TransformStream<TextStreamPart<Tools>, TextStreamPart<Tools>>({
+      transform(part, controller) {
+        if (part.type === "start-step") stepNumber++;
+        const saved =
+          part.type === "tool-approval-request"
+            ? savedApproval(stepNumber, part.toolCall.toolCallId)
+            : undefined;
+        controller.enqueue(saved ? { ...part, ...saved } : part);
+      },
+    });
+  };
+
   const result = streamTextAi<Tools, RUNTIME_CONTEXT, OUTPUT>({
     ...args,
     abortSignal: streamer
@@ -387,7 +404,7 @@ export async function streamText<
             : [deltasStopped.signal],
         )
       : args.abortSignal,
-    experimental_transform: [...transforms, saveLastStep],
+    experimental_transform: [keepApprovalIds, ...transforms, saveLastStep],
     // Ended in saveLastStep's flush, after the parts the abort releases.
     onAbort: (event) => {
       // Like the AI SDK, a throwing onAbort doesn't fail the generation.
