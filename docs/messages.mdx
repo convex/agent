@@ -264,8 +264,8 @@ const { messageId, repeated } = await agent.saveMessage(ctx, {
 The second call returns the first `messageId`, with `repeated: true`. If you
 schedule the reply yourself rather than with `generate`, skip that when
 `repeated` is true. A key applies to one thread and user, and is remembered for
-as long as its thread exists. If the message was deleted, the same key saves it
-again.
+as long as its thread exists. Once every message it saved is deleted, the same
+key saves them again.
 
 Mutations called from a Convex client don't need a key: Convex runs each one
 once.

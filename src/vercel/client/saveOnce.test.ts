@@ -8,6 +8,7 @@ import {
   createThread,
   mockModel,
   saveMessage,
+  saveMessages,
   type GenerateAction,
 } from "../index.js";
 
@@ -136,4 +137,29 @@ test("another user in the thread with the same key saves its own message", async
   expect(b).toMatchObject({ repeated: false, message: { userId: "b" } });
   expect(b.messageId).not.toBe(a.messageId);
   expect(await save("b")).toMatchObject({ messageId: b.messageId });
+});
+
+test("after a partial delete, a repeat returns what is left and saves nothing", async () => {
+  const s = await setup();
+  const save = () =>
+    s.t.mutation((ctx) =>
+      saveMessages(ctx, component, {
+        threadId: s.threadId,
+        messages: [
+          { role: "user", content: "first" },
+          { role: "user", content: "second" },
+        ],
+        idempotencyKey: "evt1",
+      }),
+    );
+  const { messages } = await save();
+  await s.t.mutation((ctx) =>
+    ctx.runMutation(component.messages.deleteByIds, {
+      messageIds: [messages[0]._id],
+    }),
+  );
+  const again = await save();
+  expect(again.repeated).toBe(true);
+  expect(again.messages.map((m) => m._id)).toEqual([messages[1]._id]);
+  expect(await s.rows()).toEqual(["user"]);
 });

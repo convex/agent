@@ -722,8 +722,8 @@ async function save(
 /**
  * Saves once per key, thread and user. Two saves with one key at the same time
  * read the same empty range of savedKeys, so Convex runs the second again, and
- * it finds the first's messages. If any of them was deleted since, it saves
- * again.
+ * it finds the first's messages. A key holds while any message it saved is
+ * left: a message saved again would land after the thread's later messages.
  */
 async function saveOnce(
   ctx: MutationCtx,
@@ -745,16 +745,18 @@ async function saveOnce(
       earlier.messageIds.map((id) => ctx.db.get("messages", id)),
     );
     const messages = rows.flatMap((row) => (row ? [publicMessage(row)] : []));
-    if (messages.length === rows.length) return { messages, repeated: true };
+    if (messages.length > 0) return { messages, repeated: true };
     await ctx.db.delete("savedKeys", earlier._id);
   }
   const saved = await save(ctx, args);
-  await ctx.db.insert("savedKeys", {
-    threadId,
-    userId,
-    key,
-    messageIds: saved.messages.map((m) => m._id as Id<"messages">),
-  });
+  if (saved.messages.length > 0) {
+    await ctx.db.insert("savedKeys", {
+      threadId,
+      userId,
+      key,
+      messageIds: saved.messages.map((m) => m._id as Id<"messages">),
+    });
+  }
   return saved;
 }
 

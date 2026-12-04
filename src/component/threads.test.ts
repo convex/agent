@@ -989,6 +989,12 @@ describe("threads", () => {
     });
     const before = await t.run((ctx) => ctx.db.query("threadOrders").collect());
     expect(before.map((row) => row.threadId)).toEqual([threadId]);
+    const keysBefore = await t.run((ctx) =>
+      ctx.db.query("savedKeys").collect(),
+    );
+    expect(keysBefore.map((row) => [row.threadId, row.key])).toEqual([
+      [threadId, "evt1"],
+    ]);
     await remove(t, threadId);
     const counters = await t.run((ctx) =>
       ctx.db.query("threadOrders").collect(),
