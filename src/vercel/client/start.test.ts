@@ -1,6 +1,6 @@
 import { describe, expect, it, test } from "vitest";
 import { z } from "zod";
-import { generateText, stepCountIs } from "ai";
+import { generateText, stepCountIs, wrapLanguageModel } from "ai";
 import { MockEmbeddingModelV4 } from "ai/test";
 import { getFunctionAddress } from "convex/server";
 import { resolveUsageModel } from "./start.js";
@@ -377,6 +377,41 @@ describe("agent.start", () => {
         ["success", "placed book"],
         ["success", "placed pen"],
       ],
+    });
+  });
+
+  test("a model the AI SDK call passes over args.model is the one it calls", async () => {
+    const agent = new Agent(components.agent, {
+      name: "start",
+      languageModel: mockModel({ content: [{ type: "text", text: "done" }] }),
+    });
+    let middlewareCalls = 0;
+    const text = await initConvexTest().action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const { args, save } = await agent.start(
+        ctx,
+        { prompt: "hi" },
+        { threadId },
+      );
+      const result = await generateText({
+        ...args,
+        model: wrapLanguageModel({
+          model: args.model as MockLanguageModel,
+          middleware: {
+            specificationVersion: "v4",
+            wrapGenerate: ({ doGenerate }) => {
+              middlewareCalls++;
+              return doGenerate();
+            },
+          },
+        }),
+        onStepFinish: (step) => save({ step }),
+      });
+      return result.text;
+    });
+    expect({ text, middlewareCalls }).toEqual({
+      text: "done",
+      middlewareCalls: 1,
     });
   });
 });

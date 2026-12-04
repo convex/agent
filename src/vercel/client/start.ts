@@ -641,6 +641,9 @@ export async function startTurnGeneration<
     }
     generation.known = plan?.known[at] ?? new Map();
     const chosen = await chosenPrepareStep?.(step as never);
+    // A plain step the app's prepareStep chose no model for keeps the AI SDK
+    // call's, which may wrap args.model.
+    const stepModel = chosen?.model ?? (plan ? model : undefined);
     return {
       ...chosen,
       // A replayed step's calls were made: their tools stay callable,
@@ -649,7 +652,7 @@ export async function startTurnGeneration<
         activeTools: Object.keys(tools ?? {}),
         toolChoice: "auto" as const,
       }),
-      model: modelFor(at, chosen?.model ?? model),
+      ...(stepModel !== undefined && { model: modelFor(at, stepModel) }),
     };
   };
   const argsWithoutSystem = omit(
