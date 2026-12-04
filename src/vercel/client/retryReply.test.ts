@@ -205,6 +205,48 @@ test("generateObject returns its finished object, and a text call at the prompt 
   expect(await s.generate()).toBe("Words");
 });
 
+test.each([
+  {
+    output: "array" as const,
+    model: '{"elements":[{"n":1}]}',
+    args: { output: "array" as const, schema: z.object({ n: z.number() }) },
+    object: [{ n: 1 }],
+  },
+  {
+    output: "enum" as const,
+    model: '{"result":"red"}',
+    args: { output: "enum" as const, enum: ["red", "blue"] },
+    object: "red",
+  },
+  {
+    output: "no-schema" as const,
+    model: '{"x":1}',
+    args: { output: "no-schema" as const },
+    object: { x: 1 },
+  },
+])(
+  "generateObject with output: $output returns its finished object again",
+  async ({ model, args, object }) => {
+    const s = await setup(text(model), text("unused"));
+    const run = () =>
+      s.run(
+        async (ctx) =>
+          (
+            await s.agent.generateObject(
+              ctx,
+              { threadId: s.threadId },
+              { ...s.at, ...(args as { output: "no-schema" }) },
+            )
+          ).object,
+      );
+    expect([await run(), await run(), s.counts.model]).toEqual([
+      object,
+      object,
+      1,
+    ]);
+  },
+);
+
 test("an action where two agents and a second pass answer one message is safe to run again", async () => {
   const s = await setup(...["1", "2", "3", "4"].map(text));
   const job = async (now: string) => [

@@ -374,6 +374,18 @@ async function replyKeyOf(
   return { key: `${key}:${hash}`, agentOnly: false };
 }
 
+/**
+ * The model text an object call's saved result came from. The result is saved
+ * as its object, but the AI SDK reads an array or an enum from the envelope it
+ * asked the model for, as its output strategies do.
+ */
+function objectModelText(saved: string, { output }: { output?: unknown }) {
+  if (output === "array")
+    return JSON.stringify({ elements: JSON.parse(saved) });
+  if (output === "enum") return JSON.stringify({ result: JSON.parse(saved) });
+  return saved;
+}
+
 export type SavedApproval = { approvalId: string; signature?: string };
 
 /** The approval requests the replayed rows saved, by their toolCallId. */
@@ -563,6 +575,16 @@ export async function startTurnGeneration<
   if (resume) {
     generationId = resume.generationId;
     plan = replayPlan(resume);
+    if (_operation?.endsWith("Object")) {
+      plan.steps = plan.steps.map((step) => ({
+        ...step,
+        content: step.content.map((part) =>
+          part.type === "text"
+            ? { ...part, text: objectModelText(part.text, args as ReplyArgs) }
+            : part,
+        ),
+      }));
+    }
     // A plain generation's finished reply stays in the context, read below: with
     // a decided approval last instead, the AI SDK would run the approved call
     // again.
