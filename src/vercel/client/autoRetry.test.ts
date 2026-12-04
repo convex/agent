@@ -7,7 +7,10 @@ import {
   type FunctionReference,
 } from "convex/server";
 import { defineTestApp } from "convex-test";
-import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
+import type {
+  LanguageModelV4Prompt,
+  LanguageModelV4StreamPart,
+} from "@ai-sdk/provider";
 import { stepCountIs } from "ai";
 import { z } from "zod/v4";
 import componentTest from "../../test.js";
@@ -45,12 +48,14 @@ const call = (
   },
   { type: "finish", finishReason: { unified: "tool-calls", raw: "" }, usage },
 ];
-// A step's parts, an error the model call throws, or a stream that sends
-// some parts and then errors, as a dropped connection does.
+// A step's parts, an error the model call throws, a stream that sends
+// some parts and then errors, as a dropped connection does, or parts the
+// model picks from its prompt.
 type Step =
   | LanguageModelV4StreamPart[]
   | Error
-  | { parts: LanguageModelV4StreamPart[]; cut: Error };
+  | { parts: LanguageModelV4StreamPart[]; cut: Error }
+  | ((prompt: LanguageModelV4Prompt) => Promise<LanguageModelV4StreamPart[]>);
 let steps: Step[] = [];
 let modelCalls = 0;
 let lookups = 0;
@@ -74,9 +79,10 @@ const placeRef = makeFunctionReference<"mutation">(
 const chat = new Agent(components.agent, {
   name: "chat",
   languageModel: mockModel({
-    doStream: async () => {
+    doStream: async ({ prompt }) => {
       modelCalls++;
-      const step = steps.shift() ?? new Error("no step queued");
+      const queued = steps.shift() ?? new Error("no step queued");
+      const step = typeof queued === "function" ? await queued(prompt) : queued;
       if (step instanceof Error) throw step;
       const parts = [...(Array.isArray(step) ? step : step.parts)];
       return {
@@ -177,6 +183,23 @@ async function sent(name = "respond") {
         .map((m) => [m.status, m.text]),
     orders: () => t.run((ctx) => ctx.db.query("orders").collect()),
     retry: () => t.mutation((ctx) => chat.retryGeneration(ctx, { threadId })),
+    failReply: async () => {
+      const [reply] = (
+        await t.query((ctx) =>
+          ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+            threadId,
+            order: "asc",
+            statuses: ["pending"],
+          }),
+        )
+      ).page;
+      await t.mutation((ctx) =>
+        chat.finalizeMessage(ctx, {
+          messageId: reply._id,
+          result: { status: "failed", error: "Cancelled" },
+        }),
+      );
+    },
     stop: () =>
       t.mutation((ctx) =>
         abortStream(ctx, components.agent, {
@@ -226,6 +249,28 @@ test("a mutation tool runs once across an automatic retry", async () => {
       ["success", undefined],
       ["success", "Placed."],
     ],
+  });
+});
+
+test("a mutation tool runs once when the app fails the reply during its step", async () => {
+  const s = await sent();
+  // As a model does: it calls the tool until its prompt has the result.
+  const placeOnce = async (prompt: LanguageModelV4Prompt) =>
+    prompt.some((m) => m.role === "tool")
+      ? answer("Placed.")
+      : call("place", { item: "book" });
+  steps.push(
+    async (prompt) => {
+      await s.failReply();
+      return placeOnce(prompt);
+    },
+    placeOnce,
+    placeOnce,
+  );
+  await s.drain();
+  expect({ modelCalls, orders: (await s.orders()).length }).toEqual({
+    modelCalls: 2,
+    orders: 1,
   });
 });
 
