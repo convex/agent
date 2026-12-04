@@ -773,15 +773,19 @@ export function replayedToolApproval(
         ? "not-applicable"
         : toolApproval(options);
   }
+  // An unset entry falls back to the tool's needsApproval, which skips a
+  // replayed call itself.
   return Object.fromEntries(
     Object.entries(toolApproval).map(([name, status]) => [
       name,
-      (input: unknown, options: { toolCallId: string }) =>
-        generation.known.has(options.toolCallId)
-          ? "not-applicable"
-          : typeof status === "function"
-            ? (status as ToolApproval)(input, options)
-            : status,
+      status == null
+        ? status
+        : (input: unknown, options: { toolCallId: string }) =>
+            generation.known.has(options.toolCallId)
+              ? "not-applicable"
+              : typeof status === "function"
+                ? (status as ToolApproval)(input, options)
+                : status,
     ]),
   );
 }

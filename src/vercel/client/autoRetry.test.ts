@@ -205,6 +205,7 @@ const { createTest } = app.defineModules({
         lookup: () => (lookups > 0 ? "user-approval" : undefined),
       },
     }),
+    unset: chat.generateAction({ toolApproval: { approvedCharge: undefined } }),
     repairedCharge: chat.generateAction({
       repairToolCall: async ({ toolCall }) => ({
         ...toolCall,
@@ -497,6 +498,33 @@ test("a replayed call that ran isn't asked for approval again when the call's to
     lookups: 1,
     last: ["success", "Found."],
   });
+});
+
+test("a toolApproval entry left undefined still asks the tool's needsApproval", async () => {
+  const s = await sent("unset");
+  steps.push(call("approvedCharge", { amount: 9 }));
+  await s.drain();
+  expect({ charges, asked: !!(await s.approvalId()) }).toEqual({
+    charges: [],
+    asked: true,
+  });
+});
+
+test("a plain call's toolApproval entry left undefined still asks the tool's needsApproval", async () => {
+  const s = await sent();
+  steps.push(call("approvedCharge", { amount: 9 }));
+  const approvals = await s.t.action(async (ctx) => {
+    const result = await chat.streamText(
+      ctx as unknown as ActionCtx,
+      { threadId: s.threadId },
+      { prompt: "Pay.", toolApproval: { approvedCharge: undefined } },
+    );
+    await result.consumeStream();
+    return (await result.steps).flatMap((step) =>
+      step.content.filter((part) => part.type === "tool-approval-request"),
+    ).length;
+  });
+  expect({ charges, approvals }).toEqual({ charges: [], approvals: 1 });
 });
 
 test("a retry that returns with its step still open leaves the turn failed, for retryGeneration", async () => {
