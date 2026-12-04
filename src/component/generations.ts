@@ -348,7 +348,8 @@ export async function crashed(ctx: MutationCtx, turn: Turn) {
 /**
  * Leaves a crash of the turn's job to retryGeneration: the job calls this as
  * it starts if it set `retryFailures: false`, and otherwise before its step
- * runs its first `execute` tool, which a crash's rerun would run again.
+ * runs its first `execute` tool, which a crash's rerun would run again. An
+ * approved `execute` call holds its step as it is claimed.
  */
 export const holdCrash = mutation({
   args: {
@@ -359,14 +360,15 @@ export const holdCrash = mutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     const turn = await turnOf(ctx, args.turn, args.threadId);
-    if (turn?.status === "live" && turn.job.held !== "job") {
-      await ctx.db.patch("turns", turn._id, {
-        job: { ...turn.job, held: args.step ?? "job" },
-      });
-    }
+    if (turn?.status === "live") await hold(ctx, turn, args.step ?? "job");
     return null;
   },
 });
+
+export async function hold(ctx: MutationCtx, turn: Turn, at: number | "job") {
+  if (turn.job.held === "job") return;
+  await ctx.db.patch("turns", turn._id, { job: { ...turn.job, held: at } });
+}
 
 /**
  * The one way a turn's job runs again, as its next attempt, which counts:

@@ -1706,6 +1706,9 @@ export const claimApproval = mutation({
       generationId: args.generationId,
       key,
     });
+    if (tool === "execute" && runner?.openStep !== undefined) {
+      await generations.hold(ctx, runner, runner.openStep);
+    }
     return { kind: "run" as const, keyed: key !== undefined };
   },
 });

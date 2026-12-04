@@ -83,8 +83,12 @@ until then. These are left to `retryGeneration` instead:
   again, whether the job threw or crashed
 
 A job that crashed without recording its return is noticed when its reply's
-stream times out, 10 minutes after the stream last wrote, and then runs again
-like any other transient failure.
+stream times out, 10 minutes after the stream last wrote, even if it crashed
+before its first write. Only some crashes then run again by themselves: one
+after an `execute` tool in its step started, an approved call's included, or in
+a job that set `retryFailures: false`, waits for `retryGeneration`. A crash
+before any tool ran runs nothing twice, since no tool runs before the model
+streams its call.
 
 The delays count every time the turn ran again, `retryGeneration`'s included: a
 first failure waits 2 seconds, one after the turn ran again once waits 10, and
@@ -243,8 +247,9 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
   its turn stays live until a retry reads the job's scheduled state, or until
   its reply's stream times out after the action failed.
 - A crashed job runs again only once its reply's stream times out, 10 minutes
-  after the stream last wrote. A job that crashed before its reply streamed
-  waits for `retryGeneration`.
+  after the stream last wrote. A turn's first job that crashed before it created
+  its pending reply has no stream to time out, so it waits for
+  `retryGeneration`.
 - Deleting a finished step in the middle of a failed turn shifts the turn's
   replay: a retry replays the steps after it in its place.
 - Mutation calls committed in the step a turn ends with unsaved (out of retries,
