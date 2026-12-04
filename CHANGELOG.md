@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.7.12-beta.1
+
+### Patch Changes
+
+- An approved execute call that ran before a crash keeps its "may have taken
+  effect" result, so later turns don't tell the model it was auto-denied.
+
+- File and reasoning-file data over 64 KiB saved from an action, base64
+  included, now goes to file storage, as a model's generated files do, so a
+  reply or durable step with files past 1 MiB saves, runs its tools and replays.
+
+- An `idempotencyKey` is scoped by the `userId` the save passes, not the
+  thread's owner; an empty key is refused; and `messages.getSavedMessages` takes
+  `pendingMessageId`, so a repeated keyed fill no longer embeds again.
+
+- A stop shows what the reply streamed right away and a late save by its writer
+  replaces it, an ended stream stops showing as streaming, `useSmoothText` shows
+  a replaced text, and stream sources show once.
+
+- `useUIMessages` no longer shows a finished stream twice when a later
+  generation in the turn saved it.
+
 ## 0.7.12-beta.0
 
 ### Patch Changes
