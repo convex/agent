@@ -118,7 +118,7 @@ is answered, waiting on an approval, stopped or out of retries. Pass
 On a retry, the steps the generation finished are replayed from what was saved,
 with no model call and no tool run again. A step that was cut off runs again on
 the same reply message. A model error the provider marks as not retryable (for
-example a 400) is the turn's answer, not something to retry. On a retry,
+example a 400) ends the turn instead of being retried. On a retry,
 `prepareStep`'s `steps` holds the replayed steps rebuilt from saved messages and
 records: same content, no request bodies, and zero usage for a step rebuilt from
 records.
@@ -153,7 +153,14 @@ generation saved at the prompt belongs to no turn, so it stays. Later prompts
 and their answers stay too: delete them first to start over from the prompt.
 
 There is no query for a turn's status yet: the reply's message and stream show
-how it is going, as they do without durability.
+how it is going, as they do without durability. The Agent's `onSaveMessages`
+hears each time a turn ends, scheduled in the transaction that ends it: a call
+with `messages: []` and `ended`, which holds the turn's `promptMessageId`, a
+`reason`, and its `outcome`. That is `"answered"`, `"failed"` (`retryGeneration`
+can run it again), `"exhausted"` (it failed and no retry may run it again: out
+of retries, or a model error that isn't retryable), `"stopped"` (by a stop, or
+by decisions without `generate`), `"replaced"` or `"deleted"`. A turn waiting on
+an approval hasn't ended; a turn that was saved without the hook sends nothing.
 
 ## Tools with side effects
 

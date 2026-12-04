@@ -187,7 +187,8 @@ export type Config = {
    * `stepOrder` and `status`. If the Agent can't resolve this mutation, for
    * example after a deploy removed it, the call fails before it saves. Writes
    * made without this Agent, such as the standalone `saveMessage` or calls to
-   * the component, aren't reported.
+   * the component, aren't reported. Each time a durable turn ends, it gets a
+   * call with `messages: []` and `ended`.
    */
   onSaveMessages?: FunctionReference_future<
     "mutation",
