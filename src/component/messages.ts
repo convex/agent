@@ -730,6 +730,11 @@ async function saveOnce(
   args: ObjectType<typeof addMessagesArgs>,
   key: string,
 ): Promise<Saved> {
+  // A key is kept with the messages it saved: with none, a repeat would
+  // start another reply.
+  if (args.messages.length === 0) {
+    throw new Error("An idempotencyKey needs messages to save");
+  }
   const { threadId } = args;
   const { userId, earlier, messages } = await savedWithKey(
     ctx,

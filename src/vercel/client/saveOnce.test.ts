@@ -204,3 +204,22 @@ test("a repeat finds its key before embedding, so it neither embeds nor fails on
   expect(usage).toBe(usageOfFirst);
   expect(await s.rows()).toEqual(["user"]);
 });
+
+test("a key with no messages to save is refused before a reply starts", async () => {
+  const s = await setup();
+  const { messageId } = await s.deliver(undefined);
+  await s.drain();
+  await expect(
+    s.t.mutation((ctx) =>
+      agent.saveMessages(ctx, {
+        threadId: s.threadId,
+        promptMessageId: messageId,
+        messages: [],
+        idempotencyKey: "evt1",
+        generate: respond,
+      }),
+    ),
+  ).rejects.toThrow("An idempotencyKey needs messages to save");
+  await s.drain();
+  expect(await s.rows()).toEqual(["user", "assistant"]);
+});
