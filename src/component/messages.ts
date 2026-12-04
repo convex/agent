@@ -765,10 +765,10 @@ async function saveOnce(
  * A key's row and its messages still left. A key is scoped by the userId its
  * save passed, not by the thread's, which can change. A save passing a userId
  * also repeats one that passed none, unless that one's messages are another
- * user's. A save passing none also repeats one 0.7.12-beta.0 kept under the
- * thread's owner, whose messages are the owner's, but not a save that passed
- * the owner's userId. A key that filled a pending message refuses to fill
- * another.
+ * user's. A save passing none also repeats a key 0.7.12-beta.0 kept under the
+ * thread's owner, whose messages are the owner's. A key saved since then by
+ * passing the owner's userId is marked, so it does not repeat. A key that
+ * filled a pending message refuses to fill another.
  */
 async function savedWithKey(
   ctx: QueryCtx,
