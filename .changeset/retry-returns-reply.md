@@ -2,6 +2,4 @@
 "@convex-dev/agent": patch
 ---
 
-A plain generation run again at an answered `promptMessageId` returns the saved
-reply instead of replacing it. `regenerate: true` replaces that reply, and
-leaves other agents' replies and follow-ups.
+A plain generation called again at an answered `promptMessageId` returns its saved reply without calling the model or tools, and `replyKey` names a reply when one agent answers a message twice (https://github.com/convex/agent/pull/625).
