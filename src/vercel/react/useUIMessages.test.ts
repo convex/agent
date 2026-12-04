@@ -93,4 +93,18 @@ describe("mergeUIMessages", () => {
       ["saved-1", "failed", "OK OK"],
     ]);
   });
+
+  it("keeps a finished stream whose tool part moved past the saved one", () => {
+    const call = { type: "tool-lookup", toolCallId: "c1", input: {} };
+    const saved = message("saved-1", "1/1", "success", "");
+    saved.parts = [{ ...call, state: "input-available" }] as never;
+    const stream = message("stream-3", "1/3", "success", "");
+    stream.parts = [
+      { ...call, state: "output-available", output: "found" },
+    ] as never;
+    const result = mergeUIMessages([saved], [stream]);
+    expect(result.map((m) => m.parts)).toEqual([
+      [{ ...call, state: "output-available", output: "found" }],
+    ]);
+  });
 });

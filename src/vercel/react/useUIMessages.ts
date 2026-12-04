@@ -212,12 +212,27 @@ function savedInto(messages: UIMessageLike[], stream: UIMessageLike) {
   );
 }
 
+// What each part shows, which a finished stream's must match.
 function identities(message: UIMessageLike) {
-  return message.parts.flatMap((part) => {
-    if (part.type === "step-start") return [];
-    if ("toolCallId" in part) return [`call:${part.toolCallId}`];
-    return [
-      "text" in part ? `${part.type}:${part.text}` : JSON.stringify(part),
-    ];
-  });
+  return message.parts.flatMap((part) =>
+    part.type === "step-start"
+      ? []
+      : [
+          JSON.stringify(
+            "text" in part || "toolCallId" in part
+              ? shownFields.map((field) => part[field as keyof typeof part])
+              : part,
+          ),
+        ],
+  );
 }
+
+const shownFields: string[] = [
+  "type",
+  "text",
+  "toolCallId",
+  "state",
+  "input",
+  "output",
+  "errorText",
+];
