@@ -9,6 +9,8 @@ import {
 } from "../validators.js";
 import { internal } from "./_generated/api.js";
 import { endOrphanedReply, pendingAt } from "./messages.js";
+import * as generations from "./generations.js";
+import { cancelQueued } from "./stamps.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
   internalMutation,
@@ -276,6 +278,7 @@ export const create = mutation({
     "state",
     "fileRefs",
     "onSaveMessages",
+    "turnId",
   ]),
   returns: v.id("streamingMessages"),
   handler: async (ctx, args) => {
@@ -368,6 +371,7 @@ function publicStreamMessage(m: Doc<"streamingMessages">): StreamMessage {
 export async function abortStreamsAtOrder(
   ctx: MutationCtx,
   args: { threadId: Id<"threads">; order: number; reason: string },
+  keep?: Set<Id<"streamingMessages">>,
 ) {
   const streams = await ctx.db
     .query("streamingMessages")
@@ -378,16 +382,21 @@ export async function abortStreamsAtOrder(
         .eq("order", args.order),
     )
     .take(100);
-  for (const stream of streams) {
+  const ending = streams.filter((stream) => !keep?.has(stream._id));
+  for (const stream of ending) {
     await settleStream(ctx, stream, { kind: "aborted", reason: args.reason });
   }
-  return streams.length > 0;
+  return ending.length > 0;
 }
 
 export const abortByOrder = mutation({
   args: { threadId: v.id("threads"), order: v.number(), reason: v.string() },
   returns: v.boolean(),
-  handler: abortStreamsAtOrder,
+  handler: async (ctx, args): Promise<boolean> => {
+    const turns = await generations.openTurnsAt(ctx, args.threadId, args.order);
+    const stopped = await generations.stop(ctx, turns, args.reason);
+    return (await abortStreamsAtOrder(ctx, args)) || stopped;
+  },
 });
 
 export const abort = mutation({
@@ -397,7 +406,21 @@ export const abort = mutation({
     finalDelta: v.optional(deltaValidator),
   },
   returns: v.boolean(),
-  handler: abortById,
+  handler: async (ctx, args) => {
+    const stream = await getStream(ctx, args.streamId);
+    const aborted = await settleStream(
+      ctx,
+      stream,
+      { kind: "aborted", reason: args.reason },
+      args.finalDelta,
+    );
+    // A stream that already ended, like an earlier step's, stops nothing.
+    if (aborted && stream.turnId) {
+      const turn = await ctx.db.get("turns", stream.turnId);
+      await generations.stop(ctx, [turn], args.reason);
+    }
+    return aborted;
+  },
 });
 
 export async function abortById(
@@ -429,7 +452,7 @@ export type Scope =
  * anything else of it is read, so a caller learns nothing outside its scope.
  */
 export async function getInScope<
-  TableName extends "messages" | "streamingMessages",
+  TableName extends "messages" | "streamingMessages" | "turns",
 >(
   ctx: QueryCtx,
   table: TableName,
@@ -439,7 +462,8 @@ export async function getInScope<
   const doc = await ctx.db.get(table, id);
   const inScope =
     (!!scope.threadId && doc?.threadId === scope.threadId) ||
-    (!!scope.userId && doc?.userId === scope.userId);
+    (!!scope.userId &&
+      (doc as { userId?: string } | null)?.userId === scope.userId);
   return inScope ? doc : null;
 }
 
@@ -609,6 +633,22 @@ async function releaseStreamFileOwnership(
   );
 }
 
+/** A stream that leaves every list now: its deltas go after. */
+export async function removeStream(
+  ctx: MutationCtx,
+  stream: Doc<"streamingMessages">,
+) {
+  await releaseStreamFileOwnership(ctx, stream);
+  await cleanupTimeoutFn(ctx, stream);
+  if (stream.state.kind !== "streaming") {
+    await cancelQueued(ctx, stream.state.cleanupFnId);
+  }
+  await ctx.db.delete("streamingMessages", stream._id);
+  await ctx.scheduler.runAfter(0, internal.streams._deleteStreamAsync, {
+    streamId: stream._id,
+  });
+}
+
 async function scheduleStreamDeletion(
   ctx: MutationCtx,
   streamId: Id<"streamingMessages">,
@@ -703,6 +743,7 @@ async function deletePageForStreamId(
   if (deltas.isDone) {
     const stream = await ctx.db.get("streamingMessages", args.streamId);
     if (stream) {
+      spend(budget, stream);
       await releaseStreamFileOwnership(ctx, stream);
       await cleanupTimeoutFn(ctx, stream);
       if (
@@ -738,7 +779,7 @@ export async function releaseStreamFileOwnershipByIds(
 export async function deleteStreamsPageForThreadId(
   ctx: MutationCtx,
   args: { threadId: Id<"threads">; streamOrder?: number; deltaCursor?: string },
-  budget?: DeleteBudget,
+  budget = deleteBudget(MAX_DELTAS_PER_REQUEST),
 ) {
   const allStreamMessages =
     schema.tables.streamingMessages.validator.fields.state.members
@@ -762,22 +803,33 @@ export async function deleteStreamsPageForThreadId(
   if (!streamMessage) {
     // A live stream's writer conflicts with any read of its deltas, so it is
     // aborted and left to its own cleanup, last so that no later page in this
-    // transaction reads them. All of them at once, since a later step would
-    // find the ones aborted here and read their deltas.
-    const live = await ctx.db
+    // transaction reads them. All of them at once when the budget reaches
+    // them all, told by reading one past it, since a later step would find
+    // the ones aborted here and read their deltas. Past the budget, a later
+    // step does, after their writers were told to stop.
+    const live: Doc<"streamingMessages">[] = [];
+    let isDone = true;
+    for await (const liveStream of ctx.db
       .query("streamingMessages")
       .withIndex("threadId_state_order_stepOrder", (q) =>
         q.eq("threadId", args.threadId).eq("state.kind", "streaming"),
-      )
-      .collect();
+      )) {
+      if (live.length > 0 && (budget.rows <= 0 || budget.bytes <= 0)) {
+        isDone = false;
+        break;
+      }
+      live.push(liveStream);
+      spend(budget, liveStream);
+    }
     for (const liveStream of live) {
       await settleStream(ctx, liveStream, {
         kind: "aborted",
         reason: "Thread deleted",
       });
     }
-    return { isDone: true, streamOrder: undefined, deltaCursor: undefined };
+    return { isDone, streamOrder: undefined, deltaCursor: undefined };
   }
+  spend(budget, streamMessage);
   await endDeletedStreamReply(ctx, streamMessage._id);
   const result = await deletePageForStreamId(
     ctx,

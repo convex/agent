@@ -47,6 +47,7 @@ import {
   vVectorId,
 } from "./vector/tables.js";
 import { changeRefcount } from "./files.js";
+import * as generations from "./generations.js";
 import { leaveOutText, withText } from "../messageText.js";
 import {
   getInScope,
@@ -56,10 +57,12 @@ import {
   abortStreamsAtOrder,
   createStream,
   holdForFill,
+  removeStream,
   scheduleStreamCleanup,
   settleStream,
 } from "./streams.js";
 import { partial } from "convex-helpers/validators";
+import { cancelQueued, heldFrom, turnOfRow, turnsAt } from "./stamps.js";
 import {
   APPROVAL_LOOKUP_MESSAGES,
   planToolCallResponses,
@@ -105,7 +108,30 @@ export async function reportSavedMessages(
   }
 }
 
-function publicMessage(message: Doc<"messages">): MessageDoc {
+/** A save's restart of the pending rows at its order, but its own. */
+export async function restartPending(
+  ctx: MutationCtx,
+  pendingMessages: Doc<"messages">[],
+  own: Id<"messages"> | undefined,
+): Promise<SavedMessage[]> {
+  const restarted: Doc<"messages">[] = [];
+  for (const m of pendingMessages) {
+    if (m._id === own) continue;
+    if (await heldFrom(ctx, m)) continue;
+    restarted.push(m);
+  }
+  const saved = await failPending(
+    ctx,
+    restarted.filter((m) => !m.streamId),
+    "Restarting",
+  );
+  for (const m of restarted) {
+    if (m.streamId) await endOrphanedReply(ctx, m, "Restarting");
+  }
+  return saved;
+}
+
+export function publicMessage(message: Doc<"messages">): MessageDoc {
   const {
     parentMessageId: _parentMessageId,
     stepId: _stepId,
@@ -113,9 +139,85 @@ function publicMessage(message: Doc<"messages">): MessageDoc {
     streamId: _streamId,
     generationId: _generationId,
     fillFrom: _fillFrom,
+    turnId: _turnId,
+    step: _step,
+    turnPrompt: _turnPrompt,
+    answer: _answer,
     ...doc
   } = withText(message);
   return withDerivedReasoning(doc);
+}
+
+export const REPLACED = "Replaced by a new answer to its prompt";
+
+/**
+ * The prompt's answer leaves the thread: the turn its pointer names ends, and
+ * the rows that turn wrote answering the prompt, the rows answering those,
+ * and their turns' streams at the order are deleted and reported. A row
+ * answering the prompt that no turn wrote stays.
+ */
+export async function replaceAnswer(
+  ctx: MutationCtx,
+  prompt: Doc<"messages">,
+  onSaveMessages: string | undefined,
+) {
+  const answer = prompt.answer;
+  if (answer === undefined) return;
+  const turn = await getInScope(ctx, "turns", answer, {
+    threadId: prompt.threadId,
+  });
+  if (turn && turn.status !== "ended") {
+    await ctx.db.patch(
+      "turns",
+      turn._id,
+      generations.ended("replaced", REPLACED, onSaveMessages),
+    );
+    await cancelQueued(ctx, turn.job.id);
+  }
+  const rows = await orderedMessagesStream(ctx, {
+    threadId: prompt.threadId,
+    sortOrder: "asc",
+    startOrder: prompt.order,
+    startOrderBound: "eq",
+    afterStepOrder: prompt.stepOrder,
+  }).collect();
+  const gone = new Set<Id<"messages"> | undefined>();
+  const owners = new Set<string | undefined>([answer]);
+  const deleted: Doc<"messages">[] = [];
+  // A row comes after the row it answers.
+  for (const row of rows) {
+    const parent = row.parentMessageId;
+    if (
+      !(gone.has(parent) || (parent === prompt._id && row.turnId === answer))
+    ) {
+      continue;
+    }
+    gone.add(row._id);
+    if (row.turnId) owners.add(row.turnId);
+    deleted.push(row);
+    await deleteMessage(ctx, row);
+  }
+  for (const kind of ["streaming", "finished", "aborted"] as const) {
+    const streams = await ctx.db
+      .query("streamingMessages")
+      .withIndex("threadId_state_order_stepOrder", (q) =>
+        q
+          .eq("threadId", prompt.threadId)
+          .eq("state.kind", kind)
+          .eq("order", prompt.order),
+      )
+      .collect();
+    for (const stream of streams) {
+      if (owners.has(stream.turnId)) {
+        await removeStream(ctx, stream);
+      }
+    }
+  }
+  await reportSavedMessages(
+    ctx,
+    onSaveMessages,
+    deleted.map((doc) => ({ kind: "delete" as const, doc })),
+  );
 }
 
 export async function deleteMessage(
@@ -145,25 +247,32 @@ async function stopGenerationsAtDeleted(
 ) {
   const seen = new Set<string>();
   const failed: SavedMessage[] = [];
+  const prompted: Doc<"turns">[] = [];
   for (const message of deleted) {
     if (!message) continue;
+    // A turn before its first save has no row here: its prompt finds it.
+    if (message.turnPrompt) prompted.push(...(await turnsAt(ctx, message._id)));
     const key = `${message.threadId}:${message.order}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    await abortStreamsAtOrder(ctx, {
-      threadId: message.threadId,
-      order: message.order,
-      reason: "Message deleted",
-    });
-    failed.push(
-      ...(await failPending(
-        ctx,
-        await pendingAt(ctx, message),
-        "Message deleted",
-      )),
+    const pending: Doc<"messages">[] = [];
+    const held = new Set<Id<"streamingMessages">>();
+    for (const row of await pendingAt(ctx, message)) {
+      if (!(await heldFrom(ctx, row))) pending.push(row);
+      else if (row.streamId) held.add(row.streamId);
+    }
+    await abortStreamsAtOrder(
+      ctx,
+      {
+        threadId: message.threadId,
+        order: message.order,
+        reason: "Message deleted",
+      },
+      held,
     );
+    failed.push(...(await failPending(ctx, pending, "Message deleted")));
   }
-  return failed;
+  return { failed, prompted };
 }
 
 async function failPending(
@@ -199,8 +308,14 @@ export const deleteByIds = mutation({
         return null;
       }),
     );
-    const failed = await stopGenerationsAtDeleted(ctx, deleted);
+    const { failed, prompted } = await stopGenerationsAtDeleted(ctx, deleted);
     const found = deleted.filter((m) => m !== null);
+    await generations.endTurnsDeleted(
+      ctx,
+      found,
+      prompted,
+      args.onSaveMessages,
+    );
     await reportSavedMessages(ctx, args.onSaveMessages, [
       ...found.map((doc) => ({ kind: "delete" as const, doc })),
       ...failed,
@@ -222,11 +337,21 @@ const STREAM_RECOVERY_FAILURE =
  * generation's: only a generation's own ending ends it (endRowStream). The
  * row's fill mark is what the caller passes, so any write but an orphan's
  * ending clears it, and the pending fill writes nothing. A failed row keeps no
- * vector, and a vector the row no longer names is deleted.
+ * vector, and a vector the row no longer names is deleted. A replace keeps
+ * only the turn stamps in `next`, and the row's own prompt stamps.
  */
-async function writeMessage(
+export async function writeMessage(
   ctx: MutationCtx,
-  stored: Doc<"messages">,
+  stored: Pick<
+    Doc<"messages">,
+    | "_id"
+    | "status"
+    | "streamId"
+    | "generationId"
+    | "embeddingId"
+    | "turnPrompt"
+    | "answer"
+  >,
   next: Partial<WithoutSystemFields<Doc<"messages">>>,
   write: "patch" | "replace" = "patch",
 ) {
@@ -253,6 +378,8 @@ async function writeMessage(
       streamId: leaves ? undefined : stored.streamId,
       generationId: leaves ? undefined : stored.generationId,
       fillFrom,
+      turnPrompt: stored.turnPrompt,
+      answer: stored.answer,
     });
   } else {
     const embedding =
@@ -342,7 +469,13 @@ export const deleteByOrder = mutation({
       })
       .take(64);
     await Promise.all(messages.map((m) => deleteMessage(ctx, m)));
-    const failed = await stopGenerationsAtDeleted(ctx, messages);
+    const { failed, prompted } = await stopGenerationsAtDeleted(ctx, messages);
+    await generations.endTurnsDeleted(
+      ctx,
+      messages,
+      prompted,
+      args.onSaveMessages,
+    );
     await reportSavedMessages(ctx, args.onSaveMessages, [
       ...messages.map((doc) => ({ kind: "delete" as const, doc })),
       ...failed,
@@ -375,6 +508,14 @@ const addMessagesArgs = {
   pendingMessageId: v.optional(v.id("messages")),
   // The generation saving: stamped on the pending message the save adds.
   generationId: v.optional(v.string()),
+  // A turn's handle: this begin opens the generation that answers the turn.
+  turn: v.optional(v.string()),
+  // With the turn's handle: the turn's generation saving a step, and the
+  // step. A pending message the save adds opens the next step.
+  generation: v.optional(v.number()),
+  step: v.optional(v.number()),
+  // Starts a turn at the saved prompt: the action to schedule.
+  generate: v.optional(v.string()),
   // if set to true, these messages will not show up in text or vector search
   // results for the userId
   hideFromUserIdSearch: v.optional(v.boolean()),
@@ -398,12 +539,46 @@ const addMessagesArgs = {
 };
 export const addMessages = mutation({
   args: addMessagesArgs,
-  handler: (ctx, args) => addMessagesHandler(ctx, args),
+  handler: async (ctx, args): Promise<Saved> => {
+    const pending = args.pendingMessageId
+      ? await getInScope(ctx, "messages", args.pendingMessageId, {
+          threadId: args.threadId,
+        })
+      : null;
+    if (
+      args.generate !== undefined ||
+      args.turn !== undefined ||
+      pending?.turnId
+    ) {
+      return generations.save(ctx, args, pending);
+    }
+    return addMessagesHandler(ctx, args, undefined, undefined, pending);
+  },
   returns: v.object({
     messages: v.array(vMessageDoc),
     streamId: v.optional(v.id("streamingMessages")),
+    // Internal and unstable: what a durable job's generation was handed.
+    resume: v.optional(v.any()),
   }),
 });
+
+export { addMessagesArgs };
+
+export type Saved = {
+  messages: MessageDoc[];
+  streamId?: Id<"streamingMessages">;
+  resume?: unknown;
+};
+
+/**
+ * A durable save's stamps: its turn, its rows' step, and the step of the
+ * pending row it adds, if the turn opened one.
+ */
+export type Stamp = {
+  turnId?: Id<"turns">;
+  step?: number;
+  next?: number;
+};
 
 function incrementMessagePosition(value: number, field: "order" | "stepOrder") {
   assert(
@@ -413,12 +588,16 @@ function incrementMessagePosition(value: number, field: "order" | "stepOrder") {
   return value + 1;
 }
 
-async function addMessagesHandler(
+export async function addMessagesHandler(
   ctx: MutationCtx,
   args: ObjectType<typeof addMessagesArgs>,
   // For a caller that already read the prompt and its order's last step.
   prompt?: { message: Doc<"messages">; lastStepOrder: number },
-) {
+  // Set by the durable module, which decided the save's role already.
+  stamp?: Stamp,
+  // The pending message, which every caller filling one read already.
+  pendingMessage: Doc<"messages"> | null = null,
+): Promise<Saved> {
   const threadId = args.threadId;
   const thread = await ctx.db.get("threads", threadId);
   // A deleted thread took the prompt with it.
@@ -441,6 +620,10 @@ async function addMessagesHandler(
     onSaveMessages,
     createStream: streamToCreate,
     generationId,
+    turn: _turn,
+    generation: _generation,
+    step: _step,
+    generate: _generate,
     ...rest
   } = args;
   const promptMessage =
@@ -486,19 +669,9 @@ async function addMessagesHandler(
           )
           .order("desc")
           .take(100);
-    const restarted = pendingMessages.filter(
-      (m) => !pendingMessageId || m._id !== pendingMessageId,
-    );
     saved.push(
-      ...(await failPending(
-        ctx,
-        restarted.filter((m) => !m.streamId),
-        "Restarting",
-      )),
+      ...(await restartPending(ctx, pendingMessages, pendingMessageId)),
     );
-    for (const m of restarted) {
-      if (m.streamId) await endOrphanedReply(ctx, m, "Restarting");
-    }
   }
   const finishing = finishStreamId
     ? await getInScope(ctx, "streamingMessages", finishStreamId, { threadId })
@@ -508,7 +681,6 @@ async function addMessagesHandler(
   }
   let order, stepOrder;
   const orders = orderAllocator(ctx, threadId);
-  let pendingMessage: Doc<"messages"> | null = null;
   let fail = false;
   let error: string | undefined;
   const startsAtNextOrder = requestedOrder === "next";
@@ -532,11 +704,6 @@ async function addMessagesHandler(
       error = promptMessage.error ?? error ?? "The prompt message failed";
     }
     order = promptMessage.order;
-    if (pendingMessageId) {
-      pendingMessage = await getInScope(ctx, "messages", pendingMessageId, {
-        threadId,
-      });
-    }
     // A pending row filled at its prompt is read already: only what follows it is read.
     const after =
       pendingMessage?.order === order ? pendingMessage.stepOrder : undefined;
@@ -548,9 +715,6 @@ async function addMessagesHandler(
       promptMessage.stepOrder;
   } else if (pendingMessageId) {
     // What fills a pending message stays in its turn.
-    pendingMessage = await getInScope(ctx, "messages", pendingMessageId, {
-      threadId,
-    });
     assert(pendingMessage, `Pending msg ${pendingMessageId} not found`);
     order = pendingMessage.order;
     stepOrder =
@@ -565,6 +729,8 @@ async function addMessagesHandler(
     order = maxMessage?.order ?? -1;
     stepOrder = maxMessage?.stepOrder ?? -1;
   }
+  // Every row the save inserts answers what the row it fills answers.
+  const parentMessageId = promptMessageId ?? pendingMessage?.parentMessageId;
   const toReturn: Doc<"messages">[] = [];
   let streamId: Id<"streamingMessages"> | undefined;
   if (embeddings) {
@@ -597,7 +763,7 @@ async function addMessagesHandler(
       ...rest,
       ...message,
       embeddingId,
-      parentMessageId: promptMessageId,
+      parentMessageId,
       userId,
       tool: isTool(message.message),
       text,
@@ -611,9 +777,6 @@ async function addMessagesHandler(
     // If there is a pending message, we replace that one with the first message
     // and subsequent ones will follow the regular order/subOrder advancement.
     if (i === 0 && pendingMessageId) {
-      pendingMessage ??= await getInScope(ctx, "messages", pendingMessageId, {
-        threadId,
-      });
       assert(pendingMessage, `Pending msg ${pendingMessageId} not found`);
       if (pendingMessage.status === "success") {
         throw new ConvexError(
@@ -651,6 +814,9 @@ async function addMessagesHandler(
           ...messageDoc,
           order: pendingMessage.order,
           stepOrder: pendingMessage.stepOrder,
+          // Only the turn's own generation fills its row as the turn's.
+          turnId: stamp?.turnId,
+          step: stamp?.step,
         },
         "replace",
       );
@@ -683,6 +849,7 @@ async function addMessagesHandler(
         order,
         stepOrder,
         onSaveMessages,
+        turnId: stamp?.turnId,
       });
     }
     const messageId = await ctx.db.insert("messages", {
@@ -698,6 +865,12 @@ async function addMessagesHandler(
       ...(generationId && messageDoc.status === "pending"
         ? { generationId }
         : {}),
+      // A step's pending row is the next step; what fills a step is that step.
+      turnId: stamp?.turnId,
+      step:
+        messageDoc.status === "pending"
+          ? (stamp?.next ?? stamp?.step)
+          : stamp?.step,
     });
     if (message.fileIds) {
       await changeRefcount(ctx, [], message.fileIds);
@@ -848,7 +1021,7 @@ export async function getMaxMessage(
   }).first();
 }
 
-function orderedMessagesStream(
+export function orderedMessagesStream(
   ctx: QueryCtx,
   args: {
     threadId: Id<"threads">;
@@ -899,12 +1072,27 @@ export const finalizeMessage = mutation({
     onSaveMessages: vOnSaveMessages,
   },
   returns: v.null(),
-  handler: async (ctx, { messageId, result, onSaveMessages }) => {
+  handler: async (ctx, args): Promise<null> => {
+    const { messageId, result, onSaveMessages } = args;
     const stored = await ctx.db.get("messages", messageId);
     assert(stored, `Message ${messageId} not found`);
     await finalizePending(ctx, stored, result, onSaveMessages);
     return null;
   },
+});
+
+/**
+ * Runs the job of the thread's newest turn (or the prompt's) again when it
+ * threw or crashed. True when the turn's job runs after it.
+ */
+export const retryGeneration = mutation({
+  args: {
+    threadId: v.id("threads"),
+    promptMessageId: v.optional(v.id("messages")),
+    onSaveMessages: vOnSaveMessages,
+  },
+  returns: v.boolean(),
+  handler: (ctx, args): Promise<boolean> => generations.retry(ctx, args),
 });
 
 /**
@@ -919,13 +1107,40 @@ export const finalizeGeneration = mutation({
     generationId: v.string(),
     result: vEnding,
     onSaveMessages: vOnSaveMessages,
+    // A turn's generation's id and failure: a retry may answer a retryable
+    // one, a final one is the turn's answer.
+    generation: v.optional(v.number()),
+    failure: v.optional(v.union(v.literal("retryable"), v.literal("final"))),
   },
   returns: v.null(),
-  handler: async (ctx, { generationId, result, onSaveMessages, ...at }) => {
+  handler: async (
+    ctx,
+    { generationId, generation, result, onSaveMessages, failure, ...at },
+  ) => {
     const pending = (await pendingAt(ctx, at)).find(
       (m) => m.generationId === generationId,
     );
-    if (pending) await finalizePending(ctx, pending, result, onSaveMessages);
+    const end = async () => {
+      if (pending) await finalizePending(ctx, pending, result, onSaveMessages);
+    };
+    // Only a turn's generation, failing, passes its id and failure.
+    if (generation === undefined) await end();
+    else {
+      assert(
+        result.status === "failed",
+        "Only a failed result ends a turn's generation here",
+      );
+      await generations.generationFailed(ctx, {
+        handle: generationId,
+        generation,
+        threadId: at.threadId,
+        failure: {
+          kind: failure ?? "retryable",
+          reason: result.error,
+        },
+        end,
+      });
+    }
     return null;
   },
 });
@@ -937,21 +1152,33 @@ export const finalizeGeneration = mutation({
  * may still be adding. The row keeps the stream as its mark: what the stream
  * carried follows in a transaction of its own, _fillEnded, which reports the
  * reply to the hook its stream started with, once.
+ * A durable turn's reply is reported to the turn's hook instead: the call
+ * that ended the turn, or the one that sent it.
  */
 export async function endOrphanedReply(
   ctx: MutationCtx,
   reply: Doc<"messages">,
   error: string,
 ) {
-  const streamId = reply.streamId!;
-  const stream = await ctx.db.get("streamingMessages", streamId);
+  const stream =
+    reply.streamId && (await ctx.db.get("streamingMessages", reply.streamId));
+  const turn = await turnOfRow(ctx, reply);
+  const hook = reply.turnId
+    ? (turn?.outcome?.onSaveMessages ?? turn?.onSaveMessages)
+    : stream?.onSaveMessages;
+  if (!reply.streamId) {
+    // A turn's generateText reply has no stream to recover.
+    await markPendingMessageFailed(ctx, reply, error, hook);
+    return;
+  }
   if (stream) await holdForFill(ctx, stream, error);
-  await failPending(ctx, [reply], error, streamId);
+  await failPending(ctx, [reply], error, reply.streamId);
   await ctx.scheduler.runAfter(0, internal.messages._fillEnded, {
     messageId: reply._id,
-    stream: streamId,
+    stream: reply.streamId,
     error,
-    onSaveMessages: stream?.onSaveMessages,
+    onSaveMessages: hook,
+    begun: turn?.generations,
   });
 }
 
@@ -967,11 +1194,17 @@ export const _fillEnded = internalMutation({
     stream: v.id("streamingMessages"),
     error: v.string(),
     onSaveMessages: vOnSaveMessages,
+    // A turn row's: how many generations had begun when it ended. A begin
+    // since reopened the row, and its writer reports it.
+    begun: v.optional(v.number()),
   },
   returns: v.null(),
-  handler: async (ctx, { messageId, stream, error, onSaveMessages }) => {
+  handler: async (ctx, { messageId, stream, error, onSaveMessages, begun }) => {
     const reply = await ctx.db.get("messages", messageId);
-    if (reply?.fillFrom === stream) {
+    const filling = reply?.fillFrom === stream;
+    const turn =
+      filling && begun !== undefined ? await turnOfRow(ctx, reply) : null;
+    if (filling && (turn === null || turn.generations === begun)) {
       let recovered = null;
       try {
         const transactionLimits = await recoveryLimits(ctx);
@@ -1142,14 +1375,22 @@ export const _recoverReply = internalMutation({
         `Recovered ${messages.length} messages, more than ${maxMessages}`,
       );
     }
-    const saved = await addMessagesHandler(ctx, {
-      messages,
-      threadId: message.threadId,
-      agentName: message.agentName,
-      failPendingSteps: false,
-      pendingMessageId: messageId,
-      userId: message.userId,
-    });
+    const saved = await addMessagesHandler(
+      ctx,
+      {
+        messages,
+        threadId: message.threadId,
+        agentName: message.agentName,
+        failPendingSteps: false,
+        pendingMessageId: messageId,
+        userId: message.userId,
+      },
+      undefined,
+      // What the reply's own stream carried: a turn's row stays the turn's
+      // step, so a retry runs the step again instead of skipping it.
+      { turnId: message.turnId, step: message.step },
+      message,
+    );
     await releaseStreamFileOwnershipByIds(ctx, streamsToRelease);
     return saved.messages;
   },
@@ -1551,9 +1792,10 @@ export const cloneMessageBatch = internalMutation({
               threadId: args.targetThreadId,
             });
           }
-          // parentMessageId would point into the source thread. Nothing
-          // reads it yet, and remapping needs the parent copied first, which
-          // descending batches do not guarantee, so the copy carries none.
+          // parentMessageId would point into the source thread, and
+          // remapping needs the parent copied first, which descending batches
+          // do not guarantee, so the copy carries none, nor a prompt's
+          // answer: a turn at a copied prompt replaces nothing.
           const copyId = await ctx.db.insert("messages", {
             ...omit(m, [
               "_id",
@@ -1565,6 +1807,10 @@ export const cloneMessageBatch = internalMutation({
               "streamId",
               "generationId",
               "fillFrom",
+              "turnId",
+              "step",
+              "turnPrompt",
+              "answer",
             ]),
             // Nothing will finish the copy of a reply still in progress.
             ...(m.status === "pending"

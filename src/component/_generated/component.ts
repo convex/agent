@@ -135,6 +135,31 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
     };
+    generations: {
+      returned: FunctionReference<
+        "mutation",
+        "internal",
+        { error?: string; threadId: string; turn: string },
+        null,
+        Name
+      >;
+      runMutation: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          args: any;
+          content?: any;
+          generation: number;
+          handle: string;
+          step: number;
+          threadId: string;
+          toolCallId: string;
+          turn: string;
+        },
+        any,
+        Name
+      >;
+    };
     messages: {
       addMessages: FunctionReference<
         "mutation",
@@ -167,6 +192,8 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           };
           failPendingSteps?: boolean;
           finishStreamId?: string;
+          generate?: string;
+          generation?: number;
           generationId?: string;
           hideFromUserIdSearch?: boolean;
           messages: Array<{
@@ -927,7 +954,9 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           order?: number | "next";
           pendingMessageId?: string;
           promptMessageId?: string;
+          step?: number;
           threadId: string;
+          turn?: string;
           userId?: string;
         },
         {
@@ -1696,6 +1725,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               | { message: string; type: "other" }
             >;
           }>;
+          resume?: any;
           streamId?: string;
         },
         Name
@@ -2003,6 +2033,8 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
+          failure?: "retryable" | "final";
+          generation?: number;
           generationId: string;
           onSaveMessages?: string;
           order: number;
@@ -3563,6 +3595,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           threadId: string;
         },
         { messageId: string },
+        Name
+      >;
+      retryGeneration: FunctionReference<
+        "mutation",
+        "internal",
+        { onSaveMessages?: string; promptMessageId?: string; threadId: string },
+        boolean,
         Name
       >;
       searchMessages: FunctionReference<
