@@ -104,6 +104,14 @@ const chat = new Agent(components.agent, {
       inputSchema: z.object({ item: z.string() }),
       mutation: placeRef,
     }),
+    approvedLookup: createTool({
+      inputSchema: z.object({}),
+      needsApproval: true,
+      execute: async () => {
+        lookups++;
+        return "found";
+      },
+    }),
     lookup: createTool({
       inputSchema: z.object({}),
       execute: async () => {
@@ -176,8 +184,35 @@ async function sent(name = "respond") {
   return {
     /** Runs what is due now, and nothing that waits for a delay. */
     now: () => t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1)),
+    /** Runs what is due once `ms` pass, and nothing later. */
+    after: async (ms: number) => {
+      vi.advanceTimersByTime(ms);
+      await t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
+    },
     /** Runs everything, however far in the future. */
     drain: () => t.finishAllScheduledFunctions(vi.runAllTimers),
+    approve: async () => {
+      const docs = (
+        await t.query((ctx) =>
+          ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+            threadId,
+            order: "asc",
+          }),
+        )
+      ).page as MessageDoc[];
+      const request = docs
+        .flatMap((m): { type: string; approvalId?: string }[] =>
+          Array.isArray(m.message?.content) ? (m.message.content as never) : [],
+        )
+        .find((p) => p.type === "tool-approval-request")!;
+      await t.mutation((ctx) =>
+        chat.approveToolCall(ctx, {
+          threadId,
+          approvalId: request.approvalId!,
+          generate: job(name),
+        }),
+      );
+    },
     replies: async () =>
       (
         (
@@ -417,5 +452,144 @@ test("a timeout runs again by itself, even after a step that ran an execute tool
       ["success", undefined],
       ["success", "Found."],
     ],
+  });
+});
+
+/**
+ * Until restored, a job dies where its generation fails, reporting nothing:
+ * no return, no failure, and its stream left streaming, as in a crash.
+ */
+function crashing(also: { messages?: string[]; threads?: string[] } = {}) {
+  const real = chat.component;
+  const without = <T extends object>(module: T, ...names: string[]) =>
+    new Proxy(module, {
+      get: (target, key) =>
+        (target as Record<string | symbol, unknown>)[
+          names.includes(key as string) ? "missing" : key
+        ],
+    });
+  const hidden = {
+    generations: without(real.generations, "returned"),
+    messages: without(
+      real.messages,
+      "finalizeGeneration",
+      ...(also.messages ?? []),
+    ),
+    streams: without(real.streams, "fail", "finish"),
+    threads: without(real.threads, ...(also.threads ?? [])),
+  };
+  chat.component = new Proxy(real, {
+    get: (target, key) =>
+      (hidden as Record<string | symbol, unknown>)[key] ??
+      (target as Record<string | symbol, unknown>)[key],
+  });
+  return () => (chat.component = real);
+}
+
+test("a job that crashed mid-stream runs again by itself", async () => {
+  const s = await sent();
+  steps.push(
+    {
+      parts: answer("Half an answer").slice(0, 3),
+      cut: new Error("terminated"),
+    },
+    answer("Hello."),
+  );
+  const restore = crashing();
+  await s.now();
+  restore();
+  await s.drain();
+  expect({ modelCalls, replies: await s.replies() }).toEqual({
+    modelCalls: 2,
+    replies: [["success", "Hello."]],
+  });
+});
+
+test("a job that crashed after a mutation tool ran runs again, the mutation once", async () => {
+  const s = await sent();
+  steps.push(
+    call("place", { item: "book" }),
+    { parts: answer("Placed.").slice(0, 3), cut: new Error("terminated") },
+    answer("Placed."),
+  );
+  const restore = crashing();
+  await s.now();
+  restore();
+  await s.drain();
+  expect({
+    orders: (await s.orders()).length,
+    last: (await s.replies()).at(-1),
+  }).toEqual({ orders: 1, last: ["success", "Placed."] });
+});
+
+test.each(["an execute tool ran in its step", "it set retryFailures: false"])(
+  "a crash ends the reply failed and waits for retryGeneration when %s",
+  async (why) => {
+    const manual = why.startsWith("it set");
+    const s = await sent(manual ? "manual" : "respond");
+    cutAfterLookup = !manual;
+    steps.push(
+      manual
+        ? { parts: answer("Half").slice(0, 3), cut: new Error("cut") }
+        : call("lookup"),
+    );
+    const restore = crashing();
+    await s.now();
+    restore();
+    const ran = { lookups, modelCalls };
+    steps.push(answer("Found."));
+    await s.drain();
+    expect({
+      lookups,
+      modelCalls,
+      last: (await s.replies()).at(-1)![0],
+    }).toEqual({ ...ran, last: "failed" });
+    steps = manual ? steps : [call("lookup"), answer("Found.")];
+    expect(await s.retry()).toBe(true);
+    await s.drain();
+    expect((await s.replies()).at(-1)).toEqual(["success", "Found."]);
+  },
+);
+
+test("a rerun that crashed before it began its reply is noticed too", async () => {
+  const s = await sent();
+  steps.push(
+    {
+      parts: answer("Half an answer").slice(0, 3),
+      cut: new Error("terminated"),
+    },
+    answer("Hello."),
+  );
+  let restore = crashing();
+  await s.now();
+  restore();
+  restore = crashing({ threads: ["getThread"] });
+  await s.after(10 * 60_000);
+  await s.after(2_000);
+  restore();
+  await s.drain();
+  expect({ modelCalls, replies: await s.replies() }).toEqual({
+    modelCalls: 2,
+    replies: [["success", "Hello."]],
+  });
+});
+
+test("a crash after an approved execute tool ran waits for retryGeneration", async () => {
+  const s = await sent();
+  steps.push(call("approvedLookup"));
+  await s.drain();
+  await s.approve();
+  const restore = crashing({ messages: ["answerApprovals"] });
+  await s.now();
+  restore();
+  steps.push(answer("Done."));
+  await s.drain();
+  const crashed = { lookups, modelCalls, last: (await s.replies()).at(-1)![0] };
+  expect(await s.retry()).toBe(true);
+  await s.drain();
+  expect({ crashed, lookups, last: (await s.replies()).at(-1) }).toEqual({
+    crashed: { lookups: 1, modelCalls: 1, last: "failed" },
+    lookups: 1,
+    last: ["success", "Done."],
   });
 });

@@ -89,6 +89,12 @@ export async function runTurnJob(
     ? undefined
     : "retryable";
   try {
+    if (!retryFailures) {
+      await ctx.runMutation(component.generations.holdCrash, {
+        threadId,
+        turn,
+      });
+    }
     await run();
   } catch (e) {
     error = errorToString(e);
@@ -147,6 +153,13 @@ export type GenerationState = {
   ran: Set<string>;
   /** The current step started an `execute` tool, which a rerun runs again. */
   executed?: boolean;
+  /**
+   * Called with a step's tool calls before they run, so a crash after an
+   * `execute` tool started waits for retryGeneration.
+   */
+  beforeCalls?: (
+    calls: { toolCallId: string; toolName: string }[],
+  ) => Promise<void>;
   /**
    * What the running step's replayed calls gave the model, by call. A later
    * real step may reuse a replayed call's id.
@@ -428,6 +441,12 @@ function partsOf(step: Step): LanguageModelV4StreamPart[] {
   return parts;
 }
 
+/** The calls the app's tools run: the provider runs its own. */
+const callsIn = (content: LanguageModelV4Content[]) =>
+  content.flatMap((part) =>
+    part.type === "tool-call" && !part.providerExecuted ? [part] : [],
+  );
+
 function replayed(
   model: LanguageModelV4,
   step: Step,
@@ -436,10 +455,12 @@ function replayed(
   const wrapped = Object.create(model) as LanguageModelV4;
   wrapped.doGenerate = async () => {
     state.content = step.content;
+    await state.beforeCalls?.(callsIn(step.content));
     return { ...step, warnings: step.warnings ?? [] };
   };
   wrapped.doStream = async () => {
     state.content = step.content;
+    await state.beforeCalls?.(callsIn(step.content));
     const parts = partsOf(step);
     return {
       stream: new ReadableStream({
@@ -477,6 +498,7 @@ function recording(
     state.ran = new Set();
     const result = await model.doGenerate(options);
     state.content = result.content.filter(kept);
+    await state.beforeCalls?.(callsIn(result.content));
     return result;
   };
   wrapped.doStream = async (options) => {
@@ -495,7 +517,7 @@ function recording(
           LanguageModelV4StreamPart,
           LanguageModelV4StreamPart
         >({
-          transform(part, controller) {
+          async transform(part, controller) {
             if (part.type === "text-start" || part.type === "reasoning-start") {
               open.set(part.id, {
                 type: part.type === "text-start" ? "text" : "reasoning",
@@ -524,6 +546,9 @@ function recording(
               });
             } else if (kept(part)) {
               state.content.push(part as LanguageModelV4Content);
+            }
+            if (part.type === "tool-call") {
+              await state.beforeCalls?.(callsIn([part]));
             }
             controller.enqueue(part);
           },
