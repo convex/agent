@@ -213,7 +213,8 @@ const charge = createTool({
 
 `idempotencyKey()` saves the model's tool calls before it returns. A retry runs
 the same call with the same key and input, so the API ignores the repeat. It
-throws in a plain generation, where a retry asks the model for new calls.
+throws in a plain generation, where a retry asks the model for new calls, except
+in an approved call: its key is its approval's.
 
 For an API with no such key, have a `mutation` tool schedule the action that
 calls it. The mutation runs once, so the action is scheduled once:
