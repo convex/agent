@@ -764,7 +764,9 @@ async function saveOnce(
  * A key's row and its messages still left. A key is scoped by the userId its
  * save passed, not by the thread's, which can change. A save passing a userId
  * also repeats one that passed none, unless that one's messages are another
- * user's. A key that filled a pending message refuses to fill another.
+ * user's. A save passing none also repeats one 0.7.12-beta.0 kept under the
+ * thread's owner, whose messages are the owner's. A key that filled a pending
+ * message refuses to fill another.
  */
 async function savedWithKey(
   ctx: QueryCtx,
@@ -790,13 +792,20 @@ async function savedWithKey(
     return { earlier, rows: rows.flatMap((row) => (row ? [row] : [])) };
   };
   let found = await inScope(userId);
-  if (userId !== undefined && found.rows.length === 0) {
-    const unowned = await inScope(undefined);
-    if (
-      unowned.rows.length > 0 &&
-      unowned.rows.every((row) => !row.userId || row.userId === userId)
-    ) {
-      found = unowned;
+  // Another scope's row repeats only if its messages are all the user's.
+  const fallBack = async (
+    scope: string | undefined,
+    owns: (row: Doc<"messages">) => boolean,
+  ) => {
+    const other = await inScope(scope);
+    if (other.rows.length > 0 && other.rows.every(owns)) found = other;
+  };
+  if (found.rows.length === 0) {
+    if (userId !== undefined) {
+      await fallBack(undefined, (row) => !row.userId || row.userId === userId);
+    } else {
+      const owner = (await ctx.db.get("threads", args.threadId))?.userId;
+      if (owner) await fallBack(owner, (row) => row.userId === owner);
     }
   }
   const { earlier, rows } = found;
