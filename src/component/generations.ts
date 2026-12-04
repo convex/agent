@@ -406,10 +406,13 @@ async function endReturned(
     await endTurn(ctx, turn, failed, error, how);
   } else if (failure) {
     await endTurn(ctx, turn, failed, failure.reason, how);
+  } else if (turn.openStep !== undefined) {
+    // It returned with its step open, as a retry whose stopWhen ends before
+    // it does: a retry may answer it.
+    await endTurn(ctx, turn, failed, UNANSWERED, how);
   } else {
     // Its last save closed its step: it answered.
-    const reason = turn.openStep === undefined ? ANSWERED : UNANSWERED;
-    await endTurn(ctx, turn, "answered", reason, how);
+    await endTurn(ctx, turn, "answered", ANSWERED, how);
   }
 }
 
@@ -817,6 +820,16 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
       hook: rest.onSaveMessages,
     });
   }
+  // The thread's other live turns whose job crashed with no stream left to
+  // time out, before its begin or after its generation ended, are noticed
+  // here.
+  const live = await ctx.db
+    .query("turns")
+    .withIndex("threadId_status_order", (q) =>
+      q.eq("threadId", rest.threadId).eq("status", "live"),
+    )
+    .collect();
+  for (const turn of live) await crashed(ctx, turn);
   // A retry reaches only a prompt's newest turn. A continuation's prompt is
   // its anchor. The prompt's open turns ended above.
   for (const old of await turnsAt(ctx, prompt._id)) {

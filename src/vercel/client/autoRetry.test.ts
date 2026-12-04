@@ -76,6 +76,8 @@ let repairs = 0;
 /** What transfers sent, which a transfer over 100 in all needs approval for. */
 let spent = 0;
 let transfers = 0;
+// The planned job's step limit, read as each of its attempts starts.
+let stepLimit = 3;
 
 const app = defineTestApp({
   schema: defineSchema({ orders: defineTable({ item: v.string() }) }),
@@ -194,6 +196,9 @@ const { createTest } = app.defineModules({
         toolName: "lookup",
       }),
     }),
+    planned: chat.generateAction({
+      prepareCall: async () => ({ stopWhen: stepCountIs(stepLimit) }),
+    }),
     // Its policy asks for approval of any lookup after the first.
     policed: chat.generateAction({
       toolApproval: {
@@ -234,6 +239,7 @@ beforeEach(() => {
   repairs = 0;
   spent = 0;
   transfers = 0;
+  stepLimit = 3;
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -489,6 +495,23 @@ test("a replayed call that ran isn't asked for approval again when the call's to
   await s.drain();
   expect({ lookups, last: (await s.replies()).at(-1) }).toEqual({
     lookups: 1,
+    last: ["success", "Found."],
+  });
+});
+
+test("a retry that returns with its step still open leaves the turn failed, for retryGeneration", async () => {
+  const s = await sent("planned");
+  steps.push(call("lookup"), new Error("socket hang up"), answer("Found."));
+  await s.now();
+  stepLimit = 1;
+  await s.drain();
+  const failed = (await s.replies()).at(-1)![0];
+  stepLimit = 3;
+  const retried = await s.retry();
+  await s.drain();
+  expect({ failed, retried, last: (await s.replies()).at(-1) }).toEqual({
+    failed: "failed",
+    retried: true,
     last: ["success", "Found."],
   });
 });
