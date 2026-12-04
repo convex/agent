@@ -1,5 +1,5 @@
 import { describe, expect, onTestFinished, test, vi } from "vitest";
-import { Agent, createThread } from "../index.js";
+import { Agent, createThread, saveMessage } from "../index.js";
 import { v } from "convex/values";
 import { APICallError, type LanguageModelV4Source } from "@ai-sdk/provider";
 import { convertUint8ArrayToBase64 } from "@ai-sdk/provider-utils";
@@ -1315,3 +1315,27 @@ test("a saved generation's stream has the call's provider options over the Agent
   );
   expect(streams.map((s) => s.providerOptions)).toEqual([providerOptions]);
 });
+
+test.each(["file", "reasoning-file"] as const)(
+  "a mutation saves a %s's bytes inline, as it can't store them",
+  async (type) => {
+    const t = createTest();
+    const bytes = Uint8Array.from({ length: 100_000 }, (_, i) => i % 251);
+    const saved = await t.mutation(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const { message } = await saveMessage(ctx, components.agent, {
+        threadId,
+        message: {
+          role: "assistant",
+          content: [{ type, mediaType: "image/png", data: bytes }],
+        },
+      });
+      return message;
+    });
+    const [part] = saved.message!.content as { data?: unknown }[];
+    expect({
+      inline: part.data instanceof ArrayBuffer,
+      owned: saved.fileIds?.length ?? 0,
+    }).toEqual({ inline: true, owned: 0 });
+  },
+);

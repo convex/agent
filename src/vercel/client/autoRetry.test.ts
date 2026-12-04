@@ -947,3 +947,37 @@ test("a crashed step's generated file past a document's size is kept for retryGe
     files: [{ picture: true, owned: 1 }],
   });
 });
+
+test("a step with many generated files, each small, runs its mutation tool and saves its reply", async () => {
+  const s = await sent();
+  // Twenty pictures under 64 KiB each, past 1 MiB together once base64 encoded.
+  const many = (parts: LanguageModelV4StreamPart[]) => [
+    parts[0],
+    ...Array.from(
+      { length: 20 },
+      (_, n): LanguageModelV4StreamPart => ({
+        type: "file",
+        mediaType: "image/png",
+        data: {
+          type: "data",
+          data: convertUint8ArrayToBase64(
+            Uint8Array.from({ length: 60_000 }, (_, i) => (i * n) % 251),
+          ),
+        },
+      }),
+    ),
+    ...parts.slice(1),
+  ];
+  steps.push(many(call("place", { item: "book" })), answer("Placed."));
+  await s.now();
+  expect({
+    orders: (await s.orders()).length,
+    replies: await s.replies(),
+  }).toEqual({
+    orders: 1,
+    replies: [
+      ["success", undefined],
+      ["success", "Placed."],
+    ],
+  });
+});
