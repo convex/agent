@@ -83,12 +83,12 @@ until then. These are left to `retryGeneration` instead:
   again, whether the job threw or crashed
 
 A job that crashed without recording its return is noticed when its reply's
-stream times out, 10 minutes after the stream last wrote, even if it crashed
-before its first write. Only some crashes then run again by themselves: one
-after an `execute` tool in its step started, an approved call's included, or in
-a job that set `retryFailures: false`, waits for `retryGeneration`. A crash
-before any tool ran runs nothing twice, since no tool runs before the model
-streams its call.
+stream times out, about 10 minutes after the stream's last heartbeat, even if it
+crashed before its first write. Only some crashes then run again by themselves:
+one after an `execute` tool in its step started, an approved `execute` call's
+included, or in a job that set `retryFailures: false`, waits for
+`retryGeneration`. A crash before any tool ran calls the model again but runs no
+tool twice, since no tool runs before the model streams its call.
 
 The delays count every time the turn ran again, `retryGeneration`'s included: a
 first failure waits 2 seconds, one after the turn ran again once waits 10, and
