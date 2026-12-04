@@ -140,6 +140,67 @@ test("another user in the thread with the same key saves its own message", async
   expect(await save("b")).toMatchObject({ messageId: b.messageId });
 });
 
+test("a keyed save repeated after its thread got an owner saves nothing more", async () => {
+  const s = await setup();
+  const save = () =>
+    s.t.mutation((ctx) =>
+      saveMessage(ctx, component, {
+        threadId: s.threadId,
+        prompt: "Event.",
+        idempotencyKey: "evt1",
+      }),
+    );
+  const first = await save();
+  await s.t.mutation((ctx) =>
+    ctx.runMutation(component.threads.updateThread, {
+      threadId: s.threadId,
+      patch: { userId: "alice" },
+    }),
+  );
+  const again = await save();
+  expect({
+    repeated: again.repeated,
+    same: again.messageId === first.messageId,
+  }).toEqual({ repeated: true, same: true });
+});
+
+test("a key saved with no userId repeats for its messages' user, and another user's save is its own", async () => {
+  const s = await setup();
+  const threadId = await s.t.mutation((ctx) =>
+    createThread(ctx, component, { userId: "alice" }),
+  );
+  const save = (userId?: string) =>
+    s.t.mutation((ctx) =>
+      saveMessage(ctx, component, {
+        threadId,
+        userId,
+        prompt: "Event.",
+        idempotencyKey: "evt1",
+      }),
+    );
+  const first = await save();
+  const alice = await save("alice");
+  const bob = await save("bob");
+  expect({
+    alice: [alice.repeated, alice.messageId === first.messageId],
+    bob: [bob.repeated, bob.message.userId],
+  }).toEqual({ alice: [true, true], bob: [false, "bob"] });
+});
+
+test("an empty idempotencyKey is refused", async () => {
+  const s = await setup();
+  await expect(
+    s.t.mutation((ctx) =>
+      saveMessage(ctx, component, {
+        threadId: s.threadId,
+        prompt: "Hello",
+        idempotencyKey: "",
+      }),
+    ),
+  ).rejects.toThrow("An idempotencyKey cannot be empty");
+  expect(await s.rows()).toEqual([]);
+});
+
 test("after a partial delete, a repeat returns what is left and saves nothing", async () => {
   const s = await setup();
   const save = () =>
@@ -301,16 +362,20 @@ async function pendingRow(s: Awaited<ReturnType<typeof setup>>) {
   return messageId;
 }
 
-test("with an embedding model, a key that filled one pending message refuses another", async () => {
+test("with an embedding model, a repeated fill returns its row without embedding, and a key that filled one pending message refuses another", async () => {
+  let embeds = 0;
   const embedder = new Agent(component, {
     name: "embedder",
     languageModel: mockModel(),
     embeddingModel: new MockEmbeddingModelV4({
-      doEmbed: async ({ values }) => ({
-        embeddings: values.map(() => Array(128).fill(0.1)),
-        usage: { tokens: 1 },
-        warnings: [],
-      }),
+      doEmbed: async ({ values }) => {
+        embeds++;
+        return {
+          embeddings: values.map(() => Array(128).fill(0.1)),
+          usage: { tokens: 1 },
+          warnings: [],
+        };
+      },
     }),
   });
   const s = await setup();
@@ -326,9 +391,14 @@ test("with an embedding model, a key that filled one pending message refuses ano
   const first = await pendingRow(s);
   const other = await pendingRow(s);
   await fill(first);
+  expect(await fill(first)).toMatchObject({
+    repeated: true,
+    messages: [{ _id: first, status: "success" }],
+  });
   await expect(fill(other)).rejects.toThrow(
     "This idempotencyKey filled another pending message",
   );
+  expect(embeds).toBe(1);
 });
 
 test("once its filled message is deleted, a key fills another pending message", async () => {
