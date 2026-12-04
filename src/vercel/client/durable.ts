@@ -174,6 +174,8 @@ export type GenerationState = {
    * real step may reuse a replayed call's id.
    */
   known: Map<string, ToolResultOutput>;
+  /** What the open step's mutations recorded for an earlier attempt's calls. */
+  recorded?: { step: number; outputs: Map<string, { output: unknown }> };
   /**
    * The running step replays one an earlier attempt saved: none of its calls
    * runs again.

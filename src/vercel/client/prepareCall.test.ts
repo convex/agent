@@ -137,6 +137,21 @@ const { createTest } = app.defineModules({
         tools: ++prepared === 1 ? firstTools : retryTools,
       }),
     }),
+    // Their policy asks for approval of every call once the job retries.
+    policed: researcher.generateAction({
+      prepareCall: () => ({
+        tools: ++prepared === 1 ? firstTools : retryTools,
+      }),
+      toolApproval: () => (prepared > 1 ? "user-approval" : undefined),
+    }),
+    policedPerTool: researcher.generateAction({
+      prepareCall: () => ({
+        tools: ++prepared === 1 ? firstTools : retryTools,
+      }),
+      toolApproval: {
+        place: () => (prepared > 1 ? "user-approval" : undefined),
+      },
+    }),
     place: app.internalMutation({
       args: { item: v.string() },
       handler: async (ctx, order) => {
@@ -285,6 +300,38 @@ test.each([
       type: "text",
       value: "placed tea",
     });
+  },
+);
+
+test.each(["policed", "policedPerTool"])(
+  "a retry's %s toolApproval doesn't ask about a dropped tool's recorded call",
+  async (name) => {
+    firstTools = { place };
+    cutAfterPlace = true;
+    steps = [
+      [
+        { type: "stream-start", warnings: [] },
+        {
+          type: "tool-call",
+          toolCallId: "order",
+          toolName: "place",
+          input: JSON.stringify({ item: "tea" }),
+        },
+        finish("tool-calls"),
+      ],
+      [
+        { type: "stream-start", warnings: [] },
+        { type: "text-start", id: "t" },
+        { type: "text-delta", id: "t", delta: "Ordered." },
+        { type: "text-end", id: "t" },
+        finish("stop"),
+      ],
+    ];
+    expect(await answer(name)).toMatchObject({
+      status: "success",
+      text: "Ordered.",
+    });
+    expect(orders).toHaveLength(1);
   },
 );
 

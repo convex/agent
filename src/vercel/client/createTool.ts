@@ -664,7 +664,7 @@ export function wrapTools(
       const needsApproval = tool.needsApproval;
       if (needsApproval) {
         out.needsApproval = (input: unknown, options: { toolCallId: string }) =>
-          !generation.known.has(options.toolCallId) &&
+          !alreadyRan(generation, options.toolCallId) &&
           (typeof needsApproval !== "function" ||
             needsApproval.call(out, input, options as never));
       }
@@ -684,6 +684,20 @@ export function wrapTools(
     }
   }
   return output;
+}
+
+/** The running step's call ran: its step saved it, or its mutation recorded it. */
+function alreadyRan(generation: GenerationState, toolCallId: string) {
+  return (
+    generation.known.has(toolCallId) ||
+    recordedAt(generation, toolCallId) !== undefined
+  );
+}
+
+function recordedAt(generation: GenerationState, toolCallId: string) {
+  const { recorded, step } = generation;
+  if (recorded?.step !== step) return undefined;
+  return recorded?.outputs.get(toolCallId);
 }
 
 /** What the call's mutation returned in the open step, if it ran. */
@@ -749,6 +763,9 @@ export async function replayOnlyTools(
       }
     }
   }
+  if (openStep !== undefined) {
+    generation.recorded = { step: openStep, outputs: recorded };
+  }
   const replayOnly = Object.fromEntries(
     [...names].map((name) => [
       name,
@@ -758,9 +775,7 @@ export async function replayOnlyTools(
           generation.ran.add(toolCallId);
           const known =
             replayed(generation, toolCallId) ??
-            (generation.step === openStep
-              ? recorded.get(toolCallId)
-              : undefined) ??
+            recordedAt(generation, toolCallId) ??
             (await recordedOutput(ctx, generation, toolCallId));
           if (!known) {
             throw new Error(`The tool ${name} is no longer available`);
@@ -789,7 +804,7 @@ export function replayedToolApproval(
   if (toolApproval === undefined || toolApproval === null) return toolApproval;
   if (typeof toolApproval === "function") {
     return (options: { toolCall: { toolCallId: string } }) =>
-      generation.known.has(options.toolCall.toolCallId)
+      alreadyRan(generation, options.toolCall.toolCallId)
         ? "not-applicable"
         : toolApproval(options);
   }
@@ -801,7 +816,7 @@ export function replayedToolApproval(
       status == null
         ? status
         : (input: unknown, options: { toolCallId: string }) =>
-            generation.known.has(options.toolCallId)
+            alreadyRan(generation, options.toolCallId)
               ? "not-applicable"
               : typeof status === "function"
                 ? (status as ToolApproval)(input, options)
