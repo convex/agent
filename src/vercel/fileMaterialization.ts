@@ -99,7 +99,7 @@ export async function materializeCanonicalToolResultContentFiles(
 /**
  * A file's inline data in file storage, if its document can't keep it: past
  * 64 KiB, or past what the document has left inline. A mutation can't store
- * a file, so it keeps inline any that fits.
+ * a file, so there it stays inline, as only the document's size limits it.
  */
 export async function materializeInlineFile(
   ctx: ActionCtx | MutationCtx,
@@ -122,14 +122,11 @@ export function bytesToStore(
   data: unknown,
   budget: InlineBudget,
 ) {
+  if (!("runAction" in ctx && "storage" in ctx)) return undefined;
   const bytes = decodeInlineFileData(data);
   if (!bytes) return undefined;
   const size = typeof data === "string" ? data.length : bytes.byteLength;
-  const canStore = "runAction" in ctx && "storage" in ctx;
-  if (
-    (!canStore || bytes.byteLength <= MAX_FILE_SIZE) &&
-    size <= budget.bytes
-  ) {
+  if (bytes.byteLength <= MAX_FILE_SIZE && size <= budget.bytes) {
     budget.bytes -= size;
     return undefined;
   }

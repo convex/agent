@@ -1339,3 +1339,34 @@ test.each(["file", "reasoning-file"] as const)(
     }).toEqual({ inline: true, owned: 0 });
   },
 );
+
+test("a mutation saves base64 files past the inline budget inline, as it can't store them", async () => {
+  const t = createTest();
+  // Four files of about 150 KiB of base64 each: 600 KiB in all.
+  const files = Array.from({ length: 4 }, (_, n) =>
+    convertUint8ArrayToBase64(
+      Uint8Array.from({ length: 112_000 }, (_, i) => (i * (n + 1)) % 251),
+    ),
+  );
+  const saved = await t.mutation(async (ctx) => {
+    const threadId = await createThread(ctx, components.agent, {});
+    const { message } = await saveMessage(ctx, components.agent, {
+      threadId,
+      message: {
+        role: "user",
+        content: files.map((data) => ({
+          type: "file" as const,
+          mediaType: "image/png",
+          data,
+        })),
+      },
+    });
+    return message;
+  });
+  expect({
+    inline: (saved.message!.content as { data?: unknown }[]).map(
+      (part, i) => part.data === files[i],
+    ),
+    owned: saved.fileIds?.length ?? 0,
+  }).toEqual({ inline: [true, true, true, true], owned: 0 });
+});
