@@ -612,6 +612,7 @@ async function begin(
     generation,
     turnId: turn._id,
     promptMessageId: at,
+    order: turn.order,
     replay: replayOf(rows, open),
   };
   if (open === undefined) return { messages: [], resume };

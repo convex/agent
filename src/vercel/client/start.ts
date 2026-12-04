@@ -417,18 +417,16 @@ export async function startTurnGeneration<
       reemitted(resume.replay),
     ).catch(async (error: unknown) => {
       // Its begin opened the generation, so it reports this failure as it
-      // does a model's. One that only replays has no row to name its order.
-      if (pendingMessage) {
-        await ctx.runMutation(component.messages.finalizeGeneration, {
-          threadId: threadId!,
-          order: pendingMessage.order,
-          generationId,
-          generation: resume.generation,
-          result: { status: "failed", error: errorToString(error) },
-          onSaveMessages,
-          failure: failureOf(error),
-        });
-      }
+      // does a model's.
+      await ctx.runMutation(component.messages.finalizeGeneration, {
+        threadId: threadId!,
+        order: resume.order,
+        generationId,
+        generation: resume.generation,
+        result: { status: "failed", error: errorToString(error) },
+        onSaveMessages,
+        failure: failureOf(error),
+      });
       throw error;
     });
   }
@@ -454,7 +452,7 @@ export async function startTurnGeneration<
 
   userId ??= pendingMessage?.userId;
 
-  const order = pendingMessage?.order ?? context.order;
+  const order = pendingMessage?.order ?? resume?.order ?? context.order;
   const stepOrder = pendingMessage?.stepOrder ?? context.stepOrder;
   let pendingMessageId = pendingMessage?._id;
 

@@ -34,6 +34,7 @@ export type Resume = {
   generation: number;
   turnId: string;
   promptMessageId: string;
+  order: number;
   replay: { step: number; messages: MessageDoc[] }[];
   steps?: { step: number; calls: { content?: LanguageModelV4Content[] }[] }[];
 };
