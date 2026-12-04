@@ -1528,6 +1528,12 @@ describe("plain streams with their pending message", () => {
       order: reply.order,
       reason: "Stopped",
     });
+    const filled = await t.query(api.messages.listMessagesByThreadId, {
+      threadId,
+      order: "asc",
+    });
+    expect(filled.page).toHaveLength(3);
+    expect(filled.page.filter((m) => "filledFrom" in m)).toEqual([]);
     await t.mutation(api.messages.addMessages, {
       threadId,
       promptMessageId: prompt._id as Id<"messages">,
