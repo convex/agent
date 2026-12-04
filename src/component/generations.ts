@@ -622,9 +622,13 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
   let saved: Saved = { messages: [] };
   let prompt: Pick<Doc<"messages">, "_id" | "order" | "status" | "embeddingId">;
   if (rest.messages.length > 0) {
-    // A new message is the prompt, at its own order.
+    // A new message is the prompt, at its own order. addMessagesHandler gives
+    // a user message one, but puts a system message at the newest order, whose
+    // turn would end below while it may still be replying.
+    const system = rest.messages.every((m) => m.message.role === "system");
     saved = await addMessagesHandler(ctx, {
       ...rest,
+      order: rest.order ?? (system ? "next" : undefined),
       promptMessageId: undefined,
     });
     const last = saved.messages.at(-1)!;
