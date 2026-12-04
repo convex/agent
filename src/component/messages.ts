@@ -731,23 +731,14 @@ async function saveOnce(
   key: string,
 ): Promise<Saved> {
   const { threadId } = args;
-  // The user the save's messages get, as addMessagesHandler picks it.
-  const userId =
-    args.userId || (await ctx.db.get("threads", threadId))?.userId || undefined;
-  const earlier = await ctx.db
-    .query("savedKeys")
-    .withIndex("threadId_userId_key", (q) =>
-      q.eq("threadId", threadId).eq("userId", userId).eq("key", key),
-    )
-    .unique();
-  if (earlier) {
-    const rows = await Promise.all(
-      earlier.messageIds.map((id) => ctx.db.get("messages", id)),
-    );
-    const messages = rows.flatMap((row) => (row ? [publicMessage(row)] : []));
-    if (messages.length > 0) return { messages, repeated: true };
-    await ctx.db.delete("savedKeys", earlier._id);
-  }
+  const { userId, earlier, messages } = await savedWithKey(
+    ctx,
+    threadId,
+    args.userId,
+    key,
+  );
+  if (messages.length > 0) return { messages, repeated: true };
+  if (earlier) await ctx.db.delete("savedKeys", earlier._id);
   const saved = await save(ctx, args);
   if (saved.messages.length > 0) {
     await ctx.db.insert("savedKeys", {
@@ -758,6 +749,31 @@ async function saveOnce(
     });
   }
   return saved;
+}
+
+/** A key's row in its thread and user's scope, and its messages still left. */
+async function savedWithKey(
+  ctx: QueryCtx,
+  threadId: Id<"threads">,
+  requestedUserId: string | undefined,
+  key: string,
+) {
+  // The user the save's messages get, as addMessagesHandler picks it.
+  const userId =
+    requestedUserId ||
+    (await ctx.db.get("threads", threadId))?.userId ||
+    undefined;
+  const earlier = await ctx.db
+    .query("savedKeys")
+    .withIndex("threadId_userId_key", (q) =>
+      q.eq("threadId", threadId).eq("userId", userId).eq("key", key),
+    )
+    .unique();
+  const rows = await Promise.all(
+    (earlier?.messageIds ?? []).map((id) => ctx.db.get("messages", id)),
+  );
+  const messages = rows.flatMap((row) => (row ? [publicMessage(row)] : []));
+  return { userId, earlier, messages };
 }
 
 /**
@@ -2314,6 +2330,25 @@ export const getMessagesByIds = query({
     ).map((m) => (m ? publicMessage(m) : null));
   },
   returns: v.array(v.union(v.null(), vMessageDoc)),
+});
+
+/** What a save with this idempotencyKey saved, or null if it would save. */
+export const getSavedMessages = query({
+  args: {
+    threadId: v.id("threads"),
+    userId: v.optional(v.string()),
+    idempotencyKey: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const { messages } = await savedWithKey(
+      ctx,
+      args.threadId,
+      args.userId,
+      args.idempotencyKey,
+    );
+    return messages.length > 0 ? messages : null;
+  },
+  returns: v.union(v.null(), v.array(vMessageDoc)),
 });
 
 export const searchMessages = action({

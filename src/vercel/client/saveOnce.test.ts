@@ -1,4 +1,5 @@
 import { expect, test } from "vitest";
+import { MockEmbeddingModelV4 } from "ai/test";
 import { makeFunctionReference } from "convex/server";
 import { defineTestApp } from "convex-test";
 import { defineSchema } from "convex/server";
@@ -161,5 +162,45 @@ test("after a partial delete, a repeat returns what is left and saves nothing", 
   const again = await save();
   expect(again.repeated).toBe(true);
   expect(again.messages.map((m) => m._id)).toEqual([messages[1]._id]);
+  expect(await s.rows()).toEqual(["user"]);
+});
+
+test("a repeat finds its key before embedding, so it neither embeds nor fails on the embedder", async () => {
+  let embeds = 0;
+  let usage = 0;
+  const embedder = new Agent(component, {
+    name: "embedder",
+    languageModel: mockModel(),
+    embeddingModel: new MockEmbeddingModelV4({
+      doEmbed: async ({ values }) => {
+        if (++embeds > 1) throw new Error("The embedder is down");
+        return {
+          embeddings: values.map(() => Array(128).fill(0.1)),
+          usage: { tokens: 1 },
+          warnings: [],
+        };
+      },
+    }),
+    usageHandler: async () => {
+      usage++;
+    },
+  });
+  const s = await setup();
+  const save = () =>
+    s.t.action((ctx) =>
+      embedder.saveMessage(ctx, {
+        threadId: s.threadId,
+        prompt: "Hello",
+        idempotencyKey: "evt1",
+      }),
+    );
+  const first = await save();
+  const usageOfFirst = usage;
+  expect(await save()).toMatchObject({
+    messageId: first.messageId,
+    repeated: true,
+  });
+  expect(embeds).toBe(1);
+  expect(usage).toBe(usageOfFirst);
   expect(await s.rows()).toEqual(["user"]);
 });
