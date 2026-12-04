@@ -958,6 +958,48 @@ test.each([
     expect(prompts[1]).toEqual(prompts[0]);
   },
 );
+test("a replayed call its repair left invalid sends the next real step the prompt the live run sent", async () => {
+  const prompts: unknown[] = [];
+  const repairToolCall: ToolCallRepairFunction<ToolSet> = async ({
+    toolCall,
+  }) => ({ ...toolCall, input: JSON.stringify({ title: "still" }) });
+  const next = (then: Step) =>
+    mockModel({
+      doStream: async (options) => {
+        prompts.push(options.prompt);
+        return scripted(then).doStream(options);
+      },
+    }) as MockModel;
+  const run = async (ctx: ActionCtx, ids: Partial<Ids>, model: MockModel) =>
+    (
+      await chat.streamText(
+        ctx,
+        { threadId: ids.threadId },
+        { ...turnOf(ids), model, repairToolCall },
+        deltas,
+      )
+    ).consumeStream();
+  job.push(async (ctx, ids) => {
+    const first = scripted(
+      toolStep([{ id: "c1", tool: "place", input: { title: "book" } }]),
+    );
+    const second = next(new Error("socket hang up"));
+    let call = 0;
+    const model = mockModel({
+      doStream: (options) => (call++ === 0 ? first : second).doStream(options),
+    }) as MockModel;
+    await run(ctx, ids, model).catch(() => {});
+    throw new Error("crashed");
+  });
+  job.push(async (ctx, ids) => {
+    await run(ctx, ids, next("Done."));
+  });
+  const s = await sent(custom);
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  expect(prompts[1]).toEqual(prompts[0]);
+});
 
 test("a replayed mutation tool's ConvexError reaches the next real step as the live run's model got it", async () => {
   const prompts: unknown[] = [];

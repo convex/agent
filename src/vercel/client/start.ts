@@ -42,6 +42,7 @@ import { approvalClaims } from "./approvalClaims.js";
 import { errorToString } from "./utils.js";
 import {
   GENERATION,
+  acceptedContent,
   modelInputsOf,
   recordingRepairs,
   replayPlan,
@@ -611,8 +612,19 @@ export async function startTurnGeneration<
     threadId: threadId!,
     turn,
     content: [],
+    repairs: new Map(),
     known: plan?.known[0] ?? new Map(),
   };
+  // The SDK's verdict on each repair: a call it refused is invalid.
+  const contentOf = (step: StepResult<ToolSet, RUNTIME_CONTEXT>) =>
+    acceptedContent(generation, (toolCallId) =>
+      step.content.some(
+        (part) =>
+          part.type === "tool-call" &&
+          part.toolCallId === toolCallId &&
+          !part.invalid,
+      ),
+    );
   const toolCtx = {
     ...(ctx as GenericActionCtx<GenericDataModel> & CustomCtx),
     userId,
@@ -913,7 +925,7 @@ export async function startTurnGeneration<
             ...step.response.messages,
           ],
           error,
-          content: generation.content,
+          content: contentOf(step),
         };
       }
       initialResponseMessages = [];
@@ -951,7 +963,8 @@ export async function startTurnGeneration<
       // are saved with its step. A caller may save a plain step again, but
       // not those results, nor a turn's step.
       let persisting = false;
-      const { content } = generation;
+      const content =
+        "step" in toSave ? contentOf(toSave.step) : generation.content;
       saving = (async () => {
         if (claims && "step" in toSave) await claims.answerRan();
         persisting = true;

@@ -4,6 +4,7 @@ import type {
   LanguageModelV4File,
   LanguageModelV4FinishReason,
   LanguageModelV4StreamPart,
+  LanguageModelV4ToolCall,
   LanguageModelV4ToolResult,
   LanguageModelV4Usage,
   SharedV4ProviderMetadata,
@@ -138,11 +139,10 @@ export type GenerationState = {
   turn?: { handle: string; generation: number };
   /** The turn's step the calls starting now belong to, which records them. */
   step?: number;
-  /**
-   * The content the model has produced in the current step so far, a repaired
-   * call as its repair returned it.
-   */
+  /** The content the model has produced in the current step so far. */
   content: LanguageModelV4Content[];
+  /** The current step's repaired calls, by the model's call they repair. */
+  repairs: Map<string, LanguageModelV4ToolCall>;
   /** The current step started an `execute` tool, which a rerun runs again. */
   executed?: boolean;
   /**
@@ -471,12 +471,14 @@ function recording(
   const wrapped = Object.create(model) as LanguageModelV4;
   wrapped.doGenerate = async (options) => {
     state.content = [];
+    state.repairs = new Map();
     const result = await model.doGenerate(options);
     state.content = result.content.filter(kept);
     return result;
   };
   wrapped.doStream = async (options) => {
     state.content = [];
+    state.repairs = new Map();
     const result = await model.doStream(options);
     const open = new Map<
       string,
@@ -528,27 +530,34 @@ function recording(
   return wrapped;
 }
 
-/**
- * The app's repair, keeping its repaired call in the step's content in place
- * of the model's: a replay returns the call the AI SDK accepted, and never
- * repairs it again.
- */
+/** The app's repair, remembering each call it repairs. */
 export function recordingRepairs<TOOLS extends ToolSet>(
   repair: ToolCallRepairFunction<TOOLS>,
   state: GenerationState,
 ): ToolCallRepairFunction<TOOLS> {
   return async (options) => {
     const repaired = await repair(options);
-    if (repaired) {
-      const { toolCallId } = options.toolCall;
-      state.content = state.content.map((part) =>
-        part.type === "tool-call" && part.toolCallId === toolCallId
-          ? repaired
-          : part,
-      );
-    }
+    if (repaired) state.repairs.set(options.toolCall.toolCallId, repaired);
     return repaired;
   };
+}
+
+/**
+ * The step's content with each repaired call the AI SDK accepted in place of
+ * the model's: a replay returns that call, and never repairs it again. A
+ * repair the SDK refused leaves the model's call, as its invalid call kept it.
+ */
+export function acceptedContent(
+  state: GenerationState,
+  accepted: (toolCallId: string) => boolean,
+): LanguageModelV4Content[] {
+  return state.content.map((part) => {
+    const repaired =
+      part.type === "tool-call"
+        ? state.repairs.get(part.toolCallId)
+        : undefined;
+    return repaired && accepted(repaired.toolCallId) ? repaired : part;
+  });
 }
 
 /**

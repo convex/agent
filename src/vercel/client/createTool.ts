@@ -22,6 +22,7 @@ import type { ProviderOptions } from "../../validators.js";
 import type { Agent } from "../index.js";
 import { createFunctionHandle } from "convex/server";
 import {
+  acceptedContent,
   APPROVED,
   GENERATION,
   recordable,
@@ -510,7 +511,7 @@ async function runRecorded(
     generation &&
     (approved ? approved.keyed || turn : turn && step !== undefined);
   if (!keyed) return ctx.runMutation(ref, args as DefaultFunctionArgs);
-  const { component, threadId, content } = generation!;
+  const { component, threadId } = generation!;
   return ctx.runMutation(component.generations.runMutation, {
     threadId,
     turn: turn?.handle,
@@ -523,7 +524,10 @@ async function runRecorded(
       : { step }),
     handle: await createFunctionHandle(ref),
     args,
-    content: recordable(content),
+    // The SDK runs only a call it accepted.
+    content: recordable(
+      acceptedContent(generation!, (id) => id === options.toolCallId),
+    ),
     toolCallId: options.toolCallId,
   });
 }
