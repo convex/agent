@@ -803,7 +803,7 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
     prompt = doc;
   }
   // Turns at the prompt's order, and waiting turns before it, end. Both use
-  // the sending call's hook. No live turn at another order is read.
+  // the sending call's hook.
   const waiting = await ctx.db
     .query("turns")
     .withIndex("threadId_status_order", (q) =>

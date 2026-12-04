@@ -303,6 +303,44 @@ test.each([
   },
 );
 
+test("a retry's mutation tool without its execute formats its cut-off step's recorded result", async () => {
+  firstTools = { place };
+  retryTools = {
+    place: tool({
+      inputSchema: z.object({ item: z.string() }),
+      toModelOutput: ({ output }) => ({
+        type: "text",
+        value: `formatted ${output}`,
+      }),
+    }),
+  };
+  cutAfterPlace = true;
+  steps = [
+    [
+      { type: "stream-start", warnings: [] },
+      {
+        type: "tool-call",
+        toolCallId: "order",
+        toolName: "place",
+        input: JSON.stringify({ item: "tea" }),
+      },
+      finish("tool-calls"),
+    ],
+    [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "Ordered." },
+      { type: "text-end", id: "t" },
+      finish("stop"),
+    ],
+  ];
+  await answer("research");
+  expect(resultsOf(prompts[1]).order).toEqual({
+    type: "text",
+    value: "formatted placed tea",
+  });
+});
+
 test.each(["policed", "policedPerTool"])(
   "a retry's %s toolApproval doesn't ask about a dropped tool's recorded call",
   async (name) => {

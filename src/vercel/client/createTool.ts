@@ -700,6 +700,11 @@ function recordedAt(generation: GenerationState, toolCallId: string) {
   return recorded?.outputs.get(toolCallId);
 }
 
+/** The current tool's toModelOutput, for a tool that lost its execute. */
+function formatter(tools: ToolSet, name: string) {
+  return Object.hasOwn(tools, name) ? tools[name].toModelOutput : undefined;
+}
+
 /** What the call's mutation returned in the open step, if it ran. */
 async function recordedOutput(
   ctx: ToolCtx,
@@ -782,12 +787,13 @@ export async function replayOnlyTools(
           }
           return known.output;
         },
-        // As the AI SDK's default does, for a recorded mutation's output.
-        toModelOutput: ({ toolCallId, output }) =>
-          generation.known.get(toolCallId) ??
-          (typeof output === "string"
-            ? { type: "text", value: output }
-            : { type: "json", value: (output ?? null) as JSONValue }),
+        // A removed tool's formatting is gone and a cut-off step saved none.
+        toModelOutput: (options) =>
+          generation.known.get(options.toolCallId) ??
+          formatter(tools, name)?.(options as never) ??
+          (typeof options.output === "string"
+            ? { type: "text", value: options.output }
+            : { type: "json", value: (options.output ?? null) as JSONValue }),
       }),
     ]),
   );
