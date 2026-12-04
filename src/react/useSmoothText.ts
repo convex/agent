@@ -44,15 +44,28 @@ export function useSmoothText(
     lastUpdateLength: text.length,
     charsPerMs: charsPerSec / 1000,
     initial: true,
+    shown: visibleText,
   });
 
-  // visibleText is always text.slice(0, smoothState.current.cursor).
-  const cursor = visibleText.length;
+  // visibleText is always text.slice(0, smoothState.current.cursor). A text
+  // that no longer extends it, like a regenerated reply's under the same key,
+  // shows only what the two share and streams in from there.
+  let shown = visibleText;
+  if (!text.startsWith(shown)) {
+    shown = text.slice(0, sharedLength(text, shown));
+    setVisibleText(shown);
+  }
+  const cursor = shown.length;
   const isStreaming = cursor < text.length;
 
   useEffect(() => {
     if (!isStreaming) {
       return;
+    }
+    if (!text.startsWith(smoothState.current.shown)) {
+      const shared = sharedLength(text, smoothState.current.shown);
+      smoothState.current.cursor = shared;
+      smoothState.current.lastUpdateLength = shared;
     }
     if (smoothState.current.lastUpdateLength !== text.length) {
       const timeSinceLastUpdate = Date.now() - smoothState.current.lastUpdate;
@@ -99,12 +112,19 @@ export function useSmoothText(
       );
       smoothState.current.cursor += chars;
       smoothState.current.tick += chars / smoothState.current.charsPerMs;
-      setVisibleText(text.slice(0, smoothState.current.cursor));
+      smoothState.current.shown = text.slice(0, smoothState.current.cursor);
+      setVisibleText(smoothState.current.shown);
     }
     update();
     const interval = setInterval(update, MS_PER_FRAME);
     return () => clearInterval(interval);
   }, [text, isStreaming, charsPerSec]);
 
-  return [visibleText, { cursor, isStreaming }];
+  return [shown, { cursor, isStreaming }];
+}
+
+function sharedLength(a: string, b: string) {
+  let length = 0;
+  while (length < a.length && a[length] === b[length]) length++;
+  return length;
 }
