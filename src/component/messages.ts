@@ -1444,8 +1444,8 @@ export const _fillEnded = internalMutation({
     stream: v.id("streamingMessages"),
     error: v.string(),
     onSaveMessages: vOnSaveMessages,
-    // A turn row's: how many generations had begun when it ended. A begin
-    // since reopened the row, and its writer reports it.
+    // A turn row's: how many generations had begun when it ended. After a
+    // begin since, the row is reported as it is, unfilled.
     begun: v.optional(v.number()),
   },
   returns: v.null(),
@@ -1454,31 +1454,34 @@ export const _fillEnded = internalMutation({
     const filling = reply?.fillFrom === stream;
     const turn =
       filling && begun !== undefined ? await turnOfRow(ctx, reply) : null;
-    if (filling && (turn === null || turn.generations === begun)) {
+    if (filling) {
       let recovered = null;
-      try {
-        // Rows saved since at its order, like a retry's, would come between
-        // it and the rest of its step: then only its own row is filled.
-        const followed = await getMaxMessage(
-          ctx,
-          reply.threadId,
-          reply.order,
-          reply.stepOrder,
-        );
-        const transactionLimits = await recoveryLimits(ctx);
-        recovered = await ctx.runMutation(
-          internal.messages._recoverReply,
-          {
-            messageId,
-            result: { status: "failed", error },
-            streams: [stream],
-            ...(followed ? { maxMessages: 1 } : {}),
-          },
-          { transactionLimits },
-        );
-      } catch (e) {
-        console.error("Failed to recover an ended reply's stream", e);
+      if (turn === null || turn.generations === begun) {
+        try {
+          // Rows saved since at its order, like a retry's, would come between
+          // it and the rest of its step: then only its own row is filled.
+          const followed = await getMaxMessage(
+            ctx,
+            reply.threadId,
+            reply.order,
+            reply.stepOrder,
+          );
+          const transactionLimits = await recoveryLimits(ctx);
+          recovered = await ctx.runMutation(
+            internal.messages._recoverReply,
+            {
+              messageId,
+              result: { status: "failed", error },
+              streams: [stream],
+              ...(followed ? { maxMessages: 1 } : {}),
+            },
+            { transactionLimits },
+          );
+        } catch (e) {
+          console.error("Failed to recover an ended reply's stream", e);
+        }
       }
+      // Unfilled, the write still clears the mark that holds the stream.
       if (!recovered) await writeMessage(ctx, reply, {});
       await reportSavedMessages(
         ctx,
@@ -1488,9 +1491,6 @@ export const _fillEnded = internalMutation({
           doc,
         })),
       );
-    } else if (filling) {
-      // The mark holds the stream's deletion for this fill: it is done.
-      await writeMessage(ctx, reply, {});
     }
     await scheduleStreamCleanup(ctx, stream);
     return null;
