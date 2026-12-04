@@ -224,6 +224,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           generation?: number;
           generationId?: string;
           hideFromUserIdSearch?: boolean;
+          idempotencyKey?: string;
           messages: Array<{
             error?: string;
             fileIds?: Array<string>;
@@ -1756,6 +1757,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               | { message: string; type: "other" }
             >;
           }>;
+          repeated?: boolean;
           resume?: any;
           streamId?: string;
         },

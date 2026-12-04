@@ -549,6 +549,8 @@ const addMessagesArgs = {
    */
   abandonIfPromptMissing: v.optional(v.boolean()),
   order: v.optional(v.union(v.number(), v.literal("next"))),
+  // A save made again in the thread with the same key adds nothing.
+  idempotencyKey: v.optional(v.string()),
   agentName: v.optional(v.string()),
   messages: v.array(vMessageWithMetadataInternal),
   embeddings: v.optional(vMessageEmbeddingsWithDimension),
@@ -601,6 +603,9 @@ const addMessagesArgs = {
 export const addMessages = mutation({
   args: addMessagesArgs,
   handler: async (ctx, args): Promise<Saved> => {
+    if (args.idempotencyKey !== undefined) {
+      return saveOnce(ctx, args, args.idempotencyKey);
+    }
     const pending = args.pendingMessageId
       ? await getInScope(ctx, "messages", args.pendingMessageId, {
           threadId: args.threadId,
@@ -633,6 +638,7 @@ export const addMessages = mutation({
   returns: v.object({
     messages: v.array(vMessageDoc),
     streamId: v.optional(v.id("streamingMessages")),
+    repeated: v.optional(v.boolean()),
     // Internal and unstable: what a durable job's generation was handed.
     resume: v.optional(v.any()),
   }),
@@ -702,8 +708,45 @@ async function finishedReply(
 export type Saved = {
   messages: MessageDoc[];
   streamId?: Id<"streamingMessages">;
+  /** An earlier save with this idempotencyKey saved these messages. */
+  repeated?: boolean;
   resume?: unknown;
 };
+
+/**
+ * Saves once per key and thread. Two saves with one key at the same time read
+ * the same empty range of savedKeys, so Convex runs the second again, and it
+ * finds the first's messages. If any of them was deleted since, it saves again.
+ */
+async function saveOnce(
+  ctx: MutationCtx,
+  args: ObjectType<typeof addMessagesArgs>,
+  key: string,
+): Promise<Saved> {
+  const { threadId } = args;
+  const earlier = await ctx.db
+    .query("savedKeys")
+    .withIndex("threadId_key", (q) => q.eq("threadId", threadId).eq("key", key))
+    .unique();
+  if (earlier) {
+    const rows = await Promise.all(
+      earlier.messageIds.map((id) => ctx.db.get("messages", id)),
+    );
+    const messages = rows.flatMap((row) => (row ? [publicMessage(row)] : []));
+    if (messages.length === rows.length) return { messages, repeated: true };
+    await ctx.db.delete("savedKeys", earlier._id);
+  }
+  const saved: Saved = await ctx.runMutation(api.messages.addMessages, {
+    ...args,
+    idempotencyKey: undefined,
+  });
+  await ctx.db.insert("savedKeys", {
+    threadId,
+    key,
+    messageIds: saved.messages.map((m) => m._id as Id<"messages">),
+  });
+  return saved;
+}
 
 /**
  * A durable save's stamps: its turn, its rows' step, and the step of the
@@ -750,6 +793,7 @@ export async function addMessagesHandler(
     promptMessageId,
     abandonIfPromptMissing,
     order: requestedOrder,
+    idempotencyKey: _idempotencyKey,
     pendingMessageId,
     hideFromUserIdSearch,
     onSaveMessages,

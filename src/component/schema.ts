@@ -115,6 +115,14 @@ export const schema = defineSchema({
     // Allows finding messages by vector embedding id
     .index("embeddingId_threadId", ["embeddingId", "threadId"]),
 
+  // Saves made with an idempotencyKey. Its own table, so a message saved without
+  // one writes nothing more, and upgrading builds no index over messages.
+  savedKeys: defineTable({
+    threadId: v.id("threads"),
+    key: v.string(),
+    messageIds: v.array(v.id("messages")),
+  }).index("threadId_key", ["threadId", "key"]),
+
   // The last order handed out in a thread. Kept off the thread document so
   // that a new turn doesn't re-run every query reading the thread.
   threadOrders: defineTable({

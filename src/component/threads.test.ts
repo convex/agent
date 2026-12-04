@@ -976,7 +976,7 @@ describe("threads", () => {
       remove: (t: ReturnType<typeof convexTest>) =>
         t.action(api.users.deleteAllForUserId, { userId: "u" }),
     },
-  ])("$name deletes the thread's order counter", async ({ remove }) => {
+  ])("$name deletes the thread's counter and keys", async ({ remove }) => {
     const t = convexTest(schema, modules);
     const thread = await t.mutation(api.threads.createThread, {
       userId: "u",
@@ -984,6 +984,7 @@ describe("threads", () => {
     const threadId = thread._id as Id<"threads">;
     await t.mutation(api.messages.addMessages, {
       threadId,
+      idempotencyKey: "evt1",
       messages: [{ message: { role: "user", content: "hi" } }],
     });
     const before = await t.run((ctx) => ctx.db.query("threadOrders").collect());
@@ -993,5 +994,7 @@ describe("threads", () => {
       ctx.db.query("threadOrders").collect(),
     );
     expect(counters).toEqual([]);
+    const keys = await t.run((ctx) => ctx.db.query("savedKeys").collect());
+    expect(keys).toEqual([]);
   });
 });

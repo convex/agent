@@ -1,0 +1,121 @@
+import { expect, test } from "vitest";
+import { makeFunctionReference } from "convex/server";
+import { defineTestApp } from "convex-test";
+import { defineSchema } from "convex/server";
+import componentTest from "../../test.js";
+import {
+  Agent,
+  createThread,
+  mockModel,
+  saveMessage,
+  type GenerateAction,
+} from "../index.js";
+
+const app = defineTestApp({
+  schema: defineSchema({}),
+  components: { agent: componentTest },
+});
+const { agent: component } = app.components;
+const agent = new Agent(component, {
+  name: "chat",
+  languageModel: mockModel({ content: [{ type: "text", text: "Hi." }] }),
+});
+const { createTest } = app.defineModules({
+  chat: { respond: agent.generateAction() },
+});
+const respond = makeFunctionReference<"action">(
+  "chat:respond",
+) as unknown as GenerateAction;
+
+async function setup() {
+  const t = createTest();
+  const newThread = () => t.mutation((ctx) => createThread(ctx, component, {}));
+  const threadId = await newThread();
+  return {
+    t,
+    threadId,
+    newThread,
+    /** A webhook's mutation: saves its event's text and starts the reply. */
+    deliver: (idempotencyKey: string | undefined, to = threadId) =>
+      t.mutation((ctx) =>
+        agent.saveMessage(ctx, {
+          threadId: to,
+          prompt: "Hello",
+          idempotencyKey,
+          generate: respond,
+        }),
+      ),
+    drain: () => t.finishAllScheduledFunctions(() => {}),
+    rows: async (of = threadId) =>
+      (
+        await t.query((ctx) =>
+          ctx.runQuery(component.messages.listMessagesByThreadId, {
+            threadId: of,
+            order: "asc",
+          }),
+        )
+      ).page.map((m) => m.message?.role),
+  };
+}
+
+test("an event delivered twice saves one message and gets one reply, before and after the reply", async () => {
+  const s = await setup();
+  const first = await s.deliver("evt1");
+  const second = await s.deliver("evt1");
+  await s.drain();
+  const third = await s.deliver("evt1");
+  await s.drain();
+  expect([first.repeated, second.repeated, third.repeated]).toEqual([
+    false,
+    true,
+    true,
+  ]);
+  expect([second.messageId, third.messageId]).toEqual([
+    first.messageId,
+    first.messageId,
+  ]);
+  expect(await s.rows()).toEqual(["user", "assistant"]);
+});
+
+test("the same text with another key, with no key, or in another thread is a new message", async () => {
+  const s = await setup();
+  const other = await s.newThread();
+  for (const key of ["evt1", "evt2", undefined, undefined]) {
+    await s.deliver(key);
+    await s.drain();
+  }
+  await s.deliver("evt1", other);
+  await s.drain();
+  expect((await s.rows()).filter((role) => role === "user")).toHaveLength(4);
+  expect(await s.rows(other)).toEqual(["user", "assistant"]);
+});
+
+test("two deliveries at once save one message", async () => {
+  const s = await setup();
+  const saved = await Promise.all([s.deliver("evt1"), s.deliver("evt1")]);
+  expect(saved.map((r) => r.repeated).sort()).toEqual([false, true]);
+  await s.drain();
+  expect(await s.rows()).toEqual(["user", "assistant"]);
+});
+
+test("saveMessage without an Agent takes the key too, and a deleted message is saved again", async () => {
+  const s = await setup();
+  const save = () =>
+    s.t.mutation((ctx) =>
+      saveMessage(ctx, component, {
+        threadId: s.threadId,
+        prompt: "Hello",
+        idempotencyKey: "evt1",
+      }),
+    );
+  const { messageId } = await save();
+  expect(await save()).toMatchObject({ messageId, repeated: true });
+  await s.t.mutation((ctx) =>
+    ctx.runMutation(component.messages.deleteByIds, {
+      messageIds: [messageId],
+    }),
+  );
+  expect(await save()).toMatchObject({ repeated: false });
+  expect(await save()).toMatchObject({ repeated: true });
+  expect(await s.rows()).toEqual(["user"]);
+});
