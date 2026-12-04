@@ -36,7 +36,7 @@ import {
   getProviderName,
   type ModelOrMetadata,
 } from "../../shared.js";
-import { wrapTools, type ToolCtx } from "./createTool.js";
+import { replayedToolApproval, wrapTools, type ToolCtx } from "./createTool.js";
 import type { Agent } from "../index.js";
 import { assert, omit } from "convex-helpers";
 import { saveInputMessages } from "./saveInputMessages.js";
@@ -954,6 +954,14 @@ export async function startTurnGeneration<
       () => !!steps.at(-1)?.replayed && queue.length === 0,
     ],
     tools,
+    toolApproval: replayedToolApproval(
+      generation,
+      (
+        aiCallArgs as {
+          toolApproval?: Parameters<typeof replayedToolApproval>[1];
+        }
+      ).toolApproval,
+    ),
     ...(include ? { include } : {}),
     ...(repair ? { repairToolCall: recordingRepairs(repair, generation) } : {}),
     prepareStep,

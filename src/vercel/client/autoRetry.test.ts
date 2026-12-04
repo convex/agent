@@ -73,6 +73,9 @@ let contextFails = 0;
 let charges: [string, number][] = [];
 let cutAfterCharge = false;
 let repairs = 0;
+/** What transfers sent, which a transfer over 100 in all needs approval for. */
+let spent = 0;
+let transfers = 0;
 
 const app = defineTestApp({
   schema: defineSchema({ orders: defineTable({ item: v.string() }) }),
@@ -148,6 +151,15 @@ const chat = new Agent(components.agent, {
         return "charged";
       },
     }),
+    transfer: createTool({
+      inputSchema: z.object({ amount: z.number() }),
+      needsApproval: async (_ctx, { amount }) => spent + amount > 100,
+      execute: async (_ctx, { amount }) => {
+        transfers++;
+        spent += amount;
+        return "sent";
+      },
+    }),
     lookup: createTool({
       inputSchema: z.object({}),
       execute: async () => {
@@ -182,6 +194,12 @@ const { createTest } = app.defineModules({
         toolName: "lookup",
       }),
     }),
+    // Its policy asks for approval of any lookup after the first.
+    policed: chat.generateAction({
+      toolApproval: {
+        lookup: () => (lookups > 0 ? "user-approval" : undefined),
+      },
+    }),
     repairedCharge: chat.generateAction({
       repairToolCall: async ({ toolCall }) => ({
         ...toolCall,
@@ -214,6 +232,8 @@ beforeEach(() => {
   charges = [];
   cutAfterCharge = false;
   repairs = 0;
+  spent = 0;
+  transfers = 0;
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -445,6 +465,31 @@ test("a mutation tool runs once when the app fails the reply during its step", a
   expect({ modelCalls, orders: (await s.orders()).length }).toEqual({
     modelCalls: 2,
     orders: 1,
+  });
+});
+
+test("a replayed call that ran isn't asked for approval again when its needsApproval now says yes", async () => {
+  const s = await sent();
+  spent = 50;
+  steps.push(
+    call("transfer", { amount: 40 }),
+    new Error("socket hang up"),
+    answer("Sent."),
+  );
+  await s.drain();
+  expect({ transfers, last: (await s.replies()).at(-1) }).toEqual({
+    transfers: 1,
+    last: ["success", "Sent."],
+  });
+});
+
+test("a replayed call that ran isn't asked for approval again when the call's toolApproval now says yes", async () => {
+  const s = await sent("policed");
+  steps.push(call("lookup"), new Error("socket hang up"), answer("Found."));
+  await s.drain();
+  expect({ lookups, last: (await s.replies()).at(-1) }).toEqual({
+    lookups: 1,
+    last: ["success", "Found."],
   });
 });
 

@@ -648,6 +648,15 @@ export function wrapTools(
               return execute.call(out, input, options);
             }
       ) as typeof execute;
+      // A replayed call ran: what its needsApproval says now, after its own
+      // effect, isn't asked.
+      const needsApproval = tool.needsApproval;
+      if (needsApproval) {
+        out.needsApproval = (input: unknown, options: { toolCallId: string }) =>
+          !generation.known.has(options.toolCallId) &&
+          (typeof needsApproval !== "function" ||
+            needsApproval.call(out, input, options as never));
+      }
       // Without toModelOutput, the SDK's default turns the value execute
       // returned for a replayed call back into the output it recorded.
       const toModelOutput = tool.toModelOutput;
@@ -664,4 +673,31 @@ export function wrapTools(
     }
   }
   return output;
+}
+
+type ToolApproval = (...args: any[]) => unknown;
+
+/** The call's toolApproval, which never decides a replayed call that ran. */
+export function replayedToolApproval(
+  generation: GenerationState,
+  toolApproval: ToolApproval | Record<string, unknown> | undefined,
+) {
+  if (toolApproval === undefined || toolApproval === null) return toolApproval;
+  if (typeof toolApproval === "function") {
+    return (options: { toolCall: { toolCallId: string } }) =>
+      generation.known.has(options.toolCall.toolCallId)
+        ? "not-applicable"
+        : toolApproval(options);
+  }
+  return Object.fromEntries(
+    Object.entries(toolApproval).map(([name, status]) => [
+      name,
+      (input: unknown, options: { toolCallId: string }) =>
+        generation.known.has(options.toolCallId)
+          ? "not-applicable"
+          : typeof status === "function"
+            ? (status as ToolApproval)(input, options)
+            : status,
+    ]),
+  );
 }
