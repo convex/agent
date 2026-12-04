@@ -368,8 +368,47 @@ const messages = app.query({
   },
 });
 
+// A client call's output an app saves itself, with no promptMessageId: the
+// row has no parent.
+const saveOutputByHand = app.mutation({
+  args: { threadId: v.string() },
+  handler: async (ctx, { threadId }) =>
+    saveMessage(ctx, components.agent, {
+      threadId,
+      message: {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "tc-client",
+            toolName: "getLocation",
+            output: { type: "json", value: { city: "Paris" } },
+          },
+        ],
+      },
+    }),
+});
+
+// A copy's rows have no parent.
+const copyThread = app.action({
+  args: { threadId: v.string() },
+  handler: async (ctx, { threadId }): Promise<string> => {
+    const { threadId: copy } = await agentFor("mutations").createThread(
+      ctx,
+      {},
+    );
+    await ctx.runAction(components.agent.messages.cloneThread, {
+      sourceThreadId: threadId,
+      targetThreadId: copy,
+    });
+    return copy;
+  },
+});
+
 const { api, createTest } = app.defineModules({
   clientTools: {
+    saveOutputByHand,
+    copyThread,
     start,
     cont,
     failStep,
@@ -824,41 +863,75 @@ describe("addToolOutput", () => {
     expectEveryCallAnsweredNext(next.prompt);
   });
 
-  test("a step with a client call and an approved call continues from the output", async () => {
-    const t = createTest();
-    const name = "mixed-true-false";
-    const threadId = await t.action(api.clientTools.start, {
-      name,
-      toolNames: ["getLocation", "deleteFile"],
-    });
-    await t.mutation(api.clientTools.decide, { threadId, approved: true });
-    const { messageId } = await output(t, threadId);
-    executed.length = 0;
+  test.each([
+    [
+      "addToolOutput",
+      async (t: Ctx, threadId: string) => ({
+        threadId,
+        promptMessageId: (await output(t, threadId)).messageId,
+      }),
+    ],
+    [
+      "the app itself, with no parent",
+      async (t: Ctx, threadId: string) => ({
+        threadId,
+        promptMessageId: (
+          await t.mutation(api.clientTools.saveOutputByHand, { threadId })
+        ).messageId,
+      }),
+    ],
+    [
+      "addToolOutput, in a copy of the thread",
+      async (t: Ctx, threadId: string) => {
+        await output(t, threadId);
+        const copy = await t.action(api.clientTools.copyThread, { threadId });
+        const { docs } = await t.query(api.clientTools.messages, {
+          threadId: copy,
+        });
+        return { threadId: copy, promptMessageId: docs[0]._id };
+      },
+    ],
+  ] as const)(
+    "a step with a client call and an approved call continues from the output saved by %s",
+    async (_, save) => {
+      const t = createTest();
+      const name = "mixed-true-false";
+      const started = await t.action(api.clientTools.start, {
+        name,
+        toolNames: ["getLocation", "deleteFile"],
+      });
+      await t.mutation(api.clientTools.decide, {
+        threadId: started,
+        approved: true,
+      });
+      const { threadId, promptMessageId } = await save(t, started);
+      executed.length = 0;
 
-    const next = await t.action(api.clientTools.cont, {
-      name,
-      threadId,
-      promptMessageId: messageId,
-    });
-    expect(next.text).toBe(PARIS);
-    expect(executed).toEqual(["a.txt"]);
-    const results = next.prompt
-      .filter((m: any) => m.role === "tool")
-      .flatMap((m: any) => m.content)
-      .filter((p: any) => p.type === "tool-result");
-    expect(results).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          toolCallId: "tc-client",
-          output: { type: "json", value: { city: "Paris" } },
-        }),
-        expect.objectContaining({
-          toolCallId: "tc-delete",
-          output: { type: "text", value: "Deleted a.txt" },
-        }),
-      ]),
-    );
-  });
+      const next = await t.action(api.clientTools.cont, {
+        name,
+        threadId,
+        promptMessageId,
+      });
+      expect(next.text).toBe(PARIS);
+      expect(executed).toEqual(["a.txt"]);
+      const results = next.prompt
+        .filter((m: any) => m.role === "tool")
+        .flatMap((m: any) => m.content)
+        .filter((p: any) => p.type === "tool-result");
+      expect(results).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            toolCallId: "tc-client",
+            output: { type: "json", value: { city: "Paris" } },
+          }),
+          expect.objectContaining({
+            toolCallId: "tc-delete",
+            output: { type: "text", value: "Deleted a.txt" },
+          }),
+        ]),
+      );
+    },
+  );
 
   test("a continuation that failed is retried from the same output", async () => {
     const t = createTest();
