@@ -507,9 +507,9 @@ describe("saveInputMessages", () => {
           storageOptions: { saveMessages: "all" },
         });
 
-        expect(result.pendingMessage.status).toBe("pending");
-        expect(result.pendingMessage.message?.role).toBe("assistant");
-        expect(result.pendingMessage.message?.content).toEqual([]);
+        expect(result.pendingMessage!.status).toBe("pending");
+        expect(result.pendingMessage!.message?.role).toBe("assistant");
+        expect(result.pendingMessage!.message?.content).toEqual([]);
 
         // Pending message should NOT be included in savedMessages
         expect(result.savedMessages).not.toContainEqual(

@@ -23,7 +23,7 @@ import type {
   StreamingTextArgs,
 } from "./types.js";
 import type { Output as AISDKOutput } from "ai";
-import { startGeneration } from "./start.js";
+import { startTurnGeneration } from "./start.js";
 import type { Agent } from "../index.js";
 import { getModelName, getProviderName } from "../../shared.js";
 import { errorToString } from "./utils.js";
@@ -103,25 +103,32 @@ export async function streamText<
   type Tools = TOOLS extends undefined ? AgentTools : TOOLS;
   const { threadId } = options ?? {};
   const streamsDeltas = Boolean(threadId && options.saveStreamDeltas);
-  const { args, userId, order, stepOrder, promptMessageId, streamId, ...call } =
-    await startGeneration<
-      StreamingTextArgs<AgentTools, TOOLS, OUTPUT, RUNTIME_CONTEXT>,
-      Tools,
-      object,
-      RUNTIME_CONTEXT
-    >(
-      ctx,
-      component,
-      streamTextArgs,
-      {
-        ...options,
-        endsFromHooks: true,
-        ...(streamsDeltas
-          ? { createStream: { format: "UIMessageChunk" } }
-          : {}),
-      },
-      "streamText",
-    );
+  const {
+    args,
+    userId,
+    order,
+    stepOrder,
+    promptMessageId,
+    streamId,
+    replayed: replayedStep,
+    fail,
+    ...call
+  } = await startTurnGeneration<
+    StreamingTextArgs<AgentTools, TOOLS, OUTPUT, RUNTIME_CONTEXT>,
+    Tools,
+    object,
+    RUNTIME_CONTEXT
+  >(
+    ctx,
+    component,
+    streamTextArgs,
+    {
+      ...options,
+      endsFromHooks: true,
+      ...(streamsDeltas ? { createStream: { format: "UIMessageChunk" } } : {}),
+    },
+    "streamText",
+  );
 
   const savesMessages = options?.storageOptions?.saveMessages !== "none";
   const willAwaitStream =
@@ -201,7 +208,12 @@ export async function streamText<
   // As in toUIMessageStream, the tool-error streamText adds after an invalid
   // tool call is skipped: its tool-input-error already reports the failure.
   const invalidToolCalls = new Set<string>();
+  // Steps an earlier attempt streamed and saved replay without deltas.
+  let stepsEnded = 0;
   const write = (part: TextStreamPart<Tools>) => {
+    const replayed = replayedStep(stepsEnded);
+    if (part.type === "finish-step") stepsEnded++;
+    if (replayed) return;
     if (part.type === "tool-call" && part.invalid) {
       invalidToolCalls.add(part.toolCallId);
     }
@@ -228,11 +240,12 @@ export async function streamText<
   const failGeneration = async (
     reason: string,
     onAbort?: () => PromiseLike<void> | void,
+    cause?: unknown,
   ) => {
     writeRest();
     await streamer?.flushAndStopAccepting().catch(() => {});
     await runStreamCleanup({
-      failCall: () => call.fail(reason),
+      failCall: () => fail(reason, cause),
       failStreamer: async () => streamer?.fail(reason),
       onAbort,
     });
@@ -243,6 +256,7 @@ export async function streamText<
       throw error;
     });
   let stepError: string | undefined;
+  let stepCause: unknown;
   let finished = false;
   let stopped = false;
   let aborted: { onAbort: () => PromiseLike<void> | void } | undefined;
@@ -271,8 +285,9 @@ export async function streamText<
   // stream finished before passing it on.
   const endAtFinish = async (part?: TextStreamPart<Tools>) => {
     finished = true;
-    if (stepError !== undefined) await failGeneration(stepError);
-    else if (savesMessages) {
+    if (stepError !== undefined) {
+      await failGeneration(stepError, undefined, stepCause);
+    } else if (savesMessages) {
       writeRest();
       await streamer?.flushAndStopAccepting();
       const writeFailed = streamer?.abortController.signal.aborted;
@@ -312,6 +327,7 @@ export async function streamText<
         if (part.type === "error") {
           errorPart = part;
           error = errorToString(part.error);
+          stepCause = part.error;
         }
         if (part.type === "finish-step") {
           stepError =
@@ -351,6 +367,8 @@ export async function streamText<
           finished = true;
           await failGeneration(
             error ?? "The generation stopped before its step ended",
+            undefined,
+            errorPart?.error,
           ).catch((cleanupError) => {
             // An error the stream has already carried isn't thrown again.
             if (cleanupError !== errorPart?.error) throw cleanupError;
@@ -413,7 +431,11 @@ export async function streamText<
   ).then(async () => {
     if (abortFailure) throw abortFailure.error;
     if (streamError) {
-      await failGeneration(errorToString(streamError.error), onAbortOnce);
+      await failGeneration(
+        errorToString(streamError.error),
+        onAbortOnce,
+        streamError.error,
+      );
       throw streamError.error;
     }
     await endGeneration();

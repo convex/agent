@@ -12,9 +12,16 @@ import type {
   ToolSet,
 } from "ai";
 import { tool } from "ai";
-import type { GenericActionCtx, GenericDataModel } from "convex/server";
+import type {
+  DefaultFunctionArgs,
+  FunctionReference,
+  GenericActionCtx,
+  GenericDataModel,
+} from "convex/server";
 import type { ProviderOptions } from "../../validators.js";
 import type { Agent } from "../index.js";
+import { createFunctionHandle } from "convex/server";
+import { GENERATION, recordable, type GenerationState } from "./durable.js";
 
 const MIGRATION_URL = "node_modules/@convex-dev/agent/MIGRATION.md";
 const warnedDeprecations = new Set<string>();
@@ -105,28 +112,70 @@ type NeverOptional<N, T> = 0 extends 1 & N
 type HANDLER_REMOVED_ERROR =
   "⚠️ 'handler' was removed in @convex-dev/agent v0.6.0. Rename to 'execute'. See: node_modules/@convex-dev/agent/MIGRATION.md";
 
+type MutationArgsOf<INPUT, ARGS> = (
+  input: INPUT,
+  ids: { userId?: string; threadId?: string },
+) => NoInfer<ARGS>;
+
 export type ToolOutputPropertiesCtx<
   INPUT,
   OUTPUT,
   Ctx extends ToolCtx = ToolCtx,
   TOOL_CONTEXT extends Context = Context,
+  ARGS extends DefaultFunctionArgs = DefaultFunctionArgs,
 > = NeverOptional<
   OUTPUT,
   {
-    /**
-     * An async function that is called with the arguments from the tool call and produces a result.
-     * If `execute` is not provided, the tool will not be executed automatically.
-     *
-     * @param input - The input of the tool call.
-     * @param options.abortSignal - A signal that can be used to abort the tool call.
-     */
-    execute?: ToolExecuteFunctionCtx<INPUT, OUTPUT, Ctx, TOOL_CONTEXT>;
     outputSchema?: FlexibleSchema<OUTPUT>;
     /**
      * @deprecated Removed in v0.6.0. Use `execute` instead.
      */
     handler?: HANDLER_REMOVED_ERROR;
-  }
+  } & (
+    | {
+        /**
+         * An async function that is called with the arguments from the tool call and produces a result.
+         * If `execute` is not provided, the tool will not be executed automatically.
+         *
+         * @param input - The input of the tool call.
+         * @param options.abortSignal - A signal that can be used to abort the tool call.
+         */
+        execute?: ToolExecuteFunctionCtx<INPUT, OUTPUT, Ctx, TOOL_CONTEXT>;
+        mutation?: never;
+        mutationArgs?: never;
+      }
+    | ({
+        /**
+         * In place of `execute`: the one mutation a call runs, whose return is
+         * the call's output. In a durable generation it runs once per call,
+         * whichever attempt runs the call, and a retry gets its recorded
+         * result.
+         */
+        mutation: FunctionReference<
+          "mutation",
+          "public" | "internal",
+          ARGS,
+          OUTPUT
+        >;
+        execute?: never;
+      } & ([INPUT] extends [ARGS]
+        ? {
+            /**
+             * The mutation's args, from the call's input and the generation's
+             * user and thread: the input if left out. A durable job runs
+             * without the caller's `ctx.auth`: pass the user here.
+             */
+            mutationArgs?: MutationArgsOf<INPUT, ARGS>;
+          }
+        : {
+            /**
+             * The mutation's args, from the call's input and the generation's
+             * user and thread. A durable job runs without the caller's
+             * `ctx.auth`: pass the user here.
+             */
+            mutationArgs: MutationArgsOf<INPUT, ARGS>;
+          }))
+  )
 >;
 
 /**
@@ -165,6 +214,7 @@ export function createTool<
   OUTPUT,
   Ctx extends ToolCtx = ToolCtx,
   TOOL_CONTEXT extends Context = Context,
+  ARGS extends DefaultFunctionArgs = DefaultFunctionArgs,
 >(
   def: {
     /**
@@ -248,7 +298,7 @@ export function createTool<
           input: [INPUT] extends [never] ? unknown : INPUT;
         } & AgentToolExecutionOptions<TOOL_CONTEXT>,
       ) => void | PromiseLike<void>;
-    } & ToolOutputPropertiesCtx<INPUT, OUTPUT, Ctx, TOOL_CONTEXT> & {
+    } & ToolOutputPropertiesCtx<INPUT, OUTPUT, Ctx, TOOL_CONTEXT, ARGS> & {
       /**
        * Optional conversion function that maps the tool result to an output that can be used by the language model.
        *
@@ -277,6 +327,7 @@ export function createTool<
       ) => ToolResultOutput | PromiseLike<ToolResultOutput>;
     },
 ): Tool<INPUT, OUTPUT, TOOL_CONTEXT> {
+  const mutation = def.mutation;
   // Runtime backwards compat - types will show errors but runtime still works
   const inputSchema = def.inputSchema ?? (def as any).args;
   if (!inputSchema)
@@ -295,7 +346,27 @@ export function createTool<
     );
   }
 
-  const executeHandler = def.execute ?? (def as any).handler;
+  if (mutation && (def.execute || (def as any).handler)) {
+    throw new Error("A tool takes mutation or execute, not both");
+  }
+  const executeHandler:
+    | ToolExecuteFunctionCtx<INPUT, OUTPUT, Ctx, TOOL_CONTEXT>
+    | undefined =
+    def.execute ??
+    (def as any).handler ??
+    (mutation &&
+      ((ctx: Ctx, input: INPUT, options: ToolExecutionOptions<TOOL_CONTEXT>) =>
+        runRecorded(
+          ctx,
+          options,
+          mutation,
+          def.mutationArgs
+            ? def.mutationArgs(input, {
+                userId: ctx.userId,
+                threadId: ctx.threadId,
+              })
+            : input,
+        ) as Promise<OUTPUT>));
   if (!executeHandler && def.needsApproval) {
     throw new Error(
       "A client tool (one without execute) cannot need approval." +
@@ -315,7 +386,7 @@ export function createTool<
           " call it (which injects the ctx, userId and threadId)",
       );
     }
-    return executeHandler(getCtx(this), input, options);
+    return executeHandler!.call(this, getCtx(this), input, options);
   }
 
   const t = tool<INPUT, OUTPUT, TOOL_CONTEXT>({
@@ -406,8 +477,39 @@ function getCtx<Ctx extends ToolCtx>(tool: any): Ctx {
   return (tool as { ctx: Ctx }).ctx;
 }
 
+/**
+ * A mutation tool's call runs its one mutation, so the call is the mutation's
+ * identity. In a turn's generation it goes through the component, which runs
+ * it once per call and records its result in the same transaction. The key's
+ * step is the one the call started in.
+ */
+async function runRecorded(
+  ctx: ToolCtx,
+  options: ToolExecutionOptions<any>,
+  ref: FunctionReference<"mutation", "public" | "internal">,
+  args: unknown,
+): Promise<unknown> {
+  const generation = (ctx as { [GENERATION]?: GenerationState })[GENERATION];
+  const step = generation?.turn && generation.step;
+  if (step === undefined) {
+    return ctx.runMutation(ref, args as DefaultFunctionArgs);
+  }
+  const { component, threadId, turn, content } = generation!;
+  return ctx.runMutation(component.generations.runMutation, {
+    threadId,
+    turn: turn!.handle,
+    generation: turn!.generation,
+    step,
+    handle: await createFunctionHandle(ref),
+    args,
+    content: recordable(content),
+    toolCallId: options.toolCallId,
+  });
+}
+
 export function wrapTools(
   ctx: ToolCtx,
+  generation: GenerationState,
   ...toolSets: (ToolSet | undefined)[]
 ): ToolSet {
   const output = {} as ToolSet;
@@ -416,12 +518,67 @@ export function wrapTools(
       continue;
     }
     for (const [name, tool] of Object.entries(toolSet)) {
-      if (tool && !(tool as any).__acceptsCtx) {
-        output[name] = tool;
-      } else {
-        const out = { ...tool, ctx };
-        output[name] = out;
+      const own =
+        tool && !(tool as any).__acceptsCtx
+          ? tool
+          : ({ ...tool, ctx } as unknown as Tool);
+      const execute = tool?.execute;
+      if (!execute) {
+        output[name] = own;
+        continue;
       }
+      const out: Tool = { ...own };
+      // A replayed step's calls give the model what they gave it, errors
+      // included, with toModelOutput applied once; a crashed step's
+      // unrecorded calls run again. An error rethrows its recorded text, which
+      // the SDK sends as it is.
+      const replayed = (toolCallId: string) => {
+        const known = generation.known.get(toolCallId);
+        if (known?.type === "error-text" || known?.type === "error-json") {
+          throw known.value;
+        }
+        return known && { output: "value" in known ? known.value : undefined };
+      };
+      out.execute = (
+        yieldsOutputs(execute)
+          ? async function* (
+              input: unknown,
+              options: ToolExecutionOptions<any>,
+            ) {
+              const known = replayed(options.toolCallId);
+              if (known) {
+                yield known.output;
+                return;
+              }
+              yield* execute.call(
+                out,
+                input,
+                options,
+              ) as AsyncIterable<unknown>;
+            }
+          : function (input: unknown, options: ToolExecutionOptions<any>) {
+              try {
+                const known = replayed(options.toolCallId);
+                if (known) return Promise.resolve(known.output);
+              } catch (error) {
+                return Promise.reject(error);
+              }
+              return execute.call(out, input, options);
+            }
+      ) as typeof execute;
+      // Without toModelOutput, the SDK's default turns the value execute
+      // returned for a replayed call back into the output it recorded.
+      const toModelOutput = tool.toModelOutput;
+      if (toModelOutput) {
+        out.toModelOutput = (options: {
+          toolCallId: string;
+          input: unknown;
+          output: unknown;
+        }) =>
+          generation.known.get(options.toolCallId) ??
+          toModelOutput.call(out, options as never);
+      }
+      output[name] = out;
     }
   }
   return output;

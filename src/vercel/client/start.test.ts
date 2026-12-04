@@ -314,6 +314,71 @@ describe("agent.start", () => {
       ["assistant", "failed", "Stopped"],
     ]);
   });
+
+  test("args reused for a second AI SDK call run that call's tools once each, saved with their outputs", async () => {
+    const ran: string[] = [];
+    const place = createTool({
+      description: "place",
+      inputSchema: z.object({ item: z.string() }),
+      execute: async (_ctx, { item }) => {
+        ran.push(item);
+        return `placed ${item}`;
+      },
+    });
+    const call = (id: string, item: string) => [
+      {
+        type: "tool-call" as const,
+        toolCallId: id,
+        toolName: "place",
+        input: JSON.stringify({ item }),
+      },
+    ];
+    const agent = new Agent(components.agent, {
+      name: "start",
+      tools: { place },
+      languageModel: mockModel({
+        contentSteps: [
+          call("c1", "book"),
+          [{ type: "text", text: "First." }],
+          call("c2", "pen"),
+          [{ type: "text", text: "Second." }],
+        ],
+      }),
+    });
+    const tools = await initConvexTest().action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const { args, save } = await agent.start(
+        ctx,
+        { prompt: "hi", stopWhen: stepCountIs(2) },
+        { threadId },
+      );
+      for (let i = 0; i < 2; i++) {
+        await generateText({
+          ...args,
+          onStepFinish: (step) =>
+            save({ step }, step.finishReason === "tool-calls"),
+        });
+      }
+      const { page } = await ctx.runQuery(
+        components.agent.messages.listMessagesByThreadId,
+        { threadId, order: "asc" },
+      );
+      return page
+        .filter((m) => m.message?.role === "tool")
+        .map((m) => [
+          m.status,
+          (m.message!.content as { output: { value: unknown } }[])[0].output
+            .value,
+        ]);
+    });
+    expect({ ran, tools }).toEqual({
+      ran: ["book", "pen"],
+      tools: [
+        ["success", "placed book"],
+        ["success", "placed pen"],
+      ],
+    });
+  });
 });
 
 test("a missing model throws before the prompt is saved", async () => {
@@ -334,6 +399,33 @@ test("a missing model throws before the prompt is saved", async () => {
   });
   expect(error).toContain("model is required");
   expect(rows).toEqual([]);
+});
+
+test("a system message in history with allowSystemInMessages: false throws before the prompt is saved", async () => {
+  const agent = new Agent(components.agent, {
+    name: "no-system",
+    languageModel: mockModel({ content: [{ type: "text", text: "ok" }] }),
+  });
+  const { error, rows } = await initConvexTest().action(async (ctx) => {
+    const threadId = await createThread(ctx, components.agent, {});
+    await agent.saveMessage(ctx, {
+      threadId,
+      message: { role: "system", content: "Be brief." },
+    });
+    const error = await agent
+      .generateText(
+        ctx,
+        { threadId },
+        { prompt: "hi", allowSystemInMessages: false },
+      )
+      .then(
+        () => null,
+        (e: Error) => e.message,
+      );
+    return { error, rows: await threadRows(ctx, threadId) };
+  });
+  expect(error).toContain("require allowSystemInMessages: true");
+  expect(rows).toEqual([["system", "success", null]]);
 });
 
 test("the agent's prepareStep gets the ctx its tools get, and a call's prepareStep replaces it", async () => {
