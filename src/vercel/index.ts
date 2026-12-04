@@ -1146,19 +1146,15 @@ export class Agent<
         );
       } else {
         // A repeat returns before it embeds: the save would discard them. A
-        // keyed save of no messages, or a fill, goes on to the save, which
-        // refuses it or checks its pending message.
-        if (
-          args.idempotencyKey !== undefined &&
-          args.messages.length > 0 &&
-          args.pendingMessageId === undefined
-        ) {
+        // keyed save of no messages goes on to the save, which refuses it.
+        if (args.idempotencyKey !== undefined && args.messages.length > 0) {
           const saved = await ctx.runQuery(
             this.component.messages.getSavedMessages,
             {
               threadId: args.threadId,
               userId: args.userId ?? undefined,
               idempotencyKey: args.idempotencyKey,
+              pendingMessageId: args.pendingMessageId,
             },
           );
           if (saved) return { messages: saved, repeated: true };

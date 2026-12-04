@@ -740,21 +740,13 @@ async function saveOnce(
     throw new Error("An idempotencyKey cannot be sent with reuseReply");
   }
   const { threadId } = args;
-  const { userId, earlier, messages } = await savedWithKey(
-    ctx,
+  const { userId, earlier, messages } = await savedWithKey(ctx, {
     threadId,
-    args.userId,
+    userId: args.userId,
     key,
-  );
-  if (messages.length > 0) {
-    if (
-      args.pendingMessageId !== undefined &&
-      !earlier!.messageIds.includes(args.pendingMessageId)
-    ) {
-      throw new Error("This idempotencyKey filled another pending message");
-    }
-    return { messages, repeated: true };
-  }
+    pendingMessageId: args.pendingMessageId,
+  });
+  if (messages.length > 0) return { messages, repeated: true };
   if (earlier) await ctx.db.delete("savedKeys", earlier._id);
   const saved = await save(ctx, args);
   if (saved.messages.length > 0) {
@@ -763,34 +755,77 @@ async function saveOnce(
       userId,
       key,
       messageIds: saved.messages.map((m) => m._id as Id<"messages">),
+      scope: "passed",
     });
   }
   return saved;
 }
 
-/** A key's row in its thread and user's scope, and its messages still left. */
+/**
+ * A key's row and its messages still left. A key is scoped by the userId its
+ * save passed, not by the thread's, which can change. A save passing a userId
+ * also repeats one that passed none, unless that one's messages are another
+ * user's. A save passing none also repeats a key 0.7.12-beta.0 kept under the
+ * thread's owner, whose messages are the owner's. A key saved since then by
+ * passing the owner's userId is marked, so it does not repeat. A key that
+ * filled a pending message refuses to fill another.
+ */
 async function savedWithKey(
   ctx: QueryCtx,
-  threadId: Id<"threads">,
-  requestedUserId: string | undefined,
-  key: string,
+  args: {
+    threadId: Id<"threads">;
+    userId: string | undefined;
+    key: string;
+    pendingMessageId: Id<"messages"> | undefined;
+  },
 ) {
-  // The user the save's messages get, as addMessagesHandler picks it.
-  const userId =
-    requestedUserId ||
-    (await ctx.db.get("threads", threadId))?.userId ||
-    undefined;
-  const earlier = await ctx.db
-    .query("savedKeys")
-    .withIndex("threadId_userId_key", (q) =>
-      q.eq("threadId", threadId).eq("userId", userId).eq("key", key),
-    )
-    .unique();
-  const rows = await Promise.all(
-    (earlier?.messageIds ?? []).map((id) => ctx.db.get("messages", id)),
-  );
-  const messages = rows.flatMap((row) => (row ? [publicMessage(row)] : []));
-  return { userId, earlier, messages };
+  if (args.key === "") throw new Error("An idempotencyKey cannot be empty");
+  const userId = args.userId || undefined;
+  const inScope = async (scope: string | undefined) => {
+    const earlier = await ctx.db
+      .query("savedKeys")
+      .withIndex("threadId_userId_key", (q) =>
+        q.eq("threadId", args.threadId).eq("userId", scope).eq("key", args.key),
+      )
+      .unique();
+    const rows = await Promise.all(
+      (earlier?.messageIds ?? []).map((id) => ctx.db.get("messages", id)),
+    );
+    return { earlier, rows: rows.flatMap((row) => (row ? [row] : [])) };
+  };
+  let found = await inScope(userId);
+  // Another scope's row repeats only if its messages are all the user's.
+  const repeats = (
+    other: Awaited<ReturnType<typeof inScope>>,
+    owns: (row: Doc<"messages">) => boolean,
+  ) => other.rows.length > 0 && other.rows.every(owns);
+  if (found.rows.length === 0) {
+    if (userId !== undefined) {
+      const unowned = await inScope(undefined);
+      if (repeats(unowned, (row) => !row.userId || row.userId === userId)) {
+        found = unowned;
+      }
+    } else {
+      const owner = (await ctx.db.get("threads", args.threadId))?.userId;
+      const legacy = owner ? await inScope(owner) : undefined;
+      if (
+        legacy &&
+        !legacy.earlier?.scope &&
+        repeats(legacy, (row) => row.userId === owner)
+      ) {
+        found = legacy;
+      }
+    }
+  }
+  const { earlier, rows } = found;
+  if (
+    rows.length > 0 &&
+    args.pendingMessageId !== undefined &&
+    !earlier!.messageIds.includes(args.pendingMessageId)
+  ) {
+    throw new Error("This idempotencyKey filled another pending message");
+  }
+  return { userId, earlier, messages: rows.map(publicMessage) };
 }
 
 /**
@@ -2355,14 +2390,16 @@ export const getSavedMessages = query({
     threadId: v.id("threads"),
     userId: v.optional(v.string()),
     idempotencyKey: v.string(),
+    // The pending message the save fills: a key that filled another throws.
+    pendingMessageId: v.optional(v.id("messages")),
   },
   handler: async (ctx, args) => {
-    const { messages } = await savedWithKey(
-      ctx,
-      args.threadId,
-      args.userId,
-      args.idempotencyKey,
-    );
+    const { messages } = await savedWithKey(ctx, {
+      threadId: args.threadId,
+      userId: args.userId,
+      key: args.idempotencyKey,
+      pendingMessageId: args.pendingMessageId,
+    });
     return messages.length > 0 ? messages : null;
   },
   returns: v.union(v.null(), v.array(vMessageDoc)),
