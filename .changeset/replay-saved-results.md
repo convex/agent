@@ -2,8 +2,4 @@
 "@convex-dev/agent": patch
 ---
 
-A durable retry gives the model each replayed call's saved result even after a
-deploy or `prepareCall` removed its tool or its `execute`, reads a cut-off
-step's recorded mutation result for a removed mutation tool or one that lost its
-`execute` (new component query `generations.recordedOutput`), and never runs a
-replayed call whose saved result was deleted.
+A durable retry replays a tool call that already ran from its saved or recorded result, without running it or asking for approval again, even after a deploy removed its tool or `execute`.
