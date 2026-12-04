@@ -76,8 +76,8 @@ export const respond = agent.generateAction({
 });
 ```
 
-Keep the tools a saved step used across attempts: a retry replays saved steps
-through them.
+Keep the names of the tools a saved step used across attempts: a retry answers
+its saved tool calls with their recorded results, without running them again.
 
 To pick each step's model or instructions with `ctx`, use the Agent's
 `prepareStep(ctx, step)`.

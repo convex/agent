@@ -265,7 +265,8 @@ type GenerateActionSpec<
     /**
      * Returns `streamText` args that need `ctx`, such as tools built for the
      * turn's user, over the others. It runs on each of the job's attempts,
-     * and a retry replays the turn's saved steps through the tools it returns.
+     * and a retry answers the turn's saved tool calls with their recorded
+     * results, by the names it returns, without running them again.
      * The Agent's `prepareStep(ctx, step)` can pick a step's model or
      * instructions instead.
      */
