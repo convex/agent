@@ -47,25 +47,29 @@ export function useSmoothText(
     shown: visibleText,
   });
 
-  // visibleText is always text.slice(0, smoothState.current.cursor). A text
-  // that no longer extends it, like a regenerated reply's under the same key,
-  // shows only what the two share and streams in from there.
-  let shown = visibleText;
-  if (!text.startsWith(shown)) {
-    shown = text.slice(0, sharedLength(text, shown));
-    setVisibleText(shown);
-  }
+  // visibleText is always smoothState.current.shown, the first cursor
+  // characters of the text it was cut from. A text that no longer extends it,
+  // like a regenerated reply's under the same key, shows only what the two
+  // share and streams in from there.
+  const shown = text.startsWith(visibleText)
+    ? visibleText
+    : text.slice(0, sharedLength(text, visibleText));
   const cursor = shown.length;
   const isStreaming = cursor < text.length;
 
   useEffect(() => {
-    if (!isStreaming) {
-      return;
+    function show(length: number) {
+      smoothState.current.cursor = length;
+      smoothState.current.shown = text.slice(0, length);
+      setVisibleText(smoothState.current.shown);
     }
     if (!text.startsWith(smoothState.current.shown)) {
       const shared = sharedLength(text, smoothState.current.shown);
-      smoothState.current.cursor = shared;
       smoothState.current.lastUpdateLength = shared;
+      show(shared);
+    }
+    if (!isStreaming) {
+      return;
     }
     if (smoothState.current.lastUpdateLength !== text.length) {
       const timeSinceLastUpdate = Date.now() - smoothState.current.lastUpdate;
@@ -110,10 +114,8 @@ export function useSmoothText(
         charsSinceLastUpdate,
         text.length - smoothState.current.cursor,
       );
-      smoothState.current.cursor += chars;
       smoothState.current.tick += chars / smoothState.current.charsPerMs;
-      smoothState.current.shown = text.slice(0, smoothState.current.cursor);
-      setVisibleText(smoothState.current.shown);
+      show(smoothState.current.cursor + chars);
     }
     update();
     const interval = setInterval(update, MS_PER_FRAME);
