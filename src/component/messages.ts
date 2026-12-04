@@ -641,9 +641,8 @@ export const addMessages = mutation({
 export { addMessagesArgs };
 
 /**
- * The finished reply to the prompt that has the begin's replyKey, if any. A
- * reply that ends in a tool result isn't finished. One that ends in a tool call
- * waits on the app, and is finished until a decision or output answers it.
+ * The finished reply to the prompt that has the begin's replyKey, if any: its
+ * newest row, read from the prompt's order only, when that row ends it.
  */
 async function finishedReply(
   ctx: QueryCtx,
@@ -668,22 +667,46 @@ async function finishedReply(
       );
   let reply: Doc<"messages"> | undefined;
   for (const tool of [false, true]) {
-    for await (const row of after(tool, prompt.stepOrder).order("desc")) {
+    // Only rows after the newest one found can be newer.
+    const rows = after(tool, reply?.stepOrder ?? prompt.stepOrder);
+    for await (const row of rows.order("desc")) {
       if (
         row.replyKey === reuseReply &&
         row.parentMessageId === promptMessageId
       ) {
-        if (!reply || row.stepOrder > reply.stepOrder) reply = row;
+        reply = row;
         break;
       }
     }
   }
-  if (reply?.message?.role !== "assistant") return null;
-  if (!reply.tool) return reply;
+  if (!reply || !endsReply(reply)) return null;
+  if (finishesAnswer(reply)) return reply;
   for await (const row of after(true, reply.stepOrder)) {
     if (row.parentMessageId === reply._id) return null;
   }
   return reply;
+}
+
+/**
+ * Whether a reply whose newest row is `row` ended its generation: with an
+ * answer, or with calls that each wait on an approval decision. A call whose
+ * result wasn't saved, like one a crash cut off, ended nothing.
+ */
+function endsReply(row: Doc<"messages">) {
+  const message = row.message;
+  if (message?.role !== "assistant") return false;
+  if (typeof message.content === "string" || finishesAnswer(row)) return true;
+  const asked = new Set(
+    message.content.flatMap((part) =>
+      part.type === "tool-approval-request" ? [part.toolCallId] : [],
+    ),
+  );
+  return message.content.every(
+    (part) =>
+      part.type !== "tool-call" ||
+      part.providerExecuted ||
+      asked.has(part.toolCallId),
+  );
 }
 
 export type Saved = {

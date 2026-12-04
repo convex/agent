@@ -245,6 +245,37 @@ test("regenerate: true keeps another agent's stream", async () => {
   expect((await streams()).sort()).toEqual(["a", "b"]);
 });
 
+test("a retry after a crash mid-tool runs the call again instead of returning it", async () => {
+  const s = await setup(call("lookup"), text("Done"));
+  // What a crash between the call's save and its result's leaves.
+  await s.t.mutation((ctx) =>
+    ctx.runMutation(components.agent.messages.addMessages, {
+      threadId: s.threadId,
+      ...s.at,
+      agentName: "a",
+      replyKey: `text:agent:${JSON.stringify("a")}`,
+      messages: [
+        {
+          message: {
+            role: "assistant",
+            content: [
+              {
+                type: "tool-call",
+                toolCallId: "lookup0",
+                toolName: "lookup",
+                input: {},
+              },
+            ],
+          },
+        },
+      ],
+      failPendingSteps: false,
+    }),
+  );
+  expect(await s.generate()).toBe("Done");
+  expect(s.counts).toMatchObject({ model: 2, lookup: 1 });
+});
+
 test("regenerate: true replaces a reply saved before replies had keys, and a follow-up keeps it", async () => {
   const s = await setup(text("Short"), text("New"));
   await s.t.mutation((ctx) =>

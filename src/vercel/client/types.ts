@@ -114,14 +114,15 @@ export type AgentPrompt = {
   /**
    * Replace the reply this call saved at `promptMessageId` with a new one. By
    * default, a call made again returns the reply it saved, without calling the
-   * model, so an action can be retried safely.
+   * model, so an action can be retried safely. `agent.start` always generates,
+   * replacing its own earlier reply.
    */
   regenerate?: boolean;
   /**
    * Names this agent's reply among its replies to one `promptMessageId`. By
-   * default each agent has one reply, and one more for each new `prompt` or
-   * `messages`. Pass a key when an agent replies twice and only its
-   * `instructions` differ.
+   * default each agent has one reply for each output format, and one more for
+   * each new `prompt` or `messages`. Pass a key when an agent replies twice
+   * and only its `instructions` differ.
    */
   replyKey?: string;
   /**
