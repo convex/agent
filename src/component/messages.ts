@@ -755,6 +755,7 @@ async function saveOnce(
       userId,
       key,
       messageIds: saved.messages.map((m) => m._id as Id<"messages">),
+      scope: "passed",
     });
   }
   return saved;
@@ -765,8 +766,9 @@ async function saveOnce(
  * save passed, not by the thread's, which can change. A save passing a userId
  * also repeats one that passed none, unless that one's messages are another
  * user's. A save passing none also repeats one 0.7.12-beta.0 kept under the
- * thread's owner, whose messages are the owner's. A key that filled a pending
- * message refuses to fill another.
+ * thread's owner, whose messages are the owner's, but not a save that passed
+ * the owner's userId. A key that filled a pending message refuses to fill
+ * another.
  */
 async function savedWithKey(
   ctx: QueryCtx,
@@ -793,19 +795,26 @@ async function savedWithKey(
   };
   let found = await inScope(userId);
   // Another scope's row repeats only if its messages are all the user's.
-  const fallBack = async (
-    scope: string | undefined,
+  const repeats = (
+    other: Awaited<ReturnType<typeof inScope>>,
     owns: (row: Doc<"messages">) => boolean,
-  ) => {
-    const other = await inScope(scope);
-    if (other.rows.length > 0 && other.rows.every(owns)) found = other;
-  };
+  ) => other.rows.length > 0 && other.rows.every(owns);
   if (found.rows.length === 0) {
     if (userId !== undefined) {
-      await fallBack(undefined, (row) => !row.userId || row.userId === userId);
+      const unowned = await inScope(undefined);
+      if (repeats(unowned, (row) => !row.userId || row.userId === userId)) {
+        found = unowned;
+      }
     } else {
       const owner = (await ctx.db.get("threads", args.threadId))?.userId;
-      if (owner) await fallBack(owner, (row) => row.userId === owner);
+      const legacy = owner ? await inScope(owner) : undefined;
+      if (
+        legacy &&
+        !legacy.earlier?.scope &&
+        repeats(legacy, (row) => row.userId === owner)
+      ) {
+        found = legacy;
+      }
     }
   }
   const { earlier, rows } = found;

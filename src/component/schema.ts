@@ -123,6 +123,9 @@ export const schema = defineSchema({
     userId: v.optional(v.string()),
     key: v.string(),
     messageIds: v.array(v.id("messages")),
+    // Set on keys scoped by the userId their save passed. 0.7.12-beta.0 kept
+    // a key saved with none under the thread's owner, and set no scope.
+    scope: v.optional(v.literal("passed")),
   }).index("threadId_userId_key", ["threadId", "userId", "key"]),
 
   // The last order handed out in a thread. Kept off the thread document so
