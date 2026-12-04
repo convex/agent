@@ -2826,7 +2826,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       getSavedMessages: FunctionReference<
         "query",
         "internal",
-        { idempotencyKey: string; threadId: string; userId?: string },
+        {
+          idempotencyKey: string;
+          pendingMessageId?: string;
+          threadId: string;
+          userId?: string;
+        },
         null | Array<{
           _creationTime: number;
           _id: string;
