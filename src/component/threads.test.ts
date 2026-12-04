@@ -411,6 +411,209 @@ describe("threads", () => {
     expect(result.isDone).toBe(false);
   });
 
+  test("deleting a thread drops its turns' records within each transaction's limit", async () => {
+    vi.useFakeTimers();
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "Go." } }],
+    });
+    await t.run(async (ctx) => {
+      const turnId = await ctx.db.insert("turns", {
+        threadId,
+        order: 0,
+        promptMessageId: messages[0]._id as Id<"messages">,
+        action: "generate",
+        retries: 0,
+        status: "ended",
+        attempt: 1,
+        job: {},
+        generations: 0,
+        nextStep: 0,
+      });
+      for (let i = 0; i < 30; i++) {
+        await ctx.db.insert("records", {
+          key: `${turnId}:0:${i}`,
+          turnId,
+          step: 0,
+          output: i,
+          contentParts: 0,
+        });
+      }
+    });
+    const left = () =>
+      t.run(async (ctx) => ({
+        records: (await ctx.db.query("records").collect()).length,
+        turns: (await ctx.db.query("turns").collect()).length,
+      }));
+    await t.mutation(api.threads.deleteAllForThreadIdAsync, {
+      threadId,
+      limit: 10,
+    });
+    const first = await left();
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect({ first, last: await left() }).toEqual({
+      first: { records: 21, turns: 1 },
+      last: { records: 0, turns: 0 },
+    });
+    vi.useRealTimers();
+  });
+
+  test("deleting a thread a row at a time still makes progress through its turns' records", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "Go." } }],
+    });
+    const messageId = messages[0]._id as Id<"messages">;
+    await t.run(async (ctx) => {
+      const turnId = await ctx.db.insert("turns", {
+        threadId,
+        order: 0,
+        promptMessageId: messageId,
+        action: "generate",
+        retries: 0,
+        status: "ended",
+        attempt: 1,
+        job: {},
+        generations: 0,
+        nextStep: 0,
+      });
+      for (const n of [0, 1]) {
+        await ctx.db.insert("records", {
+          key: `${turnId}:0:call-${n}:0`,
+          turnId,
+          step: 0,
+          output: n,
+          contentParts: 0,
+        });
+      }
+      await ctx.db.insert("approvalClaims", {
+        threadId,
+        approvalId: "a0",
+        messageId,
+        generationId: "g",
+      });
+    });
+    let next: { threadId: Id<"threads">; limit?: number } = {
+      threadId,
+      limit: 1,
+    };
+    let calls = 0;
+    for (; calls < 20; calls++) {
+      const step = await t.mutation(internal.threads._deleteThreadStep, next);
+      if (step.isDone) break;
+      next = step.next;
+    }
+    expect({
+      finished: calls < 20,
+      left: await t.run(async (ctx) => ({
+        thread: await ctx.db.get("threads", threadId),
+        turns: (await ctx.db.query("turns").collect()).length,
+        records: (await ctx.db.query("records").collect()).length,
+        claims: (await ctx.db.query("approvalClaims").collect()).length,
+      })),
+    }).toEqual({
+      finished: true,
+      left: { thread: null, turns: 0, records: 0, claims: 0 },
+    });
+  });
+
+  test("deleting a thread whose turn's records are more than a transaction can read drops them all", async () => {
+    vi.useFakeTimers();
+    const t = convexTest({ schema, modules, transactionLimits: true });
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "Go." } }],
+    });
+    const turnId = await t.run((ctx) =>
+      ctx.db.insert("turns", {
+        threadId,
+        order: 0,
+        promptMessageId: messages[0]._id as Id<"messages">,
+        action: "generate",
+        retries: 0,
+        status: "ended",
+        attempt: 1,
+        job: {},
+        generations: 0,
+        nextStep: 0,
+      }),
+    );
+    const output = "x".repeat(800_000);
+    for (let batch = 0; batch < 5; batch++) {
+      await t.run(async (ctx) => {
+        for (let i = 0; i < 5; i++) {
+          const n = batch * 5 + i;
+          await ctx.db.insert("records", {
+            key: `${turnId}:0:call-${n}:0`,
+            turnId,
+            step: 0,
+            output,
+            contentParts: 0,
+          });
+        }
+      });
+    }
+
+    await t.mutation(api.threads.deleteAllForThreadIdAsync, { threadId });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    vi.useRealTimers();
+
+    expect(
+      await t.run(async (ctx) => ({
+        thread: await ctx.db.get("threads", threadId),
+        turns: (await ctx.db.query("turns").collect()).length,
+        records: (await ctx.db.query("records").take(1)).length,
+      })),
+    ).toEqual({ thread: null, turns: 0, records: 0 });
+  });
+
+  test("deleting a thread whose live streams are more than a transaction can read ends and drops them all", async () => {
+    vi.useFakeTimers();
+    const t = convexTest({ schema, modules, transactionLimits: true });
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const providerOptions = { p: { blob: "x".repeat(900_000) } };
+    for (let batch = 0; batch < 5; batch++) {
+      await t.run(async (ctx) => {
+        for (let i = 0; i < 4; i++) {
+          const streamId = await ctx.db.insert("streamingMessages", {
+            threadId,
+            order: batch * 4 + i,
+            stepOrder: 0,
+            providerOptions,
+            state: { kind: "streaming", lastHeartbeat: Date.now() },
+          });
+          await ctx.db.insert("streamDeltas", {
+            streamId,
+            start: 0,
+            end: 1,
+            parts: [{ type: "text-delta", id: "t", delta: "x" }],
+          });
+        }
+      });
+    }
+
+    await t.mutation(api.threads.deleteAllForThreadIdAsync, { threadId });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    vi.useRealTimers();
+
+    expect(
+      await t.run(async (ctx) => ({
+        thread: await ctx.db.get("threads", threadId),
+        streams: (await ctx.db.query("streamingMessages").take(1)).length,
+        deltas: (await ctx.db.query("streamDeltas").take(1)).length,
+      })),
+    ).toEqual({ thread: null, streams: 0, deltas: 0 });
+  });
+
   test("deleteAllForThreadIdAsync with multiple scheduled iterations", async () => {
     // Enable fake timers for scheduled function testing
     vi.useFakeTimers();

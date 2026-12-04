@@ -1,3 +1,4 @@
+import { deleteTurnsOf } from "./generations.js";
 import { assert, omit, pick } from "convex-helpers";
 import { partial } from "convex-helpers/validators";
 import { paginationOptsValidator } from "convex/server";
@@ -252,14 +253,19 @@ export async function deleteThreadStep(
   ctx: MutationCtx,
   args: DeleteThreadArgs,
 ): Promise<DeleteThreadStep> {
-  // Streams come last, since a live one is aborted only in the transaction
-  // that deletes the thread row: no later step reads its deltas, and a stream
-  // started during the deletion is still found. Each table is read only once
-  // the ones before it were read to their end in this step, under one budget,
-  // so a step that is done read all of them. Streams share only its bytes:
-  // their deltas page as a stream's own deletion does.
+  // Turns go first: a queued job never starts, and a running one's handle
+  // finds no turn. Streams come last, since a live one is aborted in the
+  // transaction that deletes the thread row, unless more are live than the
+  // budget reaches: no later step reads its deltas, and a stream started
+  // during the deletion is still found. Each table is read only once the ones
+  // before it were read to their end in this step, under one budget, so a
+  // step that is done read all of them. Streams share only its bytes: their
+  // deltas page as a stream's own deletion does.
   const budget = deleteBudget(args.limit ?? 100);
-  const messages = await deletePageForThreadIdHandler(ctx, args, budget);
+  const turnsDone = await deleteTurnsOf(ctx, args.threadId, budget);
+  const messages = turnsDone
+    ? await deletePageForThreadIdHandler(ctx, args, budget)
+    : { isDone: false, cursor: undefined };
   const claimsDone =
     messages.isDone && (await deleteClaimsOfThread(ctx, args, budget));
   const streams = claimsDone
