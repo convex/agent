@@ -1824,6 +1824,23 @@ export async function approvalClaim(
     .unique();
 }
 
+/**
+ * A mutation tool's call claimed under its request's step passes to a retry
+ * that runs it as a mutation tool too: its run is recorded under that key.
+ * Any other claim stays its claimant's. No tool means a mutation tool, as in
+ * 0.7.12-beta.0: on a claim it wrote, and on an answer its client sends.
+ */
+function passesToRetry(
+  claim: Doc<"approvalClaims">,
+  tool: "execute" | "mutation" | undefined,
+) {
+  return (
+    (claim.tool ?? "mutation") === "mutation" &&
+    (tool ?? "mutation") === "mutation" &&
+    claim.key !== undefined
+  );
+}
+
 /** The row holding an approval's decision, as a tool message. */
 async function decisionRow(
   ctx: QueryCtx,
@@ -1872,6 +1889,7 @@ const vClaimArgs = {
   turn: v.optional(v.string()),
   generation: v.optional(v.number()),
 };
+const vClaimTool = v.union(v.literal("execute"), v.literal("mutation"));
 const vClaim = v.union(
   // keyed: its run is recorded under its claim's key, the request's step.
   v.object({ kind: v.literal("run"), keyed: v.boolean() }),
@@ -1891,7 +1909,7 @@ const vClaim = v.union(
 export const claimApproval = mutation({
   args: {
     ...vClaimArgs,
-    tool: v.union(v.literal("execute"), v.literal("mutation")),
+    tool: vClaimTool,
   },
   returns: vClaim,
   handler: async (ctx, { tool, ...args }) => {
@@ -1919,9 +1937,7 @@ export const claimApproval = mutation({
     // claim's key passes to this generation. Its earlier claimer's run is
     // refused from now on, and a run it committed is read from its record.
     if (claim) {
-      if (tool !== "mutation" || !claim.key) {
-        return { kind: "refused" as const };
-      }
+      if (!passesToRetry(claim, tool)) return { kind: "refused" as const };
       await ctx.db.patch("approvalClaims", claim._id, {
         generationId: args.generationId,
       });
@@ -1933,6 +1949,7 @@ export const claimApproval = mutation({
       messageId: args.messageId,
       generationId: args.generationId,
       key,
+      tool,
     });
     if (tool === "execute" && runner?.openStep !== undefined) {
       await generations.hold(ctx, runner, runner.openStep);
@@ -1962,6 +1979,8 @@ export const answerApprovals = mutation({
         messageId: v.id("messages"),
         part: vToolResultPart,
         fileIds: v.optional(v.array(v.id("files"))),
+        // The kind of tool the generation claimed the call as.
+        tool: v.optional(vClaimTool),
       }),
     ),
     onSaveMessages: vOnSaveMessages,
@@ -1978,7 +1997,7 @@ export const answerApprovals = mutation({
         changed: boolean;
       }
     >();
-    for (const { approvalId, messageId, part, fileIds } of args.results) {
+    for (const { approvalId, messageId, part, fileIds, tool } of args.results) {
       const decision = await decisionRow(
         ctx,
         args.threadId,
@@ -2006,7 +2025,8 @@ export const answerApprovals = mutation({
         (p) => p.type === "tool-result" && p.toolCallId === part.toolCallId,
       );
       const byClaimant = claim?.generationId === args.generationId;
-      if ((at !== -1 || claim?.key) && !byClaimant) continue;
+      const passes = claim && passesToRetry(claim, tool);
+      if ((at !== -1 || passes) && !byClaimant) continue;
       row.content =
         at === -1
           ? [...row.content, part]
@@ -2202,7 +2222,7 @@ async function copyApprovalClaims(
     if (claim?.messageId !== source._id) continue;
     if (await approvalClaim(ctx, targetThreadId, part.approvalId)) continue;
     await ctx.db.insert("approvalClaims", {
-      ...pick(claim, ["approvalId", "generationId"]),
+      ...pick(claim, ["approvalId", "generationId", "tool"]),
       threadId: targetThreadId,
       messageId: copyId,
     });

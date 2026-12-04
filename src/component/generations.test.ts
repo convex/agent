@@ -1914,6 +1914,7 @@ test("only an approved call's claimant writes its first result: a taken-over cla
           {
             approvalId: "a0",
             messageId,
+            tool: "mutation",
             part: {
               type: "tool-result",
               toolCallId: "c0",
