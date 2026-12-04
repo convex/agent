@@ -85,6 +85,9 @@ export const schema = defineSchema({
     // Set by an orphan's ending until its fill writes what this stream
     // carried: any other write clears it, and the fill then writes nothing.
     fillFrom: v.optional(v.id("streamingMessages")),
+    // Written by that fill from this stream: a stand-in that its writer's own
+    // save of the step replaces, if it comes.
+    filledFrom: v.optional(v.id("streamingMessages")),
     // Names a plain generation's reply among those to its promptMessageId. A
     // call with the same key gets this reply, not a new one.
     replyKey: v.optional(v.string()),

@@ -139,6 +139,7 @@ export function publicMessage(message: Doc<"messages">): MessageDoc {
     streamId: _streamId,
     generationId: _generationId,
     fillFrom: _fillFrom,
+    filledFrom: _filledFrom,
     turnId: _turnId,
     step: _step,
     turnPrompt: _turnPrompt,
@@ -972,6 +973,17 @@ export async function addMessagesHandler(
     order = maxMessage?.order ?? -1;
     stepOrder = maxMessage?.stepOrder ?? -1;
   }
+  // The rows an orphan's fill wrote after the row this save fills, in order:
+  // this save's messages replace them, so its step has one row per message.
+  const standIns = pendingMessage?.filledFrom
+    ? (await rowsAt(ctx, pendingMessage, "failed"))
+        .filter(
+          (r) =>
+            r.filledFrom === pendingMessage.filledFrom &&
+            r.stepOrder > pendingMessage.stepOrder,
+        )
+        .sort((a, b) => a.stepOrder - b.stepOrder)
+    : [];
   // Every row the save inserts answers what the row it fills answers.
   const parentMessageId = promptMessageId ?? pendingMessage?.parentMessageId;
   const toReturn: Doc<"messages">[] = [];
@@ -1065,6 +1077,27 @@ export async function addMessagesHandler(
       );
       await endRowStream(ctx, pendingMessage, messageDoc);
       const replaced = (await ctx.db.get("messages", pendingMessage._id))!;
+      toReturn.push(replaced);
+      saved.push({ kind: "update", doc: replaced });
+      continue;
+    }
+    // A pending message is the next step's, which no stand-in is this save's.
+    const standIn = message.status !== "pending" && standIns.shift();
+    if (standIn) {
+      await changeRefcount(ctx, standIn.fileIds ?? [], message.fileIds ?? []);
+      await writeMessage(
+        ctx,
+        standIn,
+        {
+          ...messageDoc,
+          order: standIn.order,
+          stepOrder: standIn.stepOrder,
+          turnId: stamp?.turnId,
+          step: stamp?.step,
+        },
+        "replace",
+      );
+      const replaced = (await ctx.db.get("messages", standIn._id))!;
       toReturn.push(replaced);
       saved.push({ kind: "update", doc: replaced });
       continue;
@@ -1512,6 +1545,10 @@ async function fillEnded(
         if (otherwise === "or later") return false;
         console.error("Failed to recover an ended reply's stream", e);
       }
+    }
+    for (const doc of recovered ?? []) {
+      const row = await ctx.db.get("messages", doc._id as Id<"messages">);
+      if (row) await writeMessage(ctx, row, { filledFrom: stream });
     }
     // Unfilled, the write still clears the mark that holds the stream.
     if (!recovered) await writeMessage(ctx, reply, {});
@@ -2167,6 +2204,7 @@ export const cloneMessageBatch = internalMutation({
               "streamId",
               "generationId",
               "fillFrom",
+              "filledFrom",
               "turnId",
               "step",
               "turnPrompt",

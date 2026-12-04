@@ -28,6 +28,7 @@ type MessageBasedOnSchema = IdsToStrings<
     | "streamId"
     | "generationId"
     | "fillFrom"
+    | "filledFrom"
     | "turnId"
     | "step"
     | "turnPrompt"
