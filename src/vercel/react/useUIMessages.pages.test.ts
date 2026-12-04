@@ -417,8 +417,13 @@ describe("useUIMessages when a stream ends", () => {
     await ui.sync();
     expect(ui.messages().at(-1)?.status).toBe("streaming");
     await stop();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    await client.t.finishInProgressScheduledFunctions();
     await ui.sync();
-    expect(ui.messages().at(-1)?.status).not.toBe("streaming");
+    expect(ui.messages()).toEqual([
+      prompt,
+      { role: "assistant", status: "failed", parts: ["checking"] },
+    ]);
   });
 
   test("a stream finished with no further delta gives way to its saved message", async () => {

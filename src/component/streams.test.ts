@@ -2,7 +2,7 @@
 
 import { convexTest } from "convex-test";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import type { FunctionArgs } from "convex/server";
+import { createFunctionHandle, type FunctionArgs } from "convex/server";
 import { getConvexSize } from "convex/values";
 import { defineSchema, defineTable } from "convex/server";
 import { omit } from "convex-helpers";
@@ -1509,6 +1509,53 @@ describe("plain streams with their pending message", () => {
       ]);
     },
   );
+  test("a turn row's ending whose fill a later generation skips is still reported, failed", async () => {
+    vi.useFakeTimers();
+    const t = initConvexTest();
+    const { threadId, prompt, reply, streamId } = await streamedReply(
+      t,
+      cutStep,
+    );
+    const messageId = reply._id as Id<"messages">;
+    const onSaveMessages = await t.run(async (ctx) => {
+      // A turn that began its second generation after the row ended.
+      const turnId = await ctx.db.insert("turns", {
+        threadId,
+        order: reply.order,
+        promptMessageId: prompt._id as Id<"messages">,
+        action: "generate",
+        retries: 0,
+        status: "live",
+        attempt: 2,
+        job: { generation: 2 },
+        generations: 2,
+        nextStep: 1,
+        openStep: 0,
+        firstStep: 0,
+      });
+      await ctx.db.patch("messages", messageId, {
+        turnId,
+        status: "failed",
+        error: "Stream timed out",
+        fillFrom: streamId,
+      });
+      return createFunctionHandle(api.threads.createThread);
+    });
+    await t.mutation(internal.messages._fillEnded, {
+      messageId,
+      stream: streamId,
+      error: "Stream timed out",
+      onSaveMessages,
+      begun: 1,
+    });
+    const reports = await t.run(async (ctx) =>
+      (await ctx.db.system.query("_scheduled_functions").collect())
+        .map((fn) => fn.args[0] as { messages?: { status: string }[] })
+        .flatMap((args) => args.messages ?? [])
+        .map((m) => m.status),
+    );
+    expect(reports).toEqual(["failed"]);
+  });
   test.each(["an orphan's ending", "its own writer"] as const)(
     "a reply filled by %s keeps no vector it had before, as none is orphaned",
     async (by) => {

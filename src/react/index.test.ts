@@ -53,7 +53,9 @@ test("useSmoothText never shows a replaced text while the new one streams", asyn
 
   hook.rerender({ text: "A new" });
   await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
-  expect("A new".startsWith(hook.result.current[0])).toBe(true);
+  const [shown] = hook.result.current;
+  expect(shown).not.toBe("");
+  expect("A new".startsWith(shown)).toBe(true);
 });
 
 test("useSmoothText shows a text that comes back after it was emptied", async () => {
