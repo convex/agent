@@ -55,3 +55,29 @@ test("useSmoothText never shows a replaced text while the new one streams", asyn
   await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
   expect("A new".startsWith(hook.result.current[0])).toBe(true);
 });
+
+test("useSmoothText shows a text that comes back after it was emptied", async () => {
+  const hook = renderHook(({ text }) => useSmoothText(text), {
+    initialProps: { text: "abcdef" },
+  });
+  hook.rerender({ text: "" });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
+  expect(hook.result.current[0]).toBe("");
+
+  hook.rerender({ text: "abcdef" });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+  expect(hook.result.current[0]).toBe("abcdef");
+});
+
+test("useSmoothText streams a shorter replacement as it grows", async () => {
+  const hook = renderHook(({ text }) => useSmoothText(text), {
+    initialProps: { text: "Half an answer that was cut off" },
+  });
+  hook.rerender({ text: "Half" });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
+  expect(hook.result.current[0]).toBe("Half");
+
+  hook.rerender({ text: "Half an answer" });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 600)));
+  expect(hook.result.current[0]).toBe("Half an answer");
+});
