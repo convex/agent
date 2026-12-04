@@ -1,5 +1,225 @@
 # Changelog
 
+## 0.7.12-beta.0
+
+### Patch Changes
+
+- Add a `prepareStep(ctx, step)` agent option, with the ctx tools get
+  ([#535](https://github.com/convex/agent/issues/535)).
+
+- Stored images reach the model as file parts, and output-error tool parts keep
+  their input in `input` instead of `rawInput`.
+  ([#519](https://github.com/convex/agent/issues/519))
+
+- An approved tool call runs at most once, across retries and concurrent
+  continuations ([#593](https://github.com/convex/agent/issues/593)).
+
+- Approving a tool whose input schema transforms its input no longer fails with
+  `AI_InvalidToolInputError`: approval requests keep the AI SDK's
+  `inputSchemaInput` ([#556](https://github.com/convex/agent/issues/556)).
+
+- A durable turn whose context read fails transiently, like a throwing
+  `contextHandler` or a failed search, runs again by itself like a failed model
+  call, including a turn that only replays saved steps
+  (https://github.com/convex/agent/issues/606).
+
+- Context and search reads treat a message id from another thread, or from
+  another user in a user-wide search, like a missing one
+  ([#566](https://github.com/convex/agent/issues/566)).
+
+- A durable turn whose job crashed runs again by itself when its reply's stream
+  times out, unless the job set `retryFailures: false` or the crash came after
+  an `execute` tool started, an approved one included: those wait for
+  `retryGeneration`.
+
+- A reply ended for a writer that is gone keeps the text it streamed when its
+  step also streamed a tool result, and keeps that result unless a retry's rows
+  follow it.
+
+- Deleting a thread or a user also deletes messages saved while it runs, aborts
+  every stream still streaming, including one started while it runs, instead of
+  deleting its deltas under its writer, and saving or starting a stream on a
+  deleted thread throws, even with a `userId`
+  ([#544](https://github.com/convex/agent/issues/544)).
+
+- Deleting a failed reply of a durable turn waiting to run again ends the turn
+  "deleted", so no automatic retry writes a new reply
+  (https://github.com/convex/agent/issues/605).
+
+- Deleting a message fails the pending reply at its order, so a generation whose
+  prompt was deleted no longer leaves its reply pending
+  ([#564](https://github.com/convex/agent/issues/564)).
+
+- `DeltaStreamer`'s `metadata.format` type no longer accepts `"TextStreamPart"`,
+  which nothing wrote ([#590](https://github.com/convex/agent/issues/590)).
+
+- Approval decisions saved with `generate` continue a waiting durable turn, and
+  a client tool output saved with `generate` starts a new one
+  ([#582](https://github.com/convex/agent/issues/582)).
+
+- A durable turn that fails transiently runs again by itself after 2 and then 10
+  seconds, at most four runs in all; `generateAction({ retryFailures: false })`
+  opts out ([#604](https://github.com/convex/agent/issues/604)).
+
+- Durable generations: a save with `generate` schedules the job
+  `agent.generateAction()` makes, `agent.retryGeneration` runs a failed turn
+  again, `createTool({ mutation })` runs a mutation once per turn, and
+  `agent.start` takes `prepareStep`
+  ([#581](https://github.com/convex/agent/issues/581)).
+
+- `generateAction` takes `prepareCall(ctx, target)`, for `streamText` args that
+  need ctx, such as tools that depend on the user
+  ([#610](https://github.com/convex/agent/issues/610)).
+
+- `onSaveMessages` gets `ended`, with the outcome, once each time a durable turn
+  ends ([#613](https://github.com/convex/agent/issues/613)).
+
+- Durable turns in the component: one generation answers a turn, its mutation
+  tool calls are recorded once, and a new turn at an answered prompt replaces
+  its answer ([#580](https://github.com/convex/agent/issues/580)).
+
+- Ending a reply with no streams no longer fails it when the mutation has little
+  room left ([#584](https://github.com/convex/agent/issues/584)).
+
+- A durable step whose save failed its rows stays open, so its retry doesn't run
+  its mutation tools again and its turn doesn't wait on a failed approval
+  request.
+
+- A generation's first save reads only its own turn's pending messages, so
+  concurrent generations on one thread no longer give up and lose their reply.
+  ([#524](https://github.com/convex/agent/issues/524))
+
+- A generation with a `promptMessageId` and `recentMessages: 0` sends the prompt
+  and the rest of its turn ([#572](https://github.com/convex/agent/issues/572)).
+
+- `addMessages` treats a `finishStreamId`, `pendingMessageId` or
+  `promptMessageId` from another thread like a missing one.
+
+- A system or assistant message saved with `generate` gets its own order, so it
+  no longer fails the reply in progress.
+
+- A failed or stopped stream keeps the text it had streamed, in its deltas and
+  its failed message. A stream that fails to start now stops the generation and
+  calls `onAbort`, with or without `returnImmediately`.
+  `DeltaStreamer.consumeStream` ends a stream that has an error part as aborted,
+  so drop `streamer.fail` from `onError`. `DeltaStreamer.handOver` is deprecated
+  ([#531](https://github.com/convex/agent/issues/531)).
+
+- `listDeltas` treats a stream from another thread like a deleted one and
+  returns no deltas for it, instead of throwing
+  ([#526](https://github.com/convex/agent/issues/526)).
+
+- Streaming messages now show partial tool input as it arrives and deep-merge
+  message metadata, as the AI SDK does
+  ([#591](https://github.com/convex/agent/issues/591)).
+
+- A thread's message pages stop before the 16 MiB read and return limits and ask
+  the paginated hook to split them, so a thread with large messages lists
+  instead of failing ([#533](https://github.com/convex/agent/issues/533)).
+
+- `asTextAction` takes an `output` and returns it as `output`. `generateObject`,
+  `streamObject`, `saveObject`, `asObjectAction` and the `imagePart` from
+  `storeFile`/`getFile` are deprecated in favour of `generateText`, `streamText`
+  or `asTextAction` with `output`, and file parts
+  ([#530](https://github.com/convex/agent/issues/530)).
+
+- Add `onSaveMessages`, an internal mutation an Agent schedules with each save
+  to a thread's messages ([#147](https://github.com/convex/agent/issues/147)).
+
+- Filling a pending message without files releases the files it held
+  ([#597](https://github.com/convex/agent/issues/597)).
+
+- `regenerate: true` on a plain `generateText` or `streamText` at an answered
+  prompt replaces that call's reply, like the AI SDK's regenerate, and keeps
+  other agents' replies and follow-ups
+  (https://github.com/convex/agent/issues/562,
+  https://github.com/convex/agent/issues/573).
+
+- Every plain reply ends: its stream starts with its pending message, and a
+  reply that times out, is stopped or is deleted ends failed with the text it
+  streamed ([#568](https://github.com/convex/agent/issues/568)).
+
+- Ending several large replies in one mutation no longer aborts it: each
+  recovers its streamed text within half of what the transaction has left (about
+  3.5 MB alone, was 8 MB), or ends failed
+  ([#579](https://github.com/convex/agent/issues/579)).
+
+- A save that fills a pending message continues in that message's turn, so a
+  stopped generation's recovered steps no longer land after a newer message.
+  ([#516](https://github.com/convex/agent/issues/516))
+
+- Recovering a stream skips a tool output whose call is in an earlier stream and
+  keeps the text after it, instead of dropping the rest
+  ([#591](https://github.com/convex/agent/issues/591)).
+
+- A replayed durable step keeps its tool calls' input from before their schema
+  ran, so a tool whose input schema transforms its input no longer replays as a
+  failed call.
+
+- A thread stream delete ends a pending reply failed, a failed reply keeps no
+  vector, and a successful `finalizeMessage` finishes its stream
+  ([#599](https://github.com/convex/agent/issues/599)).
+
+- A plain generation called again at an answered `promptMessageId` returns its
+  saved reply without calling the model or tools, and `replyKey` names a reply
+  when one agent answers a message twice
+  (https://github.com/convex/agent/pull/625).
+
+- `saveMessage` and `saveMessages` take an `idempotencyKey`: a repeat save by
+  the same user in the thread adds no message and starts no reply.
+
+- `agent.start` keeps a model the AI SDK call passes over `args.model`, such as
+  one wrapped in middleware, unless the agent's `prepareStep` picks one; a
+  resumed durable turn still uses its replay plan's model.
+
+- A stopped or failed step's tool results reload as they streamed: finished
+  results stay `output-available` and a failed tool keeps its own `errorText`.
+
+- `storeFile` checks `sha256` against the blob's own digest before reusing a
+  stored file, instead of trusting it
+  ([#520](https://github.com/convex/agent/issues/520)).
+
+- `streams.deleteAllStreamsForThreadIdAsync` deletes only the thread's streams
+  and no longer deletes the thread row; use `threads.deleteAllForThreadIdAsync`
+  to delete a thread ([#539](https://github.com/convex/agent/issues/539)).
+
+- `streams.finish`, `streams.abort` and `addMessages`' `finishStreamId` refuse a
+  final delta or stream that isn't theirs, and add no delta to a stream that
+  already ended ([#545](https://github.com/convex/agent/issues/545)).
+
+- Store a message's text only in `text` when that makes the row smaller
+  (one-way: older component versions reject these rows); responses no longer
+  save empty `sources` or `warnings`.
+  ([#453](https://github.com/convex/agent/issues/453))
+
+- Concurrent sends on one thread no longer fail their prompt save after OCC
+  retries as often: new turns take their order from a per-thread counter, and a
+  deleted newest turn's order isn't reused
+  ([#561](https://github.com/convex/agent/issues/561)).
+
+- A tool's `execute` gets `idempotencyKey()` to pass to an API like Stripe: a
+  durable turn's retry runs the same call with the same key
+  ([#603](https://github.com/convex/agent/issues/603)).
+
+- Reloaded tool parts match the stream: they keep the tool's `title` and
+  `toolMetadata`, including metadata Convex refuses such as `$ref` keys, and a
+  dynamic tool's part is `dynamic-tool`. A stopped step's parts no longer show
+  internal metadata ([#527](https://github.com/convex/agent/issues/527)).
+
+- `ToolCtx` types the `promptMessageId` tools get, in place of `messageId`,
+  which the agent hasn't set since 0.2.0
+  ([#534](https://github.com/convex/agent/issues/534)).
+
+- `usageHandler` and `rawRequestResponseHandler` get the generation's
+  `promptMessageId`. ([#510](https://github.com/convex/agent/issues/510))
+
+- Deleting a user or thread no longer gets stuck on a thread whose first
+  messages are large ([#598](https://github.com/convex/agent/issues/598)).
+
+- A generation with a `promptMessageId` and only a `userId` sends the prompt,
+  read in the user's scope ([#587](https://github.com/convex/agent/issues/587)):
+  - `messages.getMessagesByIds` takes an optional `userId` scope.
+
 ## 0.7.11
 
 ### Patch Changes
