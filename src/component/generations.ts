@@ -685,6 +685,7 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
     // A new message is the prompt, at its own order.
     saved = await addMessagesHandler(ctx, {
       ...rest,
+      order: rest.order ?? "next",
       promptMessageId: undefined,
     });
     const last = saved.messages.at(-1)!;

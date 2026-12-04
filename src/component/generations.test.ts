@@ -576,6 +576,33 @@ test("a save with the handle is its generation's: a finished message with it is 
   });
 });
 
+test.each(["user", "system", "assistant"] as const)(
+  "a %s message sent with generate leaves the reply being written alone, and gets its own",
+  async (role) => {
+    const s = await sent();
+    jobs.push(async (ctx, ids) => {
+      const { messages } = await begin(ctx, ids);
+      await ctx.runMutation(agent.messages.addMessages, {
+        threadId: ids.threadId,
+        messages: [{ message: { role, content: "Order shipped." } }],
+        generate: await createFunctionHandle(runRef),
+      });
+      await fill(ctx, ids, messages[0]._id, "Done.");
+    });
+    jobs.push(async (ctx, ids) => {
+      const { messages } = await begin(ctx, ids);
+      await fill(ctx, ids, messages[0]._id, "It shipped.");
+    });
+    await s.drain();
+    expect(await s.rows()).toEqual([
+      ["user", "success", "Go."],
+      ["assistant", "success", "Done."],
+      [role, "success", "Order shipped."],
+      ["assistant", "success", "It shipped."],
+    ]);
+  },
+);
+
 test("a turn that ran more mutation tool calls than one transaction can read still ends answered", async () => {
   const s = await sent({ transactionLimits: true });
   jobs.push(async (ctx, ids) => {
