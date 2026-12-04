@@ -174,6 +174,11 @@ export type GenerationState = {
    * real step may reuse a replayed call's id.
    */
   known: Map<string, ToolResultOutput>;
+  /**
+   * The running step replays one an earlier attempt saved: none of its calls
+   * runs again.
+   */
+  replaying?: boolean;
 };
 
 type Step = {

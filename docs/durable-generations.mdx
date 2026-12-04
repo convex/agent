@@ -217,7 +217,11 @@ A durable job runs without the caller's `ctx.auth`, and so do its tools'
 mutations: pass the turn's `userId` to the mutation in `mutationArgs`, as above.
 
 A retry whose deploy changed the tool's mutation gets the result the first one
-recorded: the call's effect already ran.
+recorded: the call's effect already ran. A retry whose deploy or `prepareCall`
+removed a tool, or left one of its name without `execute`, still gives the model
+each replayed call's saved result, and a cut-off step's mutation call the result
+its mutation recorded. A new call to a removed tool is one to a tool the call
+doesn't have.
 
 An `execute` tool runs again on a retry if its step was cut off, even after its
 call finished: only `mutation` tools record their runs. For an API that takes an
@@ -296,7 +300,9 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
   job that crashed with no stream to time out, before its reply began or after
   its generation ended, waits for that send or for `retryGeneration`.
 - Deleting a finished step in the middle of a failed turn shifts the turn's
-  replay: a retry replays the steps after it in its place.
+  replay: a retry replays the steps after it in its place. A call whose saved
+  result alone was deleted gives the model an error on a retry, and doesn't run
+  again.
 - Mutation calls committed in the step a turn ends with unsaved (out of retries,
   stopped or refused) stay out of the thread's history.
 - A turn's start reads every message at its prompt's order, so plain messages

@@ -1,16 +1,29 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { defineSchema, makeFunctionReference } from "convex/server";
+import { v } from "convex/values";
+import {
+  defineSchema,
+  defineTable,
+  makeFunctionReference,
+  type FunctionReference,
+} from "convex/server";
 import { defineTestApp } from "convex-test";
+import type {
+  LanguageModelV4Prompt,
+  LanguageModelV4StreamPart,
+} from "@ai-sdk/provider";
+import { stepCountIs, tool, type ToolSet } from "ai";
+import { z } from "zod/v4";
 import componentTest from "../../test.js";
 import {
   Agent,
   createThread,
+  createTool,
   mockModel,
   type GenerateAction,
 } from "../index.js";
 
 const app = defineTestApp({
-  schema: defineSchema({}),
+  schema: defineSchema({ orders: defineTable({ item: v.string() }) }),
   components: { agent: componentTest },
 });
 const component = app.components.agent;
@@ -22,6 +35,86 @@ const agent = new Agent(component, {
 });
 let prepared = 0;
 let prepareCallFails = 0;
+const usage = {
+  inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 1, text: 1, reasoning: 0 },
+};
+const finish = (unified: "stop" | "tool-calls") =>
+  ({ type: "finish", finishReason: { unified, raw: "" }, usage }) as const;
+const callLookup = (toolCallId: string): LanguageModelV4StreamPart[] => [
+  { type: "stream-start", warnings: [] },
+  { type: "tool-call", toolCallId, toolName: "lookup", input: "{}" },
+  finish("tool-calls"),
+];
+let steps: (LanguageModelV4StreamPart[] | Error)[] = [];
+let prompts: LanguageModelV4Prompt[] = [];
+let offered: string[][] = [];
+let lookups = 0;
+const lookup = createTool({
+  inputSchema: z.object({}),
+  execute: async () => {
+    lookups++;
+    return "found";
+  },
+});
+const placeRef = makeFunctionReference<"mutation">(
+  "shop:place",
+) as unknown as FunctionReference<
+  "mutation",
+  "internal",
+  { item: string },
+  string
+>;
+// Armed, the next place's output fails its generation after its mutation
+// ran: its step is cut off before its save.
+let cutAfterPlace = false;
+const place = createTool({
+  inputSchema: z.object({ item: z.string() }),
+  mutation: placeRef,
+  toModelOutput: (_ctx, { output }) => {
+    if (cutAfterPlace) {
+      cutAfterPlace = false;
+      throw new Error("cut off");
+    }
+    return { type: "text", value: output };
+  },
+});
+// The tools of the job's first attempt, and of its retries.
+let firstTools: ToolSet = {};
+let retryTools: ToolSet = {};
+let orders: { item: string }[] = [];
+const researcher = new Agent(component, {
+  name: "researcher",
+  languageModel: mockModel({
+    doStream: async ({ prompt, tools }) => {
+      prompts.push(prompt);
+      offered.push((tools ?? []).map((t) => t.name));
+      const step = steps.shift() ?? new Error("no step queued");
+      if (step instanceof Error) throw step;
+      const parts = [...step];
+      return {
+        stream: new ReadableStream<LanguageModelV4StreamPart>({
+          pull(c) {
+            const part = parts.shift();
+            if (part) c.enqueue(part);
+            else c.close();
+          },
+        }),
+      };
+    },
+  }),
+  stopWhen: stepCountIs(4),
+});
+const resultsOf = (prompt: LanguageModelV4Prompt) =>
+  Object.fromEntries(
+    prompt.flatMap((m) =>
+      m.role === "tool"
+        ? m.content.flatMap((p) =>
+            p.type === "tool-result" ? [[p.toolCallId, p.output]] : [],
+          )
+        : [],
+    ),
+  );
 const { createTest } = app.defineModules({
   shop: {
     respond: agent.generateAction({
@@ -37,30 +130,48 @@ const { createTest } = app.defineModules({
         return { model: answering(`${thread?.title} for ${userId}.`) };
       },
     }),
+    research: researcher.generateAction({
+      prepareCall: () => ({
+        tools: ++prepared === 1 ? firstTools : retryTools,
+      }),
+    }),
+    place: app.internalMutation({
+      args: { item: v.string() },
+      handler: async (ctx, order) => {
+        await ctx.db.insert("orders", order);
+        return `placed ${order.item}`;
+      },
+    }),
   },
 });
-const respond = makeFunctionReference<"action">(
-  "shop:respond",
-) as unknown as GenerateAction;
+const job = (name: string) =>
+  makeFunctionReference<"action">(`shop:${name}`) as unknown as GenerateAction;
 
 beforeEach(() => {
   vi.useFakeTimers();
   vi.spyOn(console, "error").mockImplementation(() => {});
   prepared = 0;
   prepareCallFails = 0;
+  steps = [];
+  prompts = [];
+  offered = [];
+  lookups = 0;
+  firstTools = { lookup };
+  retryTools = {};
+  cutAfterPlace = false;
 });
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
-async function answer() {
+async function answer(name = "respond") {
   const t = createTest();
   const threadId = await t.mutation((ctx) =>
     createThread(ctx, component, { userId: "ana", title: "Orders" }),
   );
   await t.mutation((ctx) =>
-    agent.saveMessage(ctx, { threadId, prompt: "Hi", generate: respond }),
+    agent.saveMessage(ctx, { threadId, prompt: "Hi", generate: job(name) }),
   );
   const due = () =>
     t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
@@ -68,6 +179,7 @@ async function answer() {
   // A failed job runs again 2 seconds later.
   vi.advanceTimersByTime(2000);
   await due();
+  orders = await t.run((ctx) => ctx.db.query("orders").collect());
   const { page } = await t.query((ctx) =>
     ctx.runQuery(component.messages.listMessagesByThreadId, {
       threadId,
@@ -91,4 +203,75 @@ test("a prepareCall that throws fails the attempt, and the retry runs it again",
     text: "Orders for ana.",
   });
   expect(prepared).toBe(2);
+});
+
+test("a retry whose prepareCall dropped a tool replays that tool's saved calls", async () => {
+  steps = [
+    callLookup("first"),
+    new Error("socket hang up"),
+    callLookup("again"),
+    [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "Done." },
+      { type: "text-end", id: "t" },
+      finish("stop"),
+    ],
+  ];
+  expect(await answer("research")).toMatchObject({
+    status: "success",
+    text: "Done.",
+  });
+  expect(lookups).toBe(1);
+  expect(offered).toEqual([["lookup"], ["lookup"], [], []]);
+  expect(resultsOf(prompts[2]).first).toEqual({ type: "text", value: "found" });
+  // A new call to the dropped tool is one to a tool the call doesn't have.
+  expect(resultsOf(prompts[3]).again).toMatchObject({ type: "error-text" });
+});
+
+test("a retry whose tool lost its execute replays that tool's saved calls", async () => {
+  retryTools = { lookup: tool({ inputSchema: z.object({}) }) };
+  steps = [
+    callLookup("first"),
+    new Error("socket hang up"),
+    callLookup("again"),
+  ];
+  await answer("research");
+  expect(lookups).toBe(1);
+  expect(resultsOf(prompts[2]).first).toEqual({ type: "text", value: "found" });
+  // A live step's call to it waits for the client's output.
+  expect(prompts).toHaveLength(3);
+});
+
+test("a retry whose prepareCall dropped a mutation tool gets its cut-off step's recorded result", async () => {
+  firstTools = { place };
+  cutAfterPlace = true;
+  steps = [
+    [
+      { type: "stream-start", warnings: [] },
+      {
+        type: "tool-call",
+        toolCallId: "order",
+        toolName: "place",
+        input: JSON.stringify({ item: "tea" }),
+      },
+      finish("tool-calls"),
+    ],
+    [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "Ordered." },
+      { type: "text-end", id: "t" },
+      finish("stop"),
+    ],
+  ];
+  expect(await answer("research")).toMatchObject({
+    status: "success",
+    text: "Ordered.",
+  });
+  expect(orders).toHaveLength(1);
+  expect(resultsOf(prompts[1]).order).toEqual({
+    type: "text",
+    value: "placed tea",
+  });
 });

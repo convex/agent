@@ -516,6 +516,41 @@ test("a retry that returns with its step still open leaves the turn failed, for 
   });
 });
 
+test("a retry after a saved step's tool result was deleted doesn't run that call again", async () => {
+  const s = await sent("manual");
+  let prompt: LanguageModelV4Prompt = [];
+  steps.push(call("lookup"), new Error("socket hang up"), async (p) => {
+    prompt = p;
+    return answer("Found.");
+  });
+  await s.drain();
+  const { page } = await s.t.query((ctx) =>
+    ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+      threadId: s.threadId,
+      order: "asc",
+    }),
+  );
+  const result = page.find((m) => m.message?.role === "tool")!;
+  await s.t.mutation((ctx) =>
+    chat.deleteMessage(ctx, { messageId: result._id }),
+  );
+  const retried = await s.retry();
+  await s.drain();
+  expect({
+    retried,
+    lookups,
+    output: prompt
+      .flatMap((m) => (m.role === "tool" ? m.content : []))
+      .map((p) => p.type === "tool-result" && p.output.type),
+    last: (await s.replies()).at(-1),
+  }).toEqual({
+    retried: true,
+    lookups: 1,
+    output: ["error-text"],
+    last: ["success", "Found."],
+  });
+});
+
 test("a step cut off after an execute tool ran waits for retryGeneration", async () => {
   const s = await sent();
   cutAfterLookup = true;

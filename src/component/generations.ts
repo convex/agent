@@ -3,6 +3,7 @@ import type { FunctionHandle } from "convex/server";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
   mutation,
+  query,
   type MutationCtx,
   type QueryCtx,
 } from "./_generated/server.js";
@@ -82,7 +83,7 @@ async function turnOf(
  * refused. A plain caller, with no handle, has none.
  */
 export async function runnerOf(
-  ctx: MutationCtx,
+  ctx: QueryCtx,
   args: { threadId: Id<"threads">; turn?: string; generation?: number },
 ): Promise<Turn | null> {
   if (args.turn === undefined) return null;
@@ -1288,6 +1289,32 @@ export const callKey = mutation({
       });
     }
     return callKey;
+  },
+});
+
+/**
+ * What a call's mutation returned in the runner's open step, if it ran: a
+ * retry replays it for a call whose tool it no longer has.
+ */
+export const recordedOutput = query({
+  args: {
+    threadId: v.id("threads"),
+    turn: v.string(),
+    generation: v.number(),
+    step: v.number(),
+    toolCallId: v.string(),
+  },
+  returns: v.union(v.null(), v.object({ output: v.any() })),
+  handler: async (ctx, args) => {
+    const turn = await runnerOf(ctx, args);
+    if (turn?.openStep !== args.step) return null;
+    const record = await ctx.db
+      .query("records")
+      .withIndex("key", (q) =>
+        q.eq("key", `${stepKey(turn._id, args.step)}:${args.toolCallId}`),
+      )
+      .first();
+    return record && { output: record.output };
   },
 });
 

@@ -1,4 +1,8 @@
-import type { JSONObject } from "@ai-sdk/provider";
+import type {
+  JSONObject,
+  JSONValue,
+  LanguageModelV4Content,
+} from "@ai-sdk/provider";
 import type {
   Context,
   Experimental_SandboxSession,
@@ -11,7 +15,7 @@ import type {
   ToolExecutionOptions,
   ToolSet,
 } from "ai";
-import { tool } from "ai";
+import { jsonSchema, tool } from "ai";
 import type {
   DefaultFunctionArgs,
   FunctionReference,
@@ -584,6 +588,23 @@ function keyOf(
   };
 }
 
+/**
+ * A replayed step's call gives the model what it gave it, errors included: an
+ * error rethrows its recorded text, which the SDK sends as it is. A replayed
+ * call whose saved result was deleted ran too: it doesn't run again. A crashed
+ * step's unrecorded calls run again.
+ */
+function replayed(generation: GenerationState, toolCallId: string) {
+  const known = generation.known.get(toolCallId);
+  if (known?.type === "error-text" || known?.type === "error-json") {
+    throw known.value;
+  }
+  if (!known && generation.replaying) {
+    throw new Error("The saved result of this call was deleted");
+  }
+  return known && { output: "value" in known ? known.value : undefined };
+}
+
 export function wrapTools(
   ctx: ToolCtx,
   generation: GenerationState,
@@ -606,17 +627,7 @@ export function wrapTools(
       }
       const out: Tool = { ...own };
       const reruns = !(MUTATION in tool);
-      // A replayed step's calls give the model what they gave it, errors
-      // included, with toModelOutput applied once; a crashed step's
-      // unrecorded calls run again. An error rethrows its recorded text, which
-      // the SDK sends as it is.
-      const replayed = (toolCallId: string) => {
-        const known = generation.known.get(toolCallId);
-        if (known?.type === "error-text" || known?.type === "error-json") {
-          throw known.value;
-        }
-        return known && { output: "value" in known ? known.value : undefined };
-      };
+      // A replayed call's toModelOutput is applied once.
       out.execute = (
         yieldsOutputs(execute)
           ? async function* (
@@ -624,7 +635,7 @@ export function wrapTools(
               options: ToolExecutionOptions<any>,
             ) {
               generation.ran.add(options.toolCallId);
-              const known = replayed(options.toolCallId);
+              const known = replayed(generation, options.toolCallId);
               if (known) {
                 yield known.output;
                 return;
@@ -639,7 +650,7 @@ export function wrapTools(
           : function (input: unknown, options: ToolExecutionOptions<any>) {
               generation.ran.add(options.toolCallId);
               try {
-                const known = replayed(options.toolCallId);
+                const known = replayed(generation, options.toolCallId);
                 if (known) return Promise.resolve(known.output);
               } catch (error) {
                 return Promise.reject(error);
@@ -673,6 +684,79 @@ export function wrapTools(
     }
   }
   return output;
+}
+
+/** What the call's mutation returned in the open step, if it ran. */
+async function recordedOutput(
+  ctx: ToolCtx,
+  generation: GenerationState,
+  toolCallId: string,
+) {
+  const { component, threadId, turn, step } = generation;
+  if (!turn || step === undefined) return null;
+  return ctx.runQuery(component.generations.recordedOutput, {
+    threadId,
+    turn: turn.handle,
+    generation: turn.generation,
+    step,
+    toolCallId,
+  });
+}
+
+/**
+ * Tools for the calls an earlier attempt made that this call's tools can't
+ * replay: to a tool it lacks, or to one that lost its execute, for a call
+ * with a saved result. Each gives the model what its call gave it, or what
+ * the open step's mutation recorded, and never runs.
+ */
+export function replayOnlyTools(
+  ctx: ToolCtx,
+  generation: GenerationState,
+  plan: {
+    steps: { content: LanguageModelV4Content[] }[];
+    known: Map<string, unknown>[];
+  },
+  tools: ToolSet,
+): ToolSet {
+  const names = new Set<string>();
+  plan.steps.forEach(({ content }, at) => {
+    for (const part of content) {
+      if (part.type !== "tool-call" || part.providerExecuted) continue;
+      const current = Object.hasOwn(tools, part.toolName)
+        ? tools[part.toolName]
+        : undefined;
+      if (
+        !current ||
+        (!current.execute && plan.known[at]?.has(part.toolCallId))
+      ) {
+        names.add(part.toolName);
+      }
+    }
+  });
+  return Object.fromEntries(
+    [...names].map((name) => [
+      name,
+      tool({
+        inputSchema: jsonSchema({}),
+        execute: async (_input: unknown, { toolCallId }) => {
+          generation.ran.add(toolCallId);
+          const known =
+            replayed(generation, toolCallId) ??
+            (await recordedOutput(ctx, generation, toolCallId));
+          if (!known) {
+            throw new Error(`The tool ${name} is no longer available`);
+          }
+          return known.output;
+        },
+        // As the AI SDK's default does, for a recorded mutation's output.
+        toModelOutput: ({ toolCallId, output }) =>
+          generation.known.get(toolCallId) ??
+          (typeof output === "string"
+            ? { type: "text", value: output }
+            : { type: "json", value: (output ?? null) as JSONValue }),
+      }),
+    ]),
+  );
 }
 
 type ToolApproval = (...args: any[]) => unknown;
