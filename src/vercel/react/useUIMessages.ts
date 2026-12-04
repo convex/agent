@@ -187,9 +187,10 @@ export function mergeUIMessages<M extends UIMessageLike & { id: string }>(
   ) as unknown as M[];
 }
 
-// A UIMessage holds its order's rows from its stepOrder up to the next
-// message's, with the status of the last of them: an ended stream that starts
-// inside a finalized assistant message had its rows saved into it.
+// An ended stream was saved into the message holding its order's rows up to
+// its start when that message ends with the parts the stream shows. A message
+// keeps only its first row's stepOrder, so its parts are what says it holds a
+// later generation's steps.
 function savedInto(messages: UIMessageLike[], stream: UIMessageLike) {
   let holder: UIMessageLike | undefined;
   for (const m of messages) {
@@ -201,9 +202,22 @@ function savedInto(messages: UIMessageLike[], stream: UIMessageLike) {
       holder = m;
     }
   }
+  if (holder?.role !== "assistant") return false;
+  const streamed = identities(stream);
+  const held = identities(holder);
   return (
-    holder?.role === "assistant" &&
-    holder.status !== "pending" &&
-    holder.status !== "streaming"
+    streamed.length > 0 &&
+    streamed.length <= held.length &&
+    streamed.every((id, i) => id === held[held.length - streamed.length + i])
   );
+}
+
+function identities(message: UIMessageLike) {
+  return message.parts.flatMap((part) => {
+    if (part.type === "step-start") return [];
+    if ("toolCallId" in part) return [`call:${part.toolCallId}`];
+    return [
+      "text" in part ? `${part.type}:${part.text}` : JSON.stringify(part),
+    ];
+  });
 }
