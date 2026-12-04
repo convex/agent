@@ -1221,6 +1221,46 @@ export async function respond(
 }
 
 /**
+ * A tool call's idempotency key, for an effect outside Convex. The model's calls
+ * are recorded first: a retry of the step runs these calls again, with these
+ * ids, and doesn't ask the model for new ones.
+ */
+export const callKey = mutation({
+  args: {
+    threadId: v.id("threads"),
+    turn: v.string(),
+    generation: v.number(),
+    step: v.number(),
+    toolCallId: v.string(),
+    content: v.any(),
+  },
+  returns: v.string(),
+  handler: async (ctx, args): Promise<string> => {
+    const turn = await runnerOf(ctx, args);
+    if (turn?.openStep !== args.step) throw new Error(REFUSED);
+    const callKey = `${stepKey(turn._id, args.step)}:${args.toolCallId}`;
+    // runMutation's records are at keys that start with a turn's id, which has
+    // no ":", so no call id can make one of them equal this.
+    const key = `key:${callKey}`;
+    const record = await ctx.db
+      .query("records")
+      .withIndex("key", (q) => q.eq("key", key))
+      .first();
+    if (!record) {
+      await ctx.db.insert("records", {
+        key,
+        turnId: turn._id,
+        step: args.step,
+        output: null,
+        content: args.content,
+        contentParts: args.content.length,
+      });
+    }
+    return callKey;
+  },
+});
+
+/**
  * Durable mutation tools: each call's mutation runs once per key, its result
  * recorded in the same transaction. The key is a turn's step and the call's:
  * the step the runner's generation `k` has open, or an approved call's, the

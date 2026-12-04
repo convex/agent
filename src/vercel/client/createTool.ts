@@ -104,7 +104,15 @@ export type ToolExecuteFunctionCtx<
 > = (
   ctx: Ctx,
   input: INPUT,
-  options: AgentToolExecutionOptions<TOOL_CONTEXT>,
+  options: AgentToolExecutionOptions<TOOL_CONTEXT> & {
+    /**
+     * A key for this call, to pass to an API like Stripe or Resend so it ignores
+     * a repeat. A retry of a durable generation runs the same call again with
+     * the same key. Throws in a plain generation, unless the call was approved:
+     * there a retry asks the model again, and gets calls with new ids.
+     */
+    idempotencyKey: () => Promise<string>;
+  },
 ) => AsyncIterable<OUTPUT> | PromiseLike<OUTPUT>;
 
 type NeverOptional<N, T> = 0 extends 1 & N
@@ -394,7 +402,10 @@ export function createTool<
           " call it (which injects the ctx, userId and threadId)",
       );
     }
-    return executeHandler!.call(this, getCtx(this), input, options);
+    return executeHandler!.call(this, getCtx(this), input, {
+      ...options,
+      idempotencyKey: keyOf(getCtx(this), options),
+    });
   }
 
   const t = tool<INPUT, OUTPUT, TOOL_CONTEXT>({
@@ -524,14 +535,47 @@ async function runRecorded(
       : { step }),
     handle: await createFunctionHandle(ref),
     args,
-    content: recordable(
-      acceptedContent(
-        generation!,
-        (id) => id === options.toolCallId || generation!.ran.has(id),
-      ),
-    ),
+    content: recordedContent(generation!, options.toolCallId),
     toolCallId: options.toolCallId,
   });
+}
+
+/** The step's content as a call's record keeps it: what a retry replays. */
+const recordedContent = (generation: GenerationState, toolCallId: string) =>
+  recordable(
+    acceptedContent(
+      generation,
+      (id) => id === toolCallId || generation.ran.has(id),
+    ),
+  );
+
+/** A call's options.idempotencyKey, for the step the call started in. */
+function keyOf(
+  ctx: ToolCtx,
+  options: ToolExecutionOptions<any>,
+): () => Promise<string> {
+  const generation = (ctx as { [GENERATION]?: GenerationState })[GENERATION];
+  const approved = (options as { [APPROVED]?: Approved })[APPROVED];
+  const step = generation?.step;
+  return async () => {
+    if (generation && approved) {
+      return `${generation.threadId}:${approved.approvalId}`;
+    }
+    if (!generation?.turn || step === undefined) {
+      throw new Error(
+        "idempotencyKey needs a durable generation: a retry of a plain one asks the model for new calls. Start the reply with saveMessage's generate.",
+      );
+    }
+    const { component, threadId, turn } = generation;
+    return ctx.runMutation(component.generations.callKey, {
+      threadId,
+      turn: turn.handle,
+      generation: turn.generation,
+      step,
+      toolCallId: options.toolCallId,
+      content: recordedContent(generation, options.toolCallId),
+    });
+  };
 }
 
 export function wrapTools(

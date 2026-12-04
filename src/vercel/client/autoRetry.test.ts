@@ -23,6 +23,7 @@ import {
   type GenerateAction,
 } from "../index.js";
 import type { MessageDoc } from "../../validators.js";
+import type { ActionCtx } from "./types.js";
 
 const usage = {
   inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
@@ -38,11 +39,12 @@ const answer = (text: string): LanguageModelV4StreamPart[] => [
 const call = (
   toolName: string,
   input: object = {},
+  toolCallId = `${toolName}1`,
 ): LanguageModelV4StreamPart[] => [
   { type: "stream-start", warnings: [] },
   {
     type: "tool-call",
-    toolCallId: `${toolName}1`,
+    toolCallId,
     toolName,
     input: JSON.stringify(input),
   },
@@ -64,6 +66,10 @@ let lookups = 0;
 let cutAfterLookup = false;
 // How many context reads throw next, as a failed search does.
 let contextFails = 0;
+/** Each request to the payment API: the key it sent and the amount. */
+let charges: [string, number][] = [];
+let cutAfterCharge = false;
+let repairs = 0;
 
 const app = defineTestApp({
   schema: defineSchema({ orders: defineTable({ item: v.string() }) }),
@@ -112,6 +118,28 @@ const chat = new Agent(components.agent, {
         return "found";
       },
     }),
+    charge: createTool({
+      inputSchema: z.object({ amount: z.number() }),
+      execute: async (_ctx, { amount }, { idempotencyKey }) => {
+        charges.push([await idempotencyKey(), amount]);
+        return "charged";
+      },
+      toModelOutput: () => {
+        if (cutAfterCharge) {
+          cutAfterCharge = false;
+          throw new Error("cut off");
+        }
+        return { type: "text", value: "charged" };
+      },
+    }),
+    approvedCharge: createTool({
+      inputSchema: z.object({ amount: z.number() }),
+      needsApproval: true,
+      execute: async (_ctx, { amount }, { idempotencyKey }) => {
+        charges.push([await idempotencyKey(), amount]);
+        return "charged";
+      },
+    }),
     lookup: createTool({
       inputSchema: z.object({}),
       execute: async () => {
@@ -146,6 +174,13 @@ const { createTest } = app.defineModules({
         toolName: "lookup",
       }),
     }),
+    repairedCharge: chat.generateAction({
+      repairToolCall: async ({ toolCall }) => ({
+        ...toolCall,
+        toolName: "charge",
+        input: JSON.stringify({ amount: ++repairs }),
+      }),
+    }),
     place: app.internalMutation({
       args: { item: v.string() },
       handler: async (ctx, order) => {
@@ -167,6 +202,9 @@ beforeEach(() => {
   lookups = 0;
   cutAfterLookup = false;
   contextFails = 0;
+  charges = [];
+  cutAfterCharge = false;
+  repairs = 0;
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -181,7 +219,25 @@ async function sent(name = "respond") {
   await t.mutation((ctx) =>
     chat.saveMessage(ctx, { threadId, prompt: "Go.", generate: job(name) }),
   );
+  const approvalId = async () => {
+    const docs = (
+      await t.query((ctx) =>
+        ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+          threadId,
+          order: "asc",
+        }),
+      )
+    ).page as MessageDoc[];
+    const request = docs
+      .flatMap((m): { type: string; approvalId?: string }[] =>
+        Array.isArray(m.message?.content) ? (m.message.content as never) : [],
+      )
+      .find((p) => p.type === "tool-approval-request")!;
+    return request.approvalId!;
+  };
   return {
+    t,
+    threadId,
     /** Runs what is due now, and nothing that waits for a delay. */
     now: () => t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1)),
     /** Runs what is due once `ms` pass, and nothing later. */
@@ -191,24 +247,13 @@ async function sent(name = "respond") {
     },
     /** Runs everything, however far in the future. */
     drain: () => t.finishAllScheduledFunctions(vi.runAllTimers),
+    approvalId,
     approve: async () => {
-      const docs = (
-        await t.query((ctx) =>
-          ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
-            threadId,
-            order: "asc",
-          }),
-        )
-      ).page as MessageDoc[];
-      const request = docs
-        .flatMap((m): { type: string; approvalId?: string }[] =>
-          Array.isArray(m.message?.content) ? (m.message.content as never) : [],
-        )
-        .find((p) => p.type === "tool-approval-request")!;
+      const id = await approvalId();
       await t.mutation((ctx) =>
         chat.approveToolCall(ctx, {
           threadId,
-          approvalId: request.approvalId!,
+          approvalId: id,
           generate: job(name),
         }),
       );
@@ -592,4 +637,142 @@ test("a crash after an approved execute tool ran waits for retryGeneration", asy
     lookups: 1,
     last: ["success", "Done."],
   });
+});
+
+test("a retry runs the charge its crashed step started with the same key and input", async () => {
+  const s = await sent();
+  cutAfterCharge = true;
+  steps.push(call("charge", { amount: 5 }));
+  const restore = crashing();
+  await s.now();
+  restore();
+  await s.drain();
+  // Asked again, the model would charge another amount under another id.
+  const next = async (prompt: LanguageModelV4Prompt) =>
+    prompt.some((m) => m.role === "tool")
+      ? answer("Paid.")
+      : call("charge", { amount: 7 }, "charge2");
+  steps.push(next, next);
+  expect(await s.retry()).toBe(true);
+  await s.drain();
+  expect(charges).toEqual([
+    [expect.any(String), 5],
+    [charges[0][0], 5],
+  ]);
+});
+
+test("a retry runs a repaired charge with that repair's input", async () => {
+  const s = await sent("repairedCharge");
+  cutAfterCharge = true;
+  steps.push(call("pay", { amount: 5 }));
+  const restore = crashing();
+  await s.now();
+  restore();
+  await s.drain();
+  steps.push(answer("Paid."));
+  expect(await s.retry()).toBe(true);
+  await s.drain();
+  expect(charges).toEqual([
+    [expect.any(String), 1],
+    [charges[0][0], 1],
+  ]);
+});
+
+test("each charge has its own key: in a step, in a later step that reuses its id, and in another turn", async () => {
+  const s = await sent();
+  const charging = (...calls: [string, number][]) =>
+    [
+      { type: "stream-start", warnings: [] },
+      ...calls.map(([toolCallId, amount]) => ({
+        type: "tool-call",
+        toolCallId,
+        toolName: "charge",
+        input: JSON.stringify({ amount }),
+      })),
+      {
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "" },
+        usage,
+      },
+    ] as LanguageModelV4StreamPart[];
+  steps.push(charging(["a", 1], ["b", 2]), charging(["a", 3]), answer("Paid."));
+  await s.drain();
+  steps.push(charging(["a", 4]), answer("Paid again."));
+  await s.t.mutation((ctx) =>
+    chat.saveMessage(ctx, {
+      threadId: s.threadId,
+      prompt: "Again.",
+      generate: job("respond"),
+    }),
+  );
+  await s.drain();
+  expect(charges.map(([, amount]) => amount)).toEqual([1, 2, 3, 4]);
+  expect(new Set(charges.map(([key]) => key)).size).toBe(4);
+});
+
+test("a plain generation's charge has no key, and the tool's error says why", async () => {
+  const s = await sent();
+  const threadId = await s.t.mutation((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  steps.push(call("charge", { amount: 1 }), answer("Sorry."));
+  const errors = await s.t.action(async (ctx) => {
+    const result = await chat.streamText(
+      ctx as unknown as ActionCtx,
+      { threadId },
+      { prompt: "Pay." },
+    );
+    await result.consumeStream();
+    return (await result.steps).flatMap((step) =>
+      step.content.flatMap((part) =>
+        part.type === "tool-error" ? [String(part.error)] : [],
+      ),
+    );
+  });
+  expect({ charges, errors }).toEqual({
+    charges: [],
+    errors: [expect.stringContaining("idempotencyKey needs a durable")],
+  });
+});
+
+test("an approved charge's key is its approval's, in a plain continuation too", async () => {
+  const s = await sent();
+  steps.push(call("approvedCharge", { amount: 9 }));
+  await s.drain();
+  const approvalId = await s.approvalId();
+  const { messageId } = await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, { threadId: s.threadId, approvalId }),
+  );
+  steps.push(answer("Paid."));
+  await s.t.action(async (ctx) => {
+    const result = await chat.streamText(
+      ctx as unknown as ActionCtx,
+      { threadId: s.threadId },
+      { promptMessageId: messageId },
+    );
+    await result.consumeStream();
+  });
+  expect(charges).toEqual([[`${s.threadId}:${approvalId}`, 9]]);
+});
+
+test("a charge's key never answers a mutation call whose id ends like it", async () => {
+  const s = await sent();
+  steps.push(
+    [
+      { type: "stream-start", warnings: [] },
+      call("charge", { amount: 1 }, "a")[1],
+      call("place", { item: "book" }, "a:key")[1],
+      {
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "" },
+        usage,
+      },
+    ],
+    answer("Done."),
+  );
+  await s.drain();
+  expect({
+    charges: charges.length,
+    orders: (await s.orders()).length,
+  }).toEqual({ charges: 1, orders: 1 });
 });

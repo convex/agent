@@ -189,21 +189,40 @@ const placeOrder = createTool({
 ```
 
 A durable job runs without the caller's `ctx.auth`, and so do its tools'
-mutations: pass the turn's `userId` to the mutation in `mutationArgs`, as
-above.
+mutations: pass the turn's `userId` to the mutation in `mutationArgs`, as above.
 
 A retry whose deploy changed the tool's mutation gets the result the first one
 recorded: the call's effect already ran.
 
 An `execute` tool runs again on a retry if its step was cut off, even after its
-call finished: only `mutation` tools record their runs. For an effect outside
-Convex, like a payment, have a `mutation` tool schedule the action that does it.
-The mutation runs once, so the action is scheduled once:
+call finished: only `mutation` tools record their runs. For an API that takes an
+idempotency key, like a payment, pass it the call's key:
 
 ```ts
 const charge = createTool({
   inputSchema: z.object({ amount: z.number() }),
-  mutation: internal.payments.scheduleCharge,
+  execute: async (ctx, { amount }, { idempotencyKey }) => {
+    const payment = await stripe.paymentIntents.create(
+      { amount, currency: "usd" },
+      { idempotencyKey: await idempotencyKey() },
+    );
+    return payment.id;
+  },
+});
+```
+
+`idempotencyKey()` saves the model's tool calls before it returns. A retry runs
+the same call with the same key and input, so the API ignores the repeat. It
+throws in a plain generation, where a retry asks the model for new calls, except
+in an approved call: its key is its approval's.
+
+For an API with no such key, have a `mutation` tool schedule the action that
+calls it. The mutation runs once, so the action is scheduled once:
+
+```ts
+const postToSlack = createTool({
+  inputSchema: z.object({ text: z.string() }),
+  mutation: internal.slack.schedulePost,
 });
 ```
 
