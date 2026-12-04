@@ -8,7 +8,7 @@ import {
   vStreamMessage,
 } from "../validators.js";
 import { internal } from "./_generated/api.js";
-import { endOrphanedReply, pendingAt } from "./messages.js";
+import { endOrphanedReply, pendingAt, rowsAt } from "./messages.js";
 import * as generations from "./generations.js";
 import { cancelQueued } from "./stamps.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
@@ -368,20 +368,27 @@ function publicStreamMessage(m: Doc<"streamingMessages">): StreamMessage {
   };
 }
 
+function liveStreamsAt(
+  ctx: QueryCtx,
+  at: { threadId: Id<"threads">; order: number },
+) {
+  return ctx.db
+    .query("streamingMessages")
+    .withIndex("threadId_state_order_stepOrder", (q) =>
+      q
+        .eq("threadId", at.threadId)
+        .eq("state.kind", "streaming")
+        .eq("order", at.order),
+    )
+    .take(100);
+}
+
 export async function abortStreamsAtOrder(
   ctx: MutationCtx,
   args: { threadId: Id<"threads">; order: number; reason: string },
   keep?: Set<Id<"streamingMessages">>,
 ) {
-  const streams = await ctx.db
-    .query("streamingMessages")
-    .withIndex("threadId_state_order_stepOrder", (q) =>
-      q
-        .eq("threadId", args.threadId)
-        .eq("state.kind", "streaming")
-        .eq("order", args.order),
-    )
-    .take(100);
+  const streams = await liveStreamsAt(ctx, args);
   const ending = streams.filter((stream) => !keep?.has(stream._id));
   for (const stream of ending) {
     await settleStream(ctx, stream, { kind: "aborted", reason: args.reason });
@@ -395,7 +402,11 @@ export const abortByOrder = mutation({
   handler: async (ctx, args): Promise<boolean> => {
     const turns = await generations.openTurnsAt(ctx, args.threadId, args.order);
     const stopped = await generations.stop(ctx, turns, args.reason);
-    return (await abortStreamsAtOrder(ctx, args)) || stopped;
+    const streams = await liveStreamsAt(ctx, args);
+    for (const stream of streams) {
+      await stopStream(ctx, stream, args.reason);
+    }
+    return streams.length > 0 || stopped;
   },
 });
 
@@ -408,6 +419,9 @@ export const abort = mutation({
   returns: v.boolean(),
   handler: async (ctx, args) => {
     const stream = await getStream(ctx, args.streamId);
+    if (!stream.turnId) {
+      return stopStream(ctx, stream, args.reason, args.finalDelta);
+    }
     const aborted = await settleStream(
       ctx,
       stream,
@@ -415,7 +429,7 @@ export const abort = mutation({
       args.finalDelta,
     );
     // A stream that already ended, like an earlier step's, stops nothing.
-    if (aborted && stream.turnId) {
+    if (aborted) {
       const turn = await ctx.db.get("turns", stream.turnId);
       await generations.stop(ctx, [turn], args.reason);
     }
@@ -446,6 +460,29 @@ export async function abortById(
 export type Scope =
   | { threadId: Id<"threads">; userId?: string }
   | { threadId?: Id<"threads">; userId: string };
+
+/**
+ * Stops a plain stream that is still streaming. The pending reply carrying it
+ * ends with it, keeping what it streamed, as on a timeout.
+ */
+async function stopStream(
+  ctx: MutationCtx,
+  stream: Doc<"streamingMessages">,
+  reason: string,
+  finalDelta?: WithoutSystemFields<Doc<"streamDeltas">>,
+) {
+  const end = { kind: "aborted" as const, reason };
+  if (!(await settleStream(ctx, stream, end, finalDelta, "after fill"))) {
+    return false;
+  }
+  const reply = await replyCarrying(ctx, stream);
+  if (reply) {
+    await endOrphanedReply(ctx, reply, reason, "now");
+  } else {
+    await scheduleStreamCleanup(ctx, stream._id);
+  }
+  return true;
+}
 
 /**
  * Reads a message or stream in a scope. One outside it reads as missing, before
@@ -710,10 +747,7 @@ export async function timeoutStreamHandler(
     console.warn("Stream not found", args.streamId);
     return;
   }
-  // The pending reply carrying the stream ends with it, keeping what it streamed.
-  const reply = (await pendingAt(ctx, stream)).find(
-    (m) => m.streamId === stream._id,
-  );
+  const reply = await replyCarrying(ctx, stream);
   // A crashed job reports nothing: its reply's stream timing out is the sign.
   // It stays armed until a rerun's begin replaces it, so a rerun that crashes
   // before then is noticed too.
@@ -1031,9 +1065,10 @@ async function deleteStreamBatch(
  * A reply still pending when its stream is deleted has lost its writer, or is
  * about to: it ends failed, with the abort's reason if a stop ended the
  * stream. A stream's own deletion leaves it and its deltas until the reply's
- * fill has read them, and the fill schedules their deletion: returns whether
- * it ended a reply so. A thread's stream deletion does not wait, and the fill
- * finds the stream gone.
+ * fill has read them, whether the deletion, a stop or a timeout ended the
+ * reply, and the fill schedules their deletion: returns whether a fill holds
+ * the stream so. A thread's stream deletion does not wait, and the fill finds
+ * the stream gone.
  */
 async function endDeletedStreamReply(
   ctx: MutationCtx,
@@ -1041,16 +1076,21 @@ async function endDeletedStreamReply(
 ) {
   const stream = await ctx.db.get("streamingMessages", streamId);
   if (!stream) return false;
-  const reply = (await pendingAt(ctx, stream)).find(
-    (m) => m.streamId === stream._id,
-  );
-  if (!reply) return false;
+  const reply = await replyCarrying(ctx, stream);
+  if (!reply) {
+    const ended = await rowsAt(ctx, stream, "failed");
+    return ended.some((m) => m.fillFrom === stream._id);
+  }
   await endOrphanedReply(
     ctx,
     reply,
     stream.state.kind === "aborted" ? stream.state.reason : "Stream deleted",
   );
   return true;
+}
+
+async function replyCarrying(ctx: QueryCtx, stream: Doc<"streamingMessages">) {
+  return (await pendingAt(ctx, stream)).find((m) => m.streamId === stream._id);
 }
 
 export const deleteAllStreamsForThreadIdSync = action({

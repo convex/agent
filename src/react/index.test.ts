@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import { useStreamingText } from "./index.js";
+import { useSmoothText, useStreamingText } from "./index.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -28,4 +28,58 @@ test("useStreamingText decodes characters split across chunks", async () => {
     loading: false,
     error: null,
   });
+});
+
+// A regenerated or retried reply keeps its message's key (thread, order,
+// stepOrder), so the component showing it keeps its useSmoothText state.
+test("useSmoothText shows a text replaced by a shorter one", async () => {
+  const hook = renderHook(({ text }) => useSmoothText(text), {
+    initialProps: { text: "Half an answer that was cut off" },
+  });
+  expect(hook.result.current[0]).toBe("Half an answer that was cut off");
+
+  hook.rerender({ text: "Placed." });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+  expect(hook.result.current[0]).toBe("Placed.");
+});
+
+test("useSmoothText never shows a replaced text while the new one streams", async () => {
+  const hook = renderHook(
+    ({ text }) => useSmoothText(text, { startStreaming: true }),
+    { initialProps: { text: "The first reply, shown in full." } },
+  );
+  await act(() => new Promise((resolve) => setTimeout(resolve, 600)));
+  expect(hook.result.current[0]).toBe("The first reply, shown in full.");
+
+  hook.rerender({ text: "A new" });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
+  const [shown] = hook.result.current;
+  expect(shown).not.toBe("");
+  expect("A new".startsWith(shown)).toBe(true);
+});
+
+test("useSmoothText shows a text that comes back after it was emptied", async () => {
+  const hook = renderHook(({ text }) => useSmoothText(text), {
+    initialProps: { text: "abcdef" },
+  });
+  hook.rerender({ text: "" });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
+  expect(hook.result.current[0]).toBe("");
+
+  hook.rerender({ text: "abcdef" });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+  expect(hook.result.current[0]).toBe("abcdef");
+});
+
+test("useSmoothText streams a shorter replacement as it grows", async () => {
+  const hook = renderHook(({ text }) => useSmoothText(text), {
+    initialProps: { text: "Half an answer that was cut off" },
+  });
+  hook.rerender({ text: "Half" });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
+  expect(hook.result.current[0]).toBe("Half");
+
+  hook.rerender({ text: "Half an answer" });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 600)));
+  expect(hook.result.current[0]).toBe("Half an answer");
 });

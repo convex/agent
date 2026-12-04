@@ -111,9 +111,16 @@ export function useDeltaStreams<
     | undefined;
 
   const newDeltas = cursorQuery?.streams.deltas;
-  if (newDeltas?.length && streamMessages) {
+  // A stream can end with no further delta, so its listing changing, like its
+  // status, rebuilds the streams too.
+  const listChanged =
+    !!deltaStreams &&
+    !!streamMessages &&
+    (deltaStreams.length !== streamMessages.length ||
+      streamMessages.some((m, i) => m !== deltaStreams![i].streamMessage));
+  if ((newDeltas?.length || listChanged) && streamMessages) {
     const newDeltasByStreamId = new Map<string, StreamDelta[]>();
-    for (const delta of newDeltas) {
+    for (const delta of newDeltas ?? []) {
       const oldCursor = cursors[delta.streamId];
       if (oldCursor && delta.start < oldCursor) continue;
       const existing = newDeltasByStreamId.get(delta.streamId);
