@@ -477,7 +477,7 @@ async function stopStream(
   }
   const reply = await replyCarrying(ctx, stream);
   if (reply) {
-    await endOrphanedReply(ctx, reply, reason);
+    await endOrphanedReply(ctx, reply, reason, "now");
   } else {
     await scheduleStreamCleanup(ctx, stream._id);
   }

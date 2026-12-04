@@ -1398,10 +1398,11 @@ export const finalizeGeneration = mutation({
 /**
  * Ends a pending reply that its writer won't end: a retry's, one whose stream
  * timed out or is deleted, or a stopped one whose writer is gone. Its stream is
- * aborted and the row failed here, reading none of the deltas a live writer
- * may still be adding. The row keeps the stream as its mark: what the stream
- * carried follows in a transaction of its own, _fillEnded, which reports the
- * reply to the hook its stream started with, once.
+ * aborted and the row failed here. The row keeps the stream as its mark: what
+ * the stream carried follows in a transaction of its own, _fillEnded, which
+ * reports the reply to the hook its stream started with, once. A stop fills
+ * it `now` instead, so the reply it ends never shows without what it streamed,
+ * unless the stream is larger than this transaction has left to read.
  * A durable turn's reply is reported to the turn's hook instead: the call
  * that ended the turn, or the one that sent it.
  */
@@ -1409,6 +1410,7 @@ export async function endOrphanedReply(
   ctx: MutationCtx,
   reply: Doc<"messages">,
   error: string,
+  fill: "now" | "later" = "later",
 ) {
   const stream =
     reply.streamId && (await ctx.db.get("streamingMessages", reply.streamId));
@@ -1423,13 +1425,15 @@ export async function endOrphanedReply(
   }
   if (stream) await holdForFill(ctx, stream, error);
   await failPending(ctx, [reply], error, reply.streamId);
-  await ctx.scheduler.runAfter(0, internal.messages._fillEnded, {
+  const ending = {
     messageId: reply._id,
     stream: reply.streamId,
     error,
     onSaveMessages: hook,
     begun: turn?.generations,
-  });
+  };
+  if (fill === "now" && (await fillEnded(ctx, ending, "or later"))) return;
+  await ctx.scheduler.runAfter(0, internal.messages._fillEnded, ending);
 }
 
 /**
@@ -1449,53 +1453,80 @@ export const _fillEnded = internalMutation({
     begun: v.optional(v.number()),
   },
   returns: v.null(),
-  handler: async (ctx, { messageId, stream, error, onSaveMessages, begun }) => {
-    const reply = await ctx.db.get("messages", messageId);
-    const filling = reply?.fillFrom === stream;
-    const turn =
-      filling && begun !== undefined ? await turnOfRow(ctx, reply) : null;
-    if (filling) {
-      let recovered = null;
-      if (turn === null || turn.generations === begun) {
-        try {
-          // Rows saved since at its order, like a retry's, would come between
-          // it and the rest of its step: then only its own row is filled.
-          const followed = await getMaxMessage(
-            ctx,
-            reply.threadId,
-            reply.order,
-            reply.stepOrder,
-          );
-          const transactionLimits = await recoveryLimits(ctx);
-          recovered = await ctx.runMutation(
-            internal.messages._recoverReply,
-            {
-              messageId,
-              result: { status: "failed", error },
-              streams: [stream],
-              ...(followed ? { maxMessages: 1 } : {}),
-            },
-            { transactionLimits },
-          );
-        } catch (e) {
-          console.error("Failed to recover an ended reply's stream", e);
-        }
-      }
-      // Unfilled, the write still clears the mark that holds the stream.
-      if (!recovered) await writeMessage(ctx, reply, {});
-      await reportSavedMessages(
-        ctx,
-        onSaveMessages,
-        (recovered ?? [reply]).map((doc) => ({
-          kind: doc._id === messageId ? "update" : "insert",
-          doc,
-        })),
-      );
-    }
-    await scheduleStreamCleanup(ctx, stream);
+  handler: async (ctx, ending) => {
+    await fillEnded(ctx, ending, "or unfilled");
     return null;
   },
 });
+
+/**
+ * Fills an ended reply, reporting it, and schedules its stream's deletion.
+ * When the stream can't be read, it ends the reply unfilled, or leaves it to a
+ * later fill and returns false.
+ */
+async function fillEnded(
+  ctx: MutationCtx,
+  {
+    messageId,
+    stream,
+    error,
+    onSaveMessages,
+    begun,
+  }: {
+    messageId: Id<"messages">;
+    stream: Id<"streamingMessages">;
+    error: string;
+    onSaveMessages?: string;
+    begun?: number;
+  },
+  otherwise: "or later" | "or unfilled",
+) {
+  const reply = await ctx.db.get("messages", messageId);
+  const filling = reply?.fillFrom === stream;
+  const turn =
+    filling && begun !== undefined ? await turnOfRow(ctx, reply) : null;
+  if (filling) {
+    let recovered = null;
+    if (turn === null || turn.generations === begun) {
+      try {
+        // Rows saved since at its order, like a retry's, would come between
+        // it and the rest of its step: then only its own row is filled.
+        const followed = await getMaxMessage(
+          ctx,
+          reply.threadId,
+          reply.order,
+          reply.stepOrder,
+        );
+        const transactionLimits = await recoveryLimits(ctx);
+        recovered = await ctx.runMutation(
+          internal.messages._recoverReply,
+          {
+            messageId,
+            result: { status: "failed", error },
+            streams: [stream],
+            ...(followed ? { maxMessages: 1 } : {}),
+          },
+          { transactionLimits },
+        );
+      } catch (e) {
+        if (otherwise === "or later") return false;
+        console.error("Failed to recover an ended reply's stream", e);
+      }
+    }
+    // Unfilled, the write still clears the mark that holds the stream.
+    if (!recovered) await writeMessage(ctx, reply, {});
+    await reportSavedMessages(
+      ctx,
+      onSaveMessages,
+      (recovered ?? [reply]).map((doc) => ({
+        kind: doc._id === messageId ? "update" : "insert",
+        doc,
+      })),
+    );
+  }
+  await scheduleStreamCleanup(ctx, stream);
+  return true;
+}
 
 async function endLinkedStream(
   ctx: MutationCtx,
