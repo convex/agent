@@ -73,6 +73,9 @@ const queries = {
   uiSuccessOnly: makeFunctionReference<"query">(
     "chat:listUIMessagesSuccessOnly",
   ),
+  uiAllStreams: makeFunctionReference<"query">(
+    "chat:listUIMessagesAllStreams",
+  ),
 };
 type Shape = keyof typeof queries;
 
@@ -87,7 +90,13 @@ function runQuery({ name, args }: { name: string; args: any }) {
       excludeToolMessages: name.includes("WithoutTools"),
       statuses: name.includes("SuccessOnly") ? ["success"] : undefined,
     });
-    const streams = await syncStreams(ctx, components.agent, args);
+    const streams = await syncStreams(ctx, components.agent, {
+      ...args,
+      // What docs/streaming.mdx shows for a query that keeps ended streams.
+      includeStatuses: name.includes("AllStreams")
+        ? ["streaming", "aborted", "finished"]
+        : undefined,
+    });
     return name.includes("UIMessages")
       ? { ...paginated, page: toUIMessages(paginated.page), streams }
       : { ...paginated, streams };
@@ -306,7 +315,9 @@ function summarize(messages: UIMessage[]) {
         ? [p.text]
         : p.type.startsWith("tool-")
           ? [`${p.type} ${JSON.stringify(p.input)} -> ${p.output}`]
-          : [],
+          : p.type.startsWith("source-")
+            ? [`${p.type} ${p.sourceId}`]
+            : [],
     ),
   }));
 }
@@ -326,6 +337,101 @@ function renderUIMessages(shape: Shape, initialNumItems: number) {
     loadMore: (n: number) => act(() => hook.result.current.loadMore(n)),
   };
 }
+
+// A reply streaming its first step, as streamText leaves it while a tool runs.
+async function startReply(parts: unknown[]) {
+  const started = await client.t.run((ctx) =>
+    ctx.runMutation(components.agent.messages.addMessages, {
+      threadId,
+      messages: [
+        { message: { role: "user", content: "what is the weather" } },
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+      createStream: { format: "UIMessageChunk" },
+    }),
+  );
+  const [promptDoc, pending] = started.messages;
+  const streamId = started.streamId!;
+  await client.t.run((ctx) =>
+    ctx.runMutation(components.agent.streams.addDelta, {
+      streamId,
+      start: 0,
+      end: 1,
+      parts: [{ type: "start" }, { type: "start-step" }, ...parts],
+    }),
+  );
+  const stop = () =>
+    client.t.run((ctx) =>
+      ctx.runMutation(components.agent.streams.abortByOrder, {
+        threadId,
+        order: pending.order,
+        reason: "Stopped",
+      }),
+    );
+  return { promptDoc, pending, streamId, stop };
+}
+
+const checking = [
+  { type: "text-start", id: "t1" },
+  { type: "text-delta", id: "t1", delta: "checking" },
+];
+const callingWeather = [
+  ...checking,
+  { type: "text-end", id: "t1" },
+  {
+    type: "tool-input-available",
+    toolCallId: "c1",
+    toolName: "weather",
+    input: { city: "NYC" },
+  },
+];
+
+describe("useUIMessages when a stream ends", () => {
+  test("a stop while a tool runs keeps what the reply streamed", async () => {
+    const { stop } = await startReply(callingWeather);
+    const ui = renderUIMessages("ui", 10);
+    await ui.sync();
+    await stop();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    await client.t.finishInProgressScheduledFunctions();
+    await ui.sync();
+    expect(ui.messages()).toEqual([
+      prompt,
+      {
+        role: "assistant",
+        status: "failed",
+        parts: ["checking", 'tool-weather {"city":"NYC"} -> undefined'],
+      },
+    ]);
+  });
+
+  test("a stream stopped with no further delta stops showing as streaming", async () => {
+    const { stop } = await startReply(checking);
+    const ui = renderUIMessages("uiAllStreams", 10);
+    await ui.sync();
+    expect(ui.messages().at(-1)?.status).toBe("streaming");
+    await stop();
+    await ui.sync();
+    expect(ui.messages().at(-1)?.status).not.toBe("streaming");
+  });
+
+  test("a stream finished with no further delta gives way to its saved message", async () => {
+    const { promptDoc, pending, streamId } = await startReply(checking);
+    const ui = renderUIMessages("uiAllStreams", 10);
+    await ui.sync();
+    await addMessages({
+      promptMessageId: promptDoc._id,
+      pendingMessageId: pending._id,
+      finishStreamId: streamId,
+      messages: [{ message: { role: "assistant", content: "It is 72F" } }],
+    });
+    await ui.sync();
+    expect(ui.messages()).toEqual([
+      prompt,
+      { role: "assistant", status: "success", parts: ["It is 72F"] },
+    ]);
+  });
+});
 
 describe("hook work across renders", () => {
   test("switching the query with the same args starts completion over", async () => {
@@ -693,6 +799,34 @@ describe("useThreadMessages when the first page ends inside an order", () => {
       "1/1 success checking",
       "1/2 success",
       "1/3 success It is 72F",
+    ]);
+  });
+});
+
+describe("useThreadMessages over a stream with sources", () => {
+  test("toUIMessages of its results shows each source once", async () => {
+    await startReply([
+      { type: "source-url", sourceId: "s1", url: "https://example.com" },
+      ...callingWeather,
+      { type: "tool-output-available", toolCallId: "c1", output: "72F" },
+      { type: "finish-step" },
+      { type: "start-step" },
+      { type: "text-start", id: "t2" },
+      { type: "text-delta", id: "t2", delta: "It is" },
+    ]);
+    const hook = renderHook(() =>
+      useThreadMessages(queries.rows as never, { threadId } as never, {
+        initialNumItems: 10,
+        stream: true as never,
+      }),
+    );
+    await sync(hook.rerender);
+    const ui = toUIMessages(hook.result.current.results as never);
+    expect(summarize(ui).at(-1)?.parts).toEqual([
+      "checking",
+      'tool-weather {"city":"NYC"} -> 72F',
+      "source-url s1",
+      "It is",
     ]);
   });
 });
