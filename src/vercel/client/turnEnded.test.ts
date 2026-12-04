@@ -341,3 +341,40 @@ test("a retry that finds the job succeeded reports to the retrying Agent's hook"
     retrier: endings(otherReports).map((e) => e.outcome),
   }).toEqual({ retried: false, turns: [], retrier: ["answered"] });
 });
+
+test("deleting a failed reply during its automatic retry delay ends the turn deleted, and nothing runs again", async () => {
+  const s = await sent();
+  steps.push(new Error("socket hang up"), answer("Hello."));
+  await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
+  const replies = () =>
+    s.t.query(async (ctx) =>
+      (
+        await ctx.runQuery(component.messages.listMessagesByThreadId, {
+          threadId: s.threadId,
+          order: "asc",
+        })
+      ).page.filter((m) => m.message?.role === "assistant"),
+    );
+  const [failed] = await replies();
+  await s.t.mutation((ctx) =>
+    heard.deleteMessage(ctx, { messageId: failed._id }),
+  );
+  await s.drain();
+  expect({
+    failed: failed.status,
+    endings: endings(),
+    unused: steps.length,
+    replies: await replies(),
+  }).toEqual({
+    failed: "failed",
+    endings: [
+      {
+        promptMessageId: s.promptMessageId,
+        outcome: "deleted",
+        reason: "Message deleted",
+      },
+    ],
+    unused: 1,
+    replies: [],
+  });
+});
