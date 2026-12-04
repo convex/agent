@@ -714,6 +714,9 @@ export async function timeoutStreamHandler(
   const reply = (await pendingAt(ctx, stream)).find(
     (m) => m.streamId === stream._id,
   );
+  // A crashed job reports nothing: its reply's stream timing out is the sign.
+  const turn = reply?.turnId && (await ctx.db.get("turns", reply.turnId));
+  if (turn && (await generations.crashed(ctx, turn))) return;
   if (reply) return endOrphanedReply(ctx, reply, "Stream timed out");
   const cleanupFnId = await scheduleStreamDeletion(ctx, args.streamId);
   await ctx.db.patch("streamingMessages", args.streamId, {

@@ -419,3 +419,94 @@ test("a timeout runs again by itself, even after a step that ran an execute tool
     ],
   });
 });
+
+/**
+ * Until restored, a job dies where its generation fails, reporting nothing:
+ * no return, no failure, and its stream left streaming, as in a crash.
+ */
+function crashing() {
+  const real = chat.component;
+  const without = <T extends object>(module: T, ...names: string[]) =>
+    new Proxy(module, {
+      get: (target, key) =>
+        (target as Record<string | symbol, unknown>)[
+          names.includes(key as string) ? "missing" : key
+        ],
+    });
+  const hidden = {
+    generations: without(real.generations, "returned"),
+    messages: without(real.messages, "finalizeGeneration"),
+    streams: without(real.streams, "fail", "finish"),
+  };
+  chat.component = new Proxy(real, {
+    get: (target, key) =>
+      (hidden as Record<string | symbol, unknown>)[key] ??
+      (target as Record<string | symbol, unknown>)[key],
+  });
+  return () => (chat.component = real);
+}
+
+test("a job that crashed mid-stream runs again by itself", async () => {
+  const s = await sent();
+  steps.push(
+    {
+      parts: answer("Half an answer").slice(0, 3),
+      cut: new Error("terminated"),
+    },
+    answer("Hello."),
+  );
+  const restore = crashing();
+  await s.now();
+  restore();
+  await s.drain();
+  expect({ modelCalls, replies: await s.replies() }).toEqual({
+    modelCalls: 2,
+    replies: [["success", "Hello."]],
+  });
+});
+
+test("a job that crashed after a mutation tool ran runs again, the mutation once", async () => {
+  const s = await sent();
+  steps.push(
+    call("place", { item: "book" }),
+    { parts: answer("Placed.").slice(0, 3), cut: new Error("terminated") },
+    answer("Placed."),
+  );
+  const restore = crashing();
+  await s.now();
+  restore();
+  await s.drain();
+  expect({
+    orders: (await s.orders()).length,
+    last: (await s.replies()).at(-1),
+  }).toEqual({ orders: 1, last: ["success", "Placed."] });
+});
+
+test.each(["an execute tool ran in its step", "it set retryFailures: false"])(
+  "a crash ends the reply failed and waits for retryGeneration when %s",
+  async (why) => {
+    const manual = why.startsWith("it set");
+    const s = await sent(manual ? "manual" : "respond");
+    cutAfterLookup = !manual;
+    steps.push(
+      manual
+        ? { parts: answer("Half").slice(0, 3), cut: new Error("cut") }
+        : call("lookup"),
+    );
+    const restore = crashing();
+    await s.now();
+    restore();
+    const ran = { lookups, modelCalls };
+    steps.push(answer("Found."));
+    await s.drain();
+    expect({
+      lookups,
+      modelCalls,
+      last: (await s.replies()).at(-1)![0],
+    }).toEqual({ ...ran, last: "failed" });
+    steps = manual ? steps : [call("lookup"), answer("Found.")];
+    expect(await s.retry()).toBe(true);
+    await s.drain();
+    expect((await s.replies()).at(-1)).toEqual(["success", "Found."]);
+  },
+);

@@ -43,6 +43,7 @@ const UNANSWERED = "The generation returned without answering";
 const ANSWERED = "Answered";
 const UNDECIDED = "Its decisions carried no generate";
 const RESTARTING = "Restarting";
+const CRASHED = "Crashed";
 // How many times a turn's job runs again, automatically or by a retry.
 const MAX_RETRIES = 4;
 // The delay before each automatic run again: one run per delay.
@@ -295,18 +296,74 @@ export const returned = mutation({
     }
     const job =
       args.failure ?? (args.error === undefined ? undefined : "retryable");
-    const kinds = [turn.job.failure?.kind, job].filter((k) => k !== undefined);
-    const delayMs =
-      turn.job.generation === undefined &&
-      kinds.length > 0 &&
-      kinds.every((k) => k === "transient")
-        ? RETRY_DELAYS_MS[turn.retries]
-        : undefined;
-    if (delayMs === undefined) {
-      await endReturned(ctx, turn, args.error);
-      return null;
+    // A generation still open when the job returned may still be writing.
+    await jobOver(
+      ctx,
+      turn,
+      job,
+      args.error,
+      turn.job.generation !== undefined,
+    );
+    return null;
+  },
+});
+
+/** Runs a returned or crashed job again if all its failures allow it. */
+async function jobOver(
+  ctx: MutationCtx,
+  turn: Turn,
+  job: Failure["kind"] | undefined,
+  error: string | undefined,
+  writing: boolean,
+) {
+  const kinds = [turn.job.failure?.kind, job].filter((k) => k !== undefined);
+  const delayMs =
+    !writing && kinds.length > 0 && kinds.every((k) => k === "transient")
+      ? RETRY_DELAYS_MS[turn.retries]
+      : undefined;
+  if (delayMs === undefined) await endReturned(ctx, turn, error);
+  else await runAgain(ctx, turn, delayMs);
+}
+
+/**
+ * Whether a live turn's job crashed: it failed without recording its return,
+ * so no writer of it runs. A crash is a transient failure unless the step it
+ * cut off started an `execute` tool, or the job leaves failures to
+ * retryGeneration.
+ */
+export async function crashed(ctx: MutationCtx, turn: Turn) {
+  const job =
+    turn.job.id &&
+    (await ctx.db.system.get("_scheduled_functions", turn.job.id));
+  if (turn.status !== "live" || job?.state.kind !== "failed") return false;
+  const { held } = turn.job;
+  const kind =
+    held === "job" || (held !== undefined && held === turn.openStep)
+      ? "retryable"
+      : "transient";
+  await jobOver(ctx, turn, kind, job.state.error || CRASHED, false);
+  return true;
+}
+
+/**
+ * Leaves a crash of the turn's job to retryGeneration: the job calls this as
+ * it starts if it set `retryFailures: false`, and otherwise before its step
+ * runs its first `execute` tool, which a crash's rerun would run again.
+ */
+export const holdCrash = mutation({
+  args: {
+    threadId: v.id("threads"),
+    turn: v.string(),
+    step: v.optional(v.number()),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const turn = await turnOf(ctx, args.turn, args.threadId);
+    if (turn?.status === "live" && turn.job.held !== "job") {
+      await ctx.db.patch("turns", turn._id, {
+        job: { ...turn.job, held: args.step ?? "job" },
+      });
     }
-    await runAgain(ctx, turn, delayMs);
     return null;
   },
 });
@@ -882,7 +939,7 @@ export async function retry(
     return false;
   }
   if (turn.retries >= MAX_RETRIES) {
-    await endTurn(ctx, turn, "exhausted", turn.outcome?.reason ?? "Crashed", {
+    await endTurn(ctx, turn, "exhausted", turn.outcome?.reason ?? CRASHED, {
       hook: args.onSaveMessages,
     });
     return false;

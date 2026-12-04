@@ -80,8 +80,11 @@ until then. These are left to `retryGeneration` instead:
 
 - a `ConvexError`, such as a rate limit's or a spending limit's
 - a step cut off after one of its `execute` tools started, which a retry runs
-  again
-- a job that crashed without recording its return
+  again, whether the job threw or crashed
+
+A job that crashed without recording its return is noticed when its reply's
+stream times out, 10 minutes after the stream last wrote, and then runs again
+like any other transient failure.
 
 The delays count every time the turn ran again, `retryGeneration`'s included: a
 first failure waits 2 seconds, one after the turn ran again once waits 10, and
@@ -237,7 +240,11 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
 
 - `generate` is typed to take only an action made with `generateAction`. Cast to
   `any`, another action gets past that check. It never records its return, so
-  its turn stays live until a retry reads the job's scheduled state.
+  its turn stays live until a retry reads the job's scheduled state, or until
+  its reply's stream times out after the action failed.
+- A crashed job runs again only once its reply's stream times out, 10 minutes
+  after the stream last wrote. A job that crashed before its reply streamed
+  waits for `retryGeneration`.
 - Deleting a finished step in the middle of a failed turn shifts the turn's
   replay: a retry replays the steps after it in its place.
 - Mutation calls committed in the step a turn ends with unsaved (out of retries,
