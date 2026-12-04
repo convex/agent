@@ -15,6 +15,14 @@ import {
 import { typedV } from "convex-helpers/validators";
 import vectorTables, { vVectorId } from "./vector/tables.js";
 
+// A turn generation's failure: a transient one runs the job again by itself, a
+// retryable one only by retryGeneration, and a final one is the turn's answer.
+export const vFailureKind = v.union(
+  v.literal("transient"),
+  v.literal("retryable"),
+  v.literal("final"),
+);
+
 export const schema = defineSchema({
   threads: defineTable({
     userId: v.optional(v.string()), // Unset for anonymous
@@ -210,14 +218,10 @@ export const schema = defineSchema({
       // Generation ids count from 1; the one allowed to write is generation,
       // and none is while a failure cleared it.
       generation: v.optional(v.number()),
-      // A retryable failure a retry may answer, a final one is the turn's
-      // answer.
-      failure: v.optional(
-        v.object({
-          kind: v.union(v.literal("retryable"), v.literal("final")),
-          reason: v.string(),
-        }),
-      ),
+      // The attempt's failure. It stays for the attempt: once one of its
+      // generations failed other than transiently, a later transient failure
+      // is retryable.
+      failure: v.optional(v.object({ kind: vFailureKind, reason: v.string() })),
     }),
     generations: v.number(),
     // Step numbers only go up. A step is open from its allocation until a

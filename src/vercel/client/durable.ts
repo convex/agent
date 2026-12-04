@@ -12,11 +12,13 @@ import type {
 import { APICallError } from "@ai-sdk/provider";
 import {
   convertUint8ArrayToBase64,
+  isAbortError,
   type ToolResultOutput,
 } from "@ai-sdk/provider-utils";
 import type { LanguageModel, ModelMessage } from "ai";
 import { RetryError } from "ai";
 import { resolveLanguageModel } from "ai/internal";
+import { ConvexError } from "convex/values";
 import type { MessageDoc, Usage } from "../../validators.js";
 import { docsToModelMessages } from "../mapping.js";
 import type { ActionCtx, AgentComponent } from "./types.js";
@@ -44,36 +46,52 @@ export const TURN = Symbol("turn");
 
 /**
  * A turn generation's failure: a retry may answer it, unless it is a model's
- * non-retryable error, which is the turn's answer.
+ * non-retryable error, which is the turn's answer. It runs again by itself
+ * (transient) unless it is a ConvexError, an app's or this component's
+ * refusal, an abort (a timeout is not one), such as the app's stop, or the
+ * step it cut off started an `execute` tool, which would run again.
  */
-export function failureOf(error: unknown): "retryable" | "final" {
+export function failureOf(
+  error: unknown,
+  step?: { executed?: boolean },
+): "transient" | "retryable" | "final" {
   const cause = RetryError.isInstance(error) ? error.lastError : error;
-  return APICallError.isInstance(cause) && !cause.isRetryable
-    ? "final"
-    : "retryable";
+  if (APICallError.isInstance(cause) && !cause.isRetryable) return "final";
+  return cause instanceof ConvexError ||
+    (isAbortError(cause) && cause.name !== "TimeoutError") ||
+    step?.executed
+    ? "retryable"
+    : "transient";
 }
 
 /**
  * Runs a turn's job and records its return, so a job that crashed is one
- * that never recorded it.
+ * that never recorded it. A job whose failures wait for retryGeneration
+ * records its own failure as retryable.
  */
 export async function runTurnJob(
   ctx: ActionCtx,
   component: AgentComponent,
   { threadId, turn }: { threadId: string; turn: string },
+  retryFailures: boolean,
   run: () => Promise<void>,
 ) {
   let error: string | undefined;
+  let failure: "transient" | "retryable" | "final" | undefined = retryFailures
+    ? undefined
+    : "retryable";
   try {
     await run();
   } catch (e) {
     error = errorToString(e);
+    failure ??= failureOf(e);
     throw e;
   } finally {
     const returned = ctx.runMutation(component.generations.returned, {
       threadId,
       turn,
       error,
+      failure,
     });
     if (error === undefined) {
       await returned;
@@ -115,6 +133,8 @@ export type GenerationState = {
   step?: number;
   /** The content the model has produced in the current step so far. */
   content: LanguageModelV4Content[];
+  /** The current step started an `execute` tool, which a rerun runs again. */
+  executed?: boolean;
   /**
    * What the running step's replayed calls gave the model, by call. A later
    * real step may reuse a replayed call's id.

@@ -266,7 +266,8 @@ const approver = new Agent(components.agent, {
 type Job = (ctx: ActionCtx, ids: Ids) => Promise<void>;
 // The test job's attempts, queued before the send: each thread runs its own,
 // so a retry left scheduled by an earlier test runs nothing of this one's.
-// Like the default job, each records its return.
+// Like the default job, each records its return, and leaves its own failure
+// to retryGeneration.
 let job: Job[] = [];
 const jobs = new Map<string, Job[]>();
 const { createTest } = app.defineModules({
@@ -291,7 +292,7 @@ const { createTest } = app.defineModules({
         userId: v.optional(v.string()),
       },
       handler: (ctx, ids) =>
-        runTurnJob(ctx, chat.component, ids, async () => {
+        runTurnJob(ctx, chat.component, ids, false, async () => {
           await jobs.get(ids.threadId)?.shift()?.(ctx as ActionCtx, ids);
         }),
     }),
