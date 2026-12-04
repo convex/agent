@@ -175,6 +175,35 @@ test("a claim 0.7.12-beta.0 wrote, with no tool, passes to a mutation retry, whi
   }).toEqual({ again: ran, created: 0, saved: [] });
 });
 
+test("an answer with no tool, from a claimant a mutation retry took over, saves nothing", async () => {
+  const { t, threadId, claim, answer, results } = await approvedRequest();
+  await claim("first", "mutation");
+  await t.run(async (ctx) => {
+    const promptMessageId = (await ctx.db.query("messages").first())!._id;
+    const turnId = await ctx.db.insert("turns", {
+      threadId,
+      order: 0,
+      promptMessageId,
+      action: "generate",
+      retries: 0,
+      status: "ended",
+      attempt: 1,
+      job: {},
+      generations: 0,
+      nextStep: 0,
+      firstStep: 0,
+    });
+    const doc = (await ctx.db.query("approvalClaims").first())!;
+    await ctx.db.patch("approvalClaims", doc._id, {
+      key: { turnId, step: 0 },
+    });
+  });
+  await claim("second", "mutation");
+  // As an action on the package before the upgrade sends it.
+  await answer("first", "The turn ended or was retried");
+  expect(await results()).toEqual([]);
+});
+
 test("a claim reuses the result its decision already holds", async () => {
   const { claim, answer } = await approvedRequest();
   await claim("first");
