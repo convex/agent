@@ -132,7 +132,7 @@
     "clsx": "2.1.1",
     "convex": "1.51.0",
     "convex-helpers": "0.1.134",
-    "convex-test": "0.0.67",
+    "convex-test": "0.0.75",
     "dayjs": "1.11.20",
     "dotenv": "18.0.1",
     "eslint": "10.13.0",
