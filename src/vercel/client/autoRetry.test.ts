@@ -57,6 +57,8 @@ let lookups = 0;
 // Armed, the next lookup's output fails its generation after the tool ran:
 // its step is cut off before its save.
 let cutAfterLookup = false;
+// How many context reads throw next, as a failed search does.
+let contextFails = 0;
 
 const app = defineTestApp({
   schema: defineSchema({ orders: defineTable({ item: v.string() }) }),
@@ -112,6 +114,13 @@ const chat = new Agent(components.agent, {
     }),
   },
   stopWhen: stepCountIs(3),
+  contextHandler: async (_ctx, { allMessages }) => {
+    if (contextFails > 0) {
+      contextFails--;
+      throw new Error("embedding fetch failed");
+    }
+    return allMessages;
+  },
 });
 const { createTest } = app.defineModules({
   chat: {
@@ -143,6 +152,7 @@ beforeEach(() => {
   modelCalls = 0;
   lookups = 0;
   cutAfterLookup = false;
+  contextFails = 0;
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -204,6 +214,20 @@ test("a model stream that broke partway runs again, its reply failed until then"
     between: [["failed", "Half an "]],
     after: [["success", "Hello."]],
     modelCalls: 2,
+  });
+});
+
+test("a failed context read runs again by itself after the delay", async () => {
+  const s = await sent();
+  contextFails = 1;
+  steps.push(answer("Hello."));
+  await s.now();
+  const between = await s.replies();
+  await s.drain();
+  expect({ between, after: await s.replies(), modelCalls }).toEqual({
+    between: [["failed", undefined]],
+    after: [["success", "Hello."]],
+    modelCalls: 1,
   });
 });
 

@@ -415,7 +415,22 @@ export async function startTurnGeneration<
     fetched = await contextFor(
       resume.promptMessageId,
       reemitted(resume.replay),
-    );
+    ).catch(async (error: unknown) => {
+      // Its begin opened the generation, so it reports this failure as it
+      // does a model's. One that only replays has no row to name its order.
+      if (pendingMessage) {
+        await ctx.runMutation(component.messages.finalizeGeneration, {
+          threadId: threadId!,
+          order: pendingMessage.order,
+          generationId,
+          generation: resume.generation,
+          result: { status: "failed", error: errorToString(error) },
+          onSaveMessages,
+          failure: failureOf(error),
+        });
+      }
+      throw error;
+    });
   }
   fetched ??= await contextFor(args.promptMessageId);
   const { savedCalls, decisions, ...context } = fetched;

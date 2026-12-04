@@ -73,10 +73,10 @@ that crashed.
 
 ## Automatic retries
 
-A turn whose generation failed, such as a model stream that broke partway, or
-whose job threw before its generation began, runs again by itself after 2
-seconds, then after 10. A reply it left shows as failed until then. These are
-left to `retryGeneration` instead:
+A turn whose generation failed, such as a model stream that broke partway or a
+context read that threw, or whose job threw before its generation began, runs
+again by itself after 2 seconds, then after 10. A reply it left shows as failed
+until then. These are left to `retryGeneration` instead:
 
 - a `ConvexError`, such as a rate limit's or a spending limit's
 - a step cut off after one of its `execute` tools started, which a retry runs
