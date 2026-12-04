@@ -397,17 +397,20 @@ describe("useUIMessages when a stream ends", () => {
       const ui = renderUIMessages("ui", 10);
       await ui.sync();
       await stop(by);
-      await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
-      await client.t.finishInProgressScheduledFunctions();
-      await ui.sync();
-      expect(ui.messages()).toEqual([
+      const stopped = [
         prompt,
         {
           role: "assistant",
           status: "failed",
           parts: ["checking", 'tool-weather {"city":"NYC"} -> undefined'],
         },
-      ]);
+      ];
+      await ui.sync();
+      expect(ui.messages()).toEqual(stopped);
+      await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+      await client.t.finishInProgressScheduledFunctions();
+      await ui.sync();
+      expect(ui.messages()).toEqual(stopped);
     },
   );
 
@@ -417,13 +420,16 @@ describe("useUIMessages when a stream ends", () => {
     await ui.sync();
     expect(ui.messages().at(-1)?.status).toBe("streaming");
     await stop();
+    const stopped = [
+      prompt,
+      { role: "assistant", status: "failed", parts: ["checking"] },
+    ];
+    await ui.sync();
+    expect(ui.messages()).toEqual(stopped);
     await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
     await client.t.finishInProgressScheduledFunctions();
     await ui.sync();
-    expect(ui.messages()).toEqual([
-      prompt,
-      { role: "assistant", status: "failed", parts: ["checking"] },
-    ]);
+    expect(ui.messages()).toEqual(stopped);
   });
 
   test("a stream finished with no further delta gives way to its saved message", async () => {
