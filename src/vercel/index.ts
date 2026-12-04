@@ -239,6 +239,14 @@ type GenerateActionArgs = {
   /** The user the turn runs as: its send's userId, else the thread's. */
   userId?: string;
 };
+// Not exported: the streamText args a turn's job takes.
+type JobTextArgs<
+  AgentTools extends ToolSet,
+  TOOLS extends ToolSet | undefined,
+> = Omit<
+  StreamingTextArgs<AgentTools, TOOLS>,
+  "prompt" | "messages" | "promptMessageId" | "abortSignal"
+>;
 // Not exported: the shape of generateAction's argument.
 type GenerateActionSpec<
   CustomCtx,
@@ -246,10 +254,7 @@ type GenerateActionSpec<
   AgentTools extends ToolSet,
   TOOLS extends ToolSet | undefined,
 > = MaybeCustomCtx<CustomCtx, DataModel, AgentTools> &
-  Omit<
-    StreamingTextArgs<AgentTools, TOOLS>,
-    "prompt" | "messages" | "promptMessageId" | "abortSignal"
-  > & {
+  JobTextArgs<AgentTools, TOOLS> & {
     /**
      * Whether a failed job runs again by itself, after 2 and then 10 seconds.
      * Default: true. Only a failure that ran no `execute` tool in the step it
@@ -257,6 +262,20 @@ type GenerateActionSpec<
      * to leave every failure to `retryGeneration`.
      */
     retryFailures?: boolean;
+    /**
+     * Returns `streamText` args that need `ctx`, such as tools built for the
+     * turn's user, over the others. It runs on each of the job's attempts,
+     * and a retry answers the turn's saved tool calls with their recorded
+     * results, by the names it returns, without running them again.
+     * The Agent's `prepareStep(ctx, step)` can pick a step's model or
+     * instructions instead.
+     */
+    prepareCall?: (
+      ctx: GenericActionCtx<DataModel>,
+      target: { threadId: string; promptMessageId: string; userId?: string },
+    ) =>
+      | JobTextArgs<AgentTools, TOOLS>
+      | Promise<JobTextArgs<AgentTools, TOOLS>>;
   };
 /**
  * A turn's job: only an action made with {@link Agent.generateAction}, which
@@ -2044,10 +2063,11 @@ export class Agent<
    * A turn's job, to pass as `generate`. It answers the turn's prompt with
    * `streamText`, saving deltas with the default streaming options, as the
    * turn's `userId`. The spec takes `streamText`'s args, such as `model`,
-   * `tools` or `stopWhen`, over this Agent's config. The job records its own
-   * return, so a job that crashed is one that never recorded it. An Agent with
-   * a custom ctx passes `customCtx`, as with {@link asTextAction}. It throws for
-   * an Agent whose `storageOptions.saveMessages` is `"none"`.
+   * `tools` or `stopWhen`, over this Agent's config, and `prepareCall` returns
+   * those that need `ctx`. The job records its own return, so a job that
+   * crashed is one that never recorded it. An Agent with a custom ctx passes
+   * `customCtx`, as with {@link asTextAction}. It throws for an Agent whose
+   * `storageOptions.saveMessages` is `"none"`.
    */
   generateAction<
     Ctx extends object,
@@ -2067,6 +2087,7 @@ export class Agent<
     const {
       customCtx,
       retryFailures = true,
+      prepareCall,
       ...streamTextArgs
     } = (spec ?? {}) as GenerateActionSpec<Ctx, DataModel, AgentTools, TOOLS>;
     return internalActionGeneric({
@@ -2077,11 +2098,6 @@ export class Agent<
         userId: v.optional(v.string()),
       },
       handler: async (ctx_, args): Promise<GenerateActionReturn> => {
-        const llmArgs = {
-          ...streamTextArgs,
-          promptMessageId: args.promptMessageId,
-          [TURN]: args.turn,
-        } as unknown as StreamingTextArgs<AgentTools, TOOLS>;
         const targetArgs = { threadId: args.threadId, userId: args.userId };
         await runTurnJob(
           ctx_,
@@ -2089,6 +2105,16 @@ export class Agent<
           args,
           retryFailures,
           async () => {
+            const prepared = await prepareCall?.(
+              ctx_ as unknown as GenericActionCtx<DataModel>,
+              { ...targetArgs, promptMessageId: args.promptMessageId },
+            );
+            const llmArgs = {
+              ...streamTextArgs,
+              ...prepared,
+              promptMessageId: args.promptMessageId,
+              [TURN]: args.turn,
+            } as unknown as StreamingTextArgs<AgentTools, TOOLS>;
             const ctx = withCustomCtx(
               ctx_,
               customCtx,
