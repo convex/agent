@@ -257,6 +257,16 @@ function answering(
   return answer;
 }
 
+/** The tool calls a row makes, or has the results of. */
+function toolCallIds({ message }: Doc<"messages">) {
+  if (!message || typeof message.content === "string") return [];
+  return message.content.flatMap((part) =>
+    part.type === "tool-call" || part.type === "tool-result"
+      ? [part.toolCallId]
+      : [],
+  );
+}
+
 function finishesAnswer(row: Doc<"messages">) {
   const message = row.message;
   if (message?.role !== "assistant") return false;
@@ -671,8 +681,16 @@ async function finishedReply(
   }
   if (finishesAnswer(reply)) return reply;
   // A reply waiting on the app continues once a decision or output answers it.
+  // A tool result the app saved with saveMessage has another parent, or none.
+  const calls = new Set(toolCallIds(reply));
   for await (const row of after(true, reply.stepOrder)) {
     if (row.parentMessageId === reply._id) return null;
+    if (
+      row.message?.role === "tool" &&
+      toolCallIds(row).some((id) => calls.has(id))
+    ) {
+      return null;
+    }
   }
   return reply;
 }

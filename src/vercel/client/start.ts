@@ -14,7 +14,10 @@ import {
   type ToolSet,
 } from "ai";
 import type { LanguageModelV4Content } from "@ai-sdk/provider";
-import type { Context } from "@ai-sdk/provider-utils";
+import {
+  convertUint8ArrayToBase64,
+  type Context,
+} from "@ai-sdk/provider-utils";
 import {
   serializeResponseMessages,
   serializeObjectResult,
@@ -34,6 +37,7 @@ import type { Message, MessageDoc } from "../../validators.js";
 import {
   getModelName,
   getProviderName,
+  isTool,
   type ModelOrMetadata,
 } from "../../shared.js";
 import { wrapTools, type ToolCtx } from "./createTool.js";
@@ -360,10 +364,16 @@ async function replyKeyOf(
   }
   const asked = [args.prompt, args.messages];
   if (output !== undefined) asked.push(output);
-  // JSON.stringify writes every ArrayBuffer, such as an image's, as {}.
-  const input = JSON.stringify(asked, (_, value) =>
-    value instanceof ArrayBuffer ? new Uint8Array(value) : value,
-  );
+  // JSON.stringify writes an ArrayBuffer as {} and a Uint8Array as an object
+  // with a key per byte, which for a 5 MB image takes hundreds of MB. `this`
+  // holds a Buffer as it was before its toJSON.
+  const input = JSON.stringify(asked, function (this: any, name, value) {
+    const data = this[name];
+    if (data instanceof ArrayBuffer) {
+      return convertUint8ArrayToBase64(new Uint8Array(data));
+    }
+    return data instanceof Uint8Array ? convertUint8ArrayToBase64(data) : value;
+  });
   const digest = await crypto.subtle.digest(
     "SHA-256",
     new TextEncoder().encode(input),
@@ -829,6 +839,17 @@ export async function startTurnGeneration<
         })
       : undefined;
   const wrapped = wrapTools(toolCtx, generation, args.tools);
+  if (resume?.done && !turn) {
+    // A finished plain reply's calls wait for the decisions they asked for,
+    // even if needsApproval would now let execute run.
+    for (const [name, tool] of Object.entries(wrapped)) {
+      wrapped[name] = {
+        ...tool,
+        needsApproval: (_: unknown, { toolCallId }: { toolCallId: string }) =>
+          approvals.has(toolCallId),
+      } as ToolSet[string];
+    }
+  }
   const tools = (claims ? claims.tools(wrapped) : wrapped) as Tools;
   if (turn) {
     const runsExecute = (tool: ToolSet[string] | undefined) =>
@@ -954,6 +975,8 @@ export async function startTurnGeneration<
       () => !!steps.at(-1)?.replayed && queue.length === 0,
     ],
     tools,
+    // The AI SDK asks toolApproval before a tool's needsApproval, set above.
+    ...(resume?.done && !turn ? { toolApproval: undefined } : {}),
     ...(include ? { include } : {}),
     ...(repair ? { repairToolCall: recordingRepairs(repair, generation) } : {}),
     prepareStep,
@@ -1128,7 +1151,12 @@ export async function startTurnGeneration<
     fail: async (reason, cause = reason) => {
       // The AI SDK checks a call's output after its end saved the reply. The
       // reply it rejects fails, so a call made again asks the model again.
-      if (answered && NoObjectGeneratedError.isInstance(cause)) {
+      // A step that ended on tool calls has no output yet: streamText's output
+      // rejects, but the calls stay for an approval or a client's output.
+      const isOutput = !lastSaved.some(
+        (row) => row.message && isTool(row.message),
+      );
+      if (answered && isOutput && NoObjectGeneratedError.isInstance(cause)) {
         for (const message of lastSaved) {
           await ctx.runMutation(component.messages.updateMessage, {
             messageId: message._id,

@@ -523,3 +523,105 @@ test("two runs of the call at once save one reply", async () => {
     (await s.rows()).filter((r) => r[0] === "assistant" && r[1] === "success"),
   ).toHaveLength(1);
 });
+
+test.each(["ask", "guarded"])(
+  "streamText with output keeps a reply that ended on a call to %s",
+  async (tool) => {
+    const s = await setup(call(tool));
+    await s.run(async (ctx) => {
+      const result = await s.agent.streamText(
+        ctx,
+        { threadId: s.threadId },
+        {
+          ...s.at,
+          output: Output.object({ schema: z.object({ n: z.number() }) }),
+        },
+      );
+      await result.consumeStream();
+      await Promise.resolve(result.output).catch(() => {});
+    });
+    expect((await s.rows()).map((row) => row[1])).toEqual([
+      "success",
+      "success",
+    ]);
+  },
+);
+
+test("a retry of a reply waiting for approval doesn't run the tool, even if it no longer needs approval", async () => {
+  const s = await setup(call("guarded"));
+  const tools = (needsApproval: boolean) => ({
+    guarded: createTool({
+      inputSchema: z.object({}),
+      needsApproval: async () => needsApproval,
+      execute: async () => {
+        s.counts.guarded++;
+        return "guarded";
+      },
+    }),
+  });
+  await s.generate({ tools: tools(true) });
+  await s.generate({ tools: tools(false) });
+  await s.generate({
+    tools: tools(false),
+    toolApproval: { guarded: "approved" },
+  });
+  expect(s.counts).toMatchObject({ model: 1, guarded: 0 });
+});
+
+test.each(["no parent", "the prompt as parent"])(
+  "a tool result saved by hand with %s continues the reply",
+  async (parent) => {
+    const s = await setup(call("ask"), text("Answered"));
+    await s.generate();
+    await s.t.mutation((ctx) =>
+      s.agent.saveMessage(ctx, {
+        threadId: s.threadId,
+        ...(parent === "no parent" ? {} : s.at),
+        message: {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "ask1",
+              toolName: "ask",
+              output: { type: "text", value: "42" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(await s.generate()).toBe("Answered");
+  },
+);
+
+test("a prompt's image is hashed without a JSON key per byte", async () => {
+  const s = await setup(text("One"), text("Two"));
+  const ask = (byte: number) =>
+    s.generate({
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "image", image: new Uint8Array(3_000_000).fill(byte) },
+          ],
+        },
+      ],
+    });
+  const stringify = JSON.stringify;
+  let longest = 0;
+  JSON.stringify = ((...args: Parameters<typeof stringify>) => {
+    const json = stringify(...args);
+    longest = Math.max(longest, json?.length ?? 0);
+    return json;
+  }) as typeof stringify;
+  try {
+    expect([await ask(1), await ask(1), await ask(2)]).toEqual([
+      "One",
+      "One",
+      "Two",
+    ]);
+  } finally {
+    JSON.stringify = stringify;
+  }
+  expect(longest).toBeLessThan(6_000_000);
+});
