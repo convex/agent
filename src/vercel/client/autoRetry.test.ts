@@ -26,6 +26,7 @@ import {
 import type { MessageDoc } from "../../validators.js";
 import type { ActionCtx } from "./types.js";
 import { limitDocumentSize } from "./setup.test.js";
+import { STARTED_ELSEWHERE } from "./approvalClaims.js";
 
 const usage = {
   inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
@@ -713,6 +714,99 @@ test("a crash after an approved execute tool ran waits for retryGeneration", asy
     crashed: { lookups: 1, modelCalls: 1, last: "failed" },
     lookups: 1,
     last: ["success", "Done."],
+  });
+});
+
+const startedElsewhere = { type: "error-text", value: STARTED_ELSEWHERE };
+const docsOf = async (s: Awaited<ReturnType<typeof sent>>) =>
+  (
+    await s.t.query((ctx) =>
+      ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+        threadId: s.threadId,
+        order: "asc",
+      }),
+    )
+  ).page as MessageDoc[];
+type AnyPart = { type: string; output?: unknown };
+const savedResults = async (s: Awaited<ReturnType<typeof sent>>) =>
+  (await docsOf(s))
+    .flatMap((m): AnyPart[] =>
+      Array.isArray(m.message?.content) ? (m.message.content as never) : [],
+    )
+    .filter((p) => p.type === "tool-result")
+    .map((p) => p.output);
+const givenResults = (prompt: LanguageModelV4Prompt) =>
+  prompt.flatMap((m) =>
+    Array.isArray(m.content)
+      ? (m.content as AnyPart[]).flatMap((p) =>
+          p.type === "tool-result" ? [p.output] : [],
+        )
+      : [],
+  );
+
+test("a durable turn's retry after a crash past its approved execute call saves the stand-in result, and a later turn's model gets it", async () => {
+  const s = await sent();
+  steps.push(call("approvedLookup"));
+  await s.drain();
+  await s.approve();
+  const restore = crashing({ messages: ["answerApprovals"] });
+  await s.now();
+  restore();
+  let retryGot: unknown[] = [];
+  steps.push(async (prompt) => {
+    retryGot = givenResults(prompt);
+    return answer("Done.");
+  });
+  await s.drain();
+  expect(await s.retry()).toBe(true);
+  await s.drain();
+  const saved = await savedResults(s);
+  let laterGot: unknown[] = [];
+  steps.push(async (prompt) => {
+    laterGot = givenResults(prompt);
+    return answer("Later.");
+  });
+  await s.t.mutation((ctx) =>
+    chat.saveMessage(ctx, {
+      threadId: s.threadId,
+      prompt: "Again.",
+      generate: job("respond"),
+    }),
+  );
+  await s.drain();
+  expect({ lookups, retryGot, saved, laterGot }).toEqual({
+    lookups: 1,
+    retryGot: [startedElsewhere],
+    saved: [startedElsewhere],
+    laterGot: [startedElsewhere],
+  });
+});
+
+test("a plain continuation of a durable turn's request, after an earlier one died past its approved execute call, saves the stand-in result", async () => {
+  const s = await sent();
+  steps.push(call("approvedLookup"));
+  await s.drain();
+  const approvalId = await s.approvalId();
+  const { messageId } = await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, { threadId: s.threadId, approvalId }),
+  );
+  const continueAt = () =>
+    s.t.action(async (ctx) => {
+      const result = await chat.streamText(
+        ctx as unknown as ActionCtx,
+        { threadId: s.threadId },
+        { promptMessageId: messageId },
+      );
+      await result.consumeStream();
+    });
+  const restore = crashing({ messages: ["answerApprovals"] });
+  await continueAt().catch(() => {});
+  restore();
+  steps.push(answer("Done."));
+  await continueAt();
+  expect({ lookups, saved: await savedResults(s) }).toEqual({
+    lookups: 1,
+    saved: [startedElsewhere],
   });
 });
 
