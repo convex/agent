@@ -535,14 +535,20 @@ async function runRecorded(
       : { step }),
     handle: await createFunctionHandle(ref),
     args,
-    content: recordedContent(generation!, options.toolCallId),
+    content: await recordedContent(ctx, generation!, options.toolCallId),
     toolCallId: options.toolCallId,
   });
 }
 
 /** The step's content as a call's record keeps it: what a retry replays. */
-const recordedContent = (generation: GenerationState, toolCallId: string) =>
+const recordedContent = (
+  ctx: ToolCtx,
+  generation: GenerationState,
+  toolCallId: string,
+) =>
   recordable(
+    ctx,
+    generation.component,
     acceptedContent(
       generation,
       (id) => id === toolCallId || generation.ran.has(id),
@@ -573,7 +579,7 @@ function keyOf(
       generation: turn.generation,
       step,
       toolCallId: options.toolCallId,
-      content: recordedContent(generation, options.toolCallId),
+      content: await recordedContent(ctx, generation, options.toolCallId),
     });
   };
 }
