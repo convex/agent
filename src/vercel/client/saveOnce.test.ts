@@ -203,6 +203,15 @@ test("a repeat finds its key before embedding, so it neither embeds nor fails on
   expect(embeds).toBe(1);
   expect(usage).toBe(usageOfFirst);
   expect(await s.rows()).toEqual(["user"]);
+  await expect(
+    s.t.action((ctx) =>
+      embedder.saveMessages(ctx, {
+        threadId: s.threadId,
+        messages: [],
+        idempotencyKey: "evt1",
+      }),
+    ),
+  ).rejects.toThrow("An idempotencyKey needs messages to save");
 });
 
 test("a key with no messages to save is refused before a reply starts", async () => {
@@ -222,4 +231,30 @@ test("a key with no messages to save is refused before a reply starts", async ()
   ).rejects.toThrow("An idempotencyKey needs messages to save");
   await s.drain();
   expect(await s.rows()).toEqual(["user", "assistant"]);
+});
+
+test("a repeated keyed fill returns the row it filled", async () => {
+  const s = await setup();
+  const { messageId: pendingMessageId } = await s.t.mutation((ctx) =>
+    saveMessage(ctx, component, {
+      threadId: s.threadId,
+      message: { role: "assistant", content: "" },
+      metadata: { status: "pending" },
+    }),
+  );
+  const fill = () =>
+    s.t.mutation((ctx) =>
+      saveMessages(ctx, component, {
+        threadId: s.threadId,
+        pendingMessageId,
+        messages: [{ role: "assistant", content: "Hi." }],
+        idempotencyKey: "fill1",
+      }),
+    );
+  await fill();
+  const again = await fill();
+  expect(again.repeated).toBe(true);
+  expect(again.messages.map((m) => [m._id, m.status])).toEqual([
+    [pendingMessageId, "success"],
+  ]);
 });

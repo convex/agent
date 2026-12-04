@@ -1145,8 +1145,9 @@ export class Agent<
             "You can explicitly generate them asynchronously by using the scheduler to run an action later that calls `agent.generateAndSaveEmbeddings`.",
         );
       } else {
-        // A repeat returns before it embeds: the save would discard them.
-        if (args.idempotencyKey !== undefined) {
+        // A repeat returns before it embeds: the save would discard them. A
+        // keyed save of no messages goes on to the save, which refuses it.
+        if (args.idempotencyKey !== undefined && args.messages.length > 0) {
           const saved = await ctx.runQuery(
             this.component.messages.getSavedMessages,
             {
