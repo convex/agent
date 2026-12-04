@@ -395,6 +395,49 @@ test("a structured-output call at a prompt a prose call answered gets its own re
   });
 });
 
+test.each(["generateText", "streamText"] as const)(
+  "%s: a reply the AI SDK rejects as output isn't returned again",
+  async (method) => {
+    const s = await setup(text("Not JSON"), text('{"n":1}'));
+    const object = () =>
+      s.run(async (ctx) => {
+        const args = {
+          ...s.at,
+          output: Output.object({ schema: z.object({ n: z.number() }) }),
+        };
+        if (method === "generateText") {
+          return (
+            await s.agent.generateText(ctx, { threadId: s.threadId }, args)
+          ).output;
+        }
+        const result = await s.agent.streamText(
+          ctx,
+          { threadId: s.threadId },
+          args,
+        );
+        await result.consumeStream();
+        return await result.output;
+      });
+    await expect(object()).rejects.toThrow("No object generated");
+    expect({ output: await object(), model: s.counts.model }).toEqual({
+      output: { n: 1 },
+      model: 2,
+    });
+  },
+);
+
+test("two agents with one replyKey keep their own replies", async () => {
+  const s = await setup(...["Mine", "Other", "New"].map(text));
+  const key = { replyKey: "summary" };
+  await s.generate(key);
+  await s.generate(key, s.other);
+  expect([
+    await s.generate(key, s.other),
+    await s.generate({ ...key, regenerate: true }),
+    await s.generate(key, s.other),
+  ]).toEqual(["Other", "New", "Other"]);
+});
+
 test("two runs of the call at once save one reply", async () => {
   const s = await setup(text("One"), text("Two"));
   await Promise.allSettled([s.generate(), s.generate()]);

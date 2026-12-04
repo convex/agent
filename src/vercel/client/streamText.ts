@@ -6,7 +6,11 @@ import type {
   UIMessageChunk,
 } from "ai";
 import type { Context } from "@ai-sdk/provider-utils";
-import { streamText as streamTextAi, toUIMessageChunk } from "ai";
+import {
+  NoObjectGeneratedError,
+  streamText as streamTextAi,
+  toUIMessageChunk,
+} from "ai";
 import {
   abortedElsewhere,
   compressUIMessageChunks,
@@ -437,6 +441,19 @@ export async function streamText<
   } as Parameters<
     typeof streamTextAi<Tools, RUNTIME_CONTEXT, OUTPUT>
   >[0]) as StreamTextResult<Tools, RUNTIME_CONTEXT, OUTPUT>;
+  // The output the AI SDK checks once the reply is saved. A failure to parse
+  // fails the reply before the caller sees it.
+  const output =
+    args.output === undefined
+      ? undefined
+      : Promise.resolve(result.output).catch(async (error: unknown) => {
+          if (NoObjectGeneratedError.isInstance(error)) {
+            await fail(errorToString(error), error);
+          }
+          throw error;
+        });
+  void output?.catch(() => {});
+  if (output) Object.defineProperty(result, "output", { get: () => output });
   // The generation runs to its end whoever reads the stream.
   let streamError: { error: unknown } | undefined;
   const ended = Promise.resolve(
@@ -456,6 +473,7 @@ export async function streamText<
       throw streamError.error;
     }
     await endGeneration();
+    await output?.catch(() => {});
   });
   // Unless the caller awaits it, a failure to save is only reported.
   void ended.catch((error) => {

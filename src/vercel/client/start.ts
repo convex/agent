@@ -1,6 +1,7 @@
 import {
   asSchema,
   isStepCount,
+  NoObjectGeneratedError,
   type GenerateObjectResult,
   type IdGenerator,
   type Instructions,
@@ -345,10 +346,14 @@ async function replyKeyOf(
     : operation.endsWith("Object")
       ? "object"
       : "text";
+  // JSON keeps an agent's name apart from what follows it.
+  const key = `${kind}:agent:${JSON.stringify(agentName)}`;
   if (args.replyKey !== undefined) {
-    return { key: `${kind}:key:${args.replyKey}`, agentOnly: false };
+    return {
+      key: `${key}:key:${JSON.stringify(args.replyKey)}`,
+      agentOnly: false,
+    };
   }
-  const key = `${kind}:agent:${agentName}`;
   const output = await outputOf(args);
   if (!isFollowUp(args) && output === undefined) {
     return { key, agentOnly: true };
@@ -685,6 +690,9 @@ export async function startTurnGeneration<
   // The generation ends once, where the AI SDK ends it: what it finished is
   // saved, and if it failed, so does what is still pending.
   let ending: Promise<void> | undefined;
+  // Set once the end saved the reply: the rows of its last step.
+  let answered = false;
+  let lastSaved: MessageDoc[] = [];
   const settle = (
     failed?: { error: unknown; cause?: unknown },
     finishStreamId?: string,
@@ -693,7 +701,9 @@ export async function startTurnGeneration<
       await saving.catch(() => {});
       if (!failed && !saveFailure) {
         try {
-          return await saveHeld(false, finishStreamId);
+          await saveHeld(false, finishStreamId);
+          answered = true;
+          return;
         } catch {
           // Failed below.
         }
@@ -1031,6 +1041,7 @@ export async function startTurnGeneration<
       const opened = (saved.resume as { step?: number } | undefined)?.step;
       if (opened !== undefined) queue.push({ step: opened, replayed: false });
       const lastMessage = saved.messages.at(-1);
+      lastSaved = saved.messages.filter((m) => m.status === "success");
       if (createPendingMessage && lastMessage?.status === "pending") {
         pendingMessageId = lastMessage._id;
         savedMessages.push(...saved.messages.slice(0, -1));
@@ -1091,7 +1102,20 @@ export async function startTurnGeneration<
         activeModel = model;
       }
     },
-    fail: (reason, cause = reason) => settle({ error: reason, cause }),
+    fail: async (reason, cause = reason) => {
+      // The AI SDK checks a call's output after its end saved the reply. The
+      // reply it rejects fails, so a call made again asks the model again.
+      if (answered && NoObjectGeneratedError.isInstance(cause)) {
+        for (const message of lastSaved) {
+          await ctx.runMutation(component.messages.updateMessage, {
+            messageId: message._id,
+            patch: { status: "failed", error: errorToString(cause) },
+            onSaveMessages,
+          });
+        }
+      }
+      return settle({ error: reason, cause });
+    },
     endStep: async (step, error) => {
       if (steps[step.stepNumber]?.replayed) {
         restoreApprovalIds(step, (id) => savedApproval(step.stepNumber, id));
