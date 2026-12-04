@@ -1,4 +1,4 @@
-import { v, type ObjectType } from "convex/values";
+import { v, type Infer, type ObjectType } from "convex/values";
 import type { FunctionHandle } from "convex/server";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
@@ -29,6 +29,7 @@ import {
   spend,
   type DeleteBudget,
 } from "./streams.js";
+import { vFailureKind } from "./schema.js";
 import { cancelQueued, turnOfRow, turnsAt } from "./stamps.js";
 import type { MessageDoc } from "../validators.js";
 
@@ -40,8 +41,10 @@ export const USED =
   "This turn's handle has a generation open or answered: pass it to one generation at a time";
 const UNANSWERED = "The generation returned without answering";
 const RESTARTING = "Restarting";
-// How many times a retry runs a turn's job again.
-const MAX_RETRIES = 2;
+// How many times a turn's job runs again, automatically or by a retry.
+const MAX_RETRIES = 4;
+// The delay before each automatic run again: one run per delay.
+const RETRY_DELAYS_MS = [2_000, 10_000];
 
 type Args = ObjectType<typeof addMessagesArgs>;
 type Turn = Doc<"turns">;
@@ -167,14 +170,19 @@ function schedule(
   },
   turnId: Id<"turns">,
   attempt: number,
+  delayMs = 0,
 ): Promise<Id<"_scheduled_functions">> {
   // The app's generateAction: it records its own return (returned).
-  return ctx.scheduler.runAfter(0, turn.action as FunctionHandle<"action">, {
-    threadId: turn.threadId,
-    promptMessageId: promptOf(turn),
-    turn: handleOf(turnId, attempt),
-    userId: turn.userId,
-  });
+  return ctx.scheduler.runAfter(
+    delayMs,
+    turn.action as FunctionHandle<"action">,
+    {
+      threadId: turn.threadId,
+      promptMessageId: promptOf(turn),
+      turn: handleOf(turnId, attempt),
+      userId: turn.userId,
+    },
+  );
 }
 
 /**
@@ -243,15 +251,20 @@ async function rowsOf(ctx: MutationCtx, turn: Turn) {
 }
 
 /**
- * A generateAction's return, recorded by the action itself. A job that
- * threw leaves a failed turn a retry may run again, unless its generation
- * failed for good. One that returned after a retryable failure is failed.
+ * A generateAction's return, recorded by the action itself, with what lets
+ * its attempt run again: its own error's kind, or "retryable" for a job that
+ * leaves failures to retryGeneration. A job that threw leaves a failed turn a
+ * retry may run again, unless its generation failed for good. One that
+ * returned after a retryable failure is failed. A transient failure of a live
+ * turn with no generation open runs the job again, after a delay, while
+ * delays are left, unless another generation of its attempt failed otherwise.
  */
 export const returned = mutation({
   args: {
     threadId: v.id("threads"),
     turn: v.string(),
     error: v.optional(v.string()),
+    failure: v.optional(vFailureKind),
   },
   returns: v.null(),
   handler: async (ctx, args) => {
@@ -260,10 +273,42 @@ export const returned = mutation({
       if (turn?.status === "ended") await writerEnded(ctx, turn);
       return null;
     }
-    await endReturned(ctx, turn, args.error);
+    const job =
+      args.failure ?? (args.error === undefined ? undefined : "retryable");
+    const kinds = [turn.job.failure?.kind, job].filter((k) => k !== undefined);
+    const delayMs =
+      turn.job.generation === undefined &&
+      kinds.length > 0 &&
+      kinds.every((k) => k === "transient")
+        ? RETRY_DELAYS_MS[turn.retries]
+        : undefined;
+    if (delayMs === undefined) {
+      await endReturned(ctx, turn, args.error);
+      return null;
+    }
+    await runAgain(ctx, turn, delayMs);
     return null;
   },
 });
+
+/**
+ * The one way a turn's job runs again, as its next attempt, which counts:
+ * by a retry at once, or automatically after a delay.
+ */
+async function runAgain(ctx: MutationCtx, turn: Turn, delayMs = 0) {
+  // The earlier attempt's writer, if it still runs, holds no row.
+  for (const row of await rowsOf(ctx, turn)) {
+    if (row.generationId !== undefined) {
+      await writeMessage(ctx, row, { generationId: undefined });
+    }
+  }
+  await nextAttempt(
+    ctx,
+    turn,
+    { status: "live", outcome: undefined, retries: turn.retries + 1 },
+    delayMs,
+  );
+}
 
 async function endReturned(ctx: MutationCtx, turn: Turn, error?: string) {
   const failure = turn.job.failure;
@@ -342,6 +387,17 @@ async function writerEnded(
   return { messages: [] };
 }
 
+type Failure = { kind: Infer<typeof vFailureKind>; reason: string };
+
+/**
+ * An attempt's failure after its earlier one: once a generation of the
+ * attempt failed other than transiently, only a retry runs its job again.
+ */
+const failureAfter = (prior: Failure | undefined, next: Failure): Failure =>
+  next.kind === "transient" && prior && prior.kind !== "transient"
+    ? { ...next, kind: "retryable" }
+    : next;
+
 /**
  * A turn generation's failure, reported with its handle and id: a retryable
  * one a retry may answer, a final one the turn's answer. Only the turn's
@@ -354,7 +410,7 @@ export async function generationFailed(
     handle: string;
     generation: number;
     threadId: Id<"threads">;
-    failure: { kind: "retryable" | "final"; reason: string };
+    failure: Failure;
     end: () => Promise<void>;
   },
 ) {
@@ -366,7 +422,11 @@ export async function generationFailed(
   if (turn.status === "ended") await writerEnded(ctx, turn);
   else if (turn.status === "live") {
     await ctx.db.patch("turns", turn._id, {
-      job: { ...turn.job, failure: args.failure, generation: undefined },
+      job: {
+        ...turn.job,
+        failure: failureAfter(turn.job.failure, args.failure),
+        generation: undefined,
+      },
     });
   }
 }
@@ -516,7 +576,7 @@ async function begin(
   const open = turn.openStep;
   await ctx.db.patch("turns", turn._id, {
     generations: generation,
-    job: { ...turn.job, generation, failure: undefined },
+    job: { ...turn.job, generation },
   });
   const resume = {
     generationId: handle,
@@ -766,9 +826,12 @@ export async function retry(
     // A job that never recorded its return and has no row crashed: a job
     // that returned recorded so before its row could expire. One that
     // succeeded without recording (not a generateAction) returned.
-    const kind = (await ctx.db.system.get("_scheduled_functions", turn.job.id!))
-      ?.state.kind;
-    if (kind === "pending" || kind === "inProgress") return true;
+    const job = await ctx.db.system.get("_scheduled_functions", turn.job.id!);
+    const kind = job?.state.kind;
+    // A job waiting out its delay is cancelled, and runs again at once.
+    if (kind === "pending" && job!.scheduledTime > Date.now()) {
+      await ctx.scheduler.cancel(job!._id);
+    } else if (kind === "pending" || kind === "inProgress") return true;
     // A final failure is the turn's answer, whether or not its job returned.
     if (kind === "success" || turn.job.failure?.kind === "final") {
       await endReturned(ctx, turn);
@@ -788,24 +851,25 @@ export async function retry(
     });
     return false;
   }
-  // The earlier attempt's writer, if it still runs, holds no row.
-  for (const row of await rowsOf(ctx, turn)) {
-    if (row.generationId !== undefined) {
-      await writeMessage(ctx, row, { generationId: undefined });
-    }
-  }
-  await nextAttempt(ctx, turn, {
-    status: "live",
-    outcome: undefined,
-    retries: turn.retries + 1,
-  });
+  await runAgain(ctx, turn);
   return true;
 }
 
 /** The turn's job runs again as its next attempt, which replaces its job. */
-async function nextAttempt(ctx: MutationCtx, turn: Turn, patch: Partial<Turn>) {
+async function nextAttempt(
+  ctx: MutationCtx,
+  turn: Turn,
+  patch: Partial<Turn>,
+  delayMs = 0,
+) {
   const attempt = turn.attempt + 1;
-  const id = await schedule(ctx, { ...turn, ...patch }, turn._id, attempt);
+  const id = await schedule(
+    ctx,
+    { ...turn, ...patch },
+    turn._id,
+    attempt,
+    delayMs,
+  );
   await ctx.db.patch("turns", turn._id, { ...patch, attempt, job: { id } });
 }
 

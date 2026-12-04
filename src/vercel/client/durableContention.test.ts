@@ -261,7 +261,7 @@ const { createTest } = app.defineModules({
         userId: v.optional(v.string()),
       },
       handler: (ctx, ids) =>
-        runTurnJob(ctx, agent.component, ids, async () => {
+        runTurnJob(ctx, agent.component, ids, true, async () => {
           const model = mockModel({
             doStream: async (options) => {
               const answered = options.prompt.some((m) => m.role === "tool");

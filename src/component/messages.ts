@@ -38,7 +38,7 @@ import {
   query,
   type QueryCtx,
 } from "./_generated/server.js";
-import { schema, v } from "./schema.js";
+import { schema, v, vFailureKind } from "./schema.js";
 import { insertVector, searchVectors } from "./vector/index.js";
 import {
   getVectorIdInfo,
@@ -1107,10 +1107,9 @@ export const finalizeGeneration = mutation({
     generationId: v.string(),
     result: vEnding,
     onSaveMessages: vOnSaveMessages,
-    // A turn's generation's id and failure: a retry may answer a retryable
-    // one, a final one is the turn's answer.
+    // A turn's generation's id and failure.
     generation: v.optional(v.number()),
-    failure: v.optional(v.union(v.literal("retryable"), v.literal("final"))),
+    failure: v.optional(vFailureKind),
   },
   returns: v.null(),
   handler: async (

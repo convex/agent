@@ -249,7 +249,15 @@ type GenerateActionSpec<
   Omit<
     StreamingTextArgs<AgentTools, TOOLS>,
     "prompt" | "messages" | "promptMessageId" | "abortSignal"
-  >;
+  > & {
+    /**
+     * Whether a failed job runs again by itself, after 2 and then 10 seconds.
+     * Default: true. Only a failure that ran no `execute` tool in the step it
+     * cut off runs again, and never a `ConvexError` or an abort. Pass false
+     * to leave every failure to `retryGeneration`.
+     */
+    retryFailures?: boolean;
+  };
 /**
  * A turn's job: only an action made with {@link Agent.generateAction}, which
  * is internal.
@@ -1055,7 +1063,7 @@ export class Agent<
 
   /**
    * Runs the job of the thread's newest durable turn (or the prompt's) again
-   * when it threw or crashed, up to twice. True when the turn's job runs
+   * when it threw or crashed, up to four times. True when the turn's job runs
    * after the call: scheduled again, or still running. The step the crashed
    * attempt left open runs again: its recorded mutation calls replay, and its
    * execute tools run again.
@@ -2056,12 +2064,11 @@ export class Agent<
         'A durable turn saves its prompt and reply, so it can\'t use saveMessages "none"',
       );
     }
-    const { customCtx, ...streamTextArgs } = (spec ?? {}) as GenerateActionSpec<
-      Ctx,
-      DataModel,
-      AgentTools,
-      TOOLS
-    >;
+    const {
+      customCtx,
+      retryFailures = true,
+      ...streamTextArgs
+    } = (spec ?? {}) as GenerateActionSpec<Ctx, DataModel, AgentTools, TOOLS>;
     return internalActionGeneric({
       args: {
         threadId: v.string(),
@@ -2076,18 +2083,24 @@ export class Agent<
           [TURN]: args.turn,
         } as unknown as StreamingTextArgs<AgentTools, TOOLS>;
         const targetArgs = { threadId: args.threadId, userId: args.userId };
-        await runTurnJob(ctx_, this.component, args, async () => {
-          const ctx = withCustomCtx(
-            ctx_,
-            customCtx,
-            targetArgs,
-            llmArgs,
-          ) as GenericActionCtx<GenericDataModel> & Ctx;
-          const result = await this.streamText(ctx, targetArgs, llmArgs, {
-            saveStreamDeltas: true,
-          });
-          await result.consumeStream();
-        });
+        await runTurnJob(
+          ctx_,
+          this.component,
+          args,
+          retryFailures,
+          async () => {
+            const ctx = withCustomCtx(
+              ctx_,
+              customCtx,
+              targetArgs,
+              llmArgs,
+            ) as GenericActionCtx<GenericDataModel> & Ctx;
+            const result = await this.streamText(ctx, targetArgs, llmArgs, {
+              saveStreamDeltas: true,
+            });
+            await result.consumeStream();
+          },
+        );
         return null as unknown as GenerateActionReturn;
       },
     });

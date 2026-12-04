@@ -139,7 +139,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       returned: FunctionReference<
         "mutation",
         "internal",
-        { error?: string; threadId: string; turn: string },
+        {
+          error?: string;
+          failure?: "transient" | "retryable" | "final";
+          threadId: string;
+          turn: string;
+        },
         null,
         Name
       >;
@@ -2040,7 +2045,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
-          failure?: "retryable" | "final";
+          failure?: "transient" | "retryable" | "final";
           generation?: number;
           generationId: string;
           onSaveMessages?: string;
