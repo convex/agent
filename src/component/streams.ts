@@ -8,7 +8,7 @@ import {
   vStreamMessage,
 } from "../validators.js";
 import { internal } from "./_generated/api.js";
-import { endOrphanedReply, pendingAt } from "./messages.js";
+import { endOrphanedReply, pendingAt, rowsAt } from "./messages.js";
 import * as generations from "./generations.js";
 import { cancelQueued } from "./stamps.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
@@ -404,12 +404,7 @@ export const abortByOrder = mutation({
     const stopped = await generations.stop(ctx, turns, args.reason);
     const streams = await liveStreamsAt(ctx, args);
     for (const stream of streams) {
-      if (!(await endCarriedReply(ctx, stream, args.reason))) {
-        await settleStream(ctx, stream, {
-          kind: "aborted",
-          reason: args.reason,
-        });
-      }
+      await stopStream(ctx, stream, args.reason);
     }
     return streams.length > 0 || stopped;
   },
@@ -424,6 +419,9 @@ export const abort = mutation({
   returns: v.boolean(),
   handler: async (ctx, args) => {
     const stream = await getStream(ctx, args.streamId);
+    if (!stream.turnId) {
+      return stopStream(ctx, stream, args.reason, args.finalDelta);
+    }
     const aborted = await settleStream(
       ctx,
       stream,
@@ -431,7 +429,7 @@ export const abort = mutation({
       args.finalDelta,
     );
     // A stream that already ended, like an earlier step's, stops nothing.
-    if (aborted && stream.turnId) {
+    if (aborted) {
       const turn = await ctx.db.get("turns", stream.turnId);
       await generations.stop(ctx, [turn], args.reason);
     }
@@ -462,6 +460,29 @@ export async function abortById(
 export type Scope =
   | { threadId: Id<"threads">; userId?: string }
   | { threadId?: Id<"threads">; userId: string };
+
+/**
+ * Stops a plain stream that is still streaming. The pending reply carrying it
+ * ends with it, keeping what it streamed, as on a timeout.
+ */
+async function stopStream(
+  ctx: MutationCtx,
+  stream: Doc<"streamingMessages">,
+  reason: string,
+  finalDelta?: WithoutSystemFields<Doc<"streamDeltas">>,
+) {
+  const end = { kind: "aborted" as const, reason };
+  if (!(await settleStream(ctx, stream, end, finalDelta, "after fill"))) {
+    return false;
+  }
+  const reply = await replyCarrying(ctx, stream);
+  if (reply) {
+    await endOrphanedReply(ctx, reply, reason);
+  } else {
+    await scheduleStreamCleanup(ctx, stream._id);
+  }
+  return true;
+}
 
 /**
  * Reads a message or stream in a scope. One outside it reads as missing, before
@@ -1044,9 +1065,10 @@ async function deleteStreamBatch(
  * A reply still pending when its stream is deleted has lost its writer, or is
  * about to: it ends failed, with the abort's reason if a stop ended the
  * stream. A stream's own deletion leaves it and its deltas until the reply's
- * fill has read them, and the fill schedules their deletion: returns whether
- * it ended a reply so. A thread's stream deletion does not wait, and the fill
- * finds the stream gone.
+ * fill has read them, whether the deletion, a stop or a timeout ended the
+ * reply, and the fill schedules their deletion: returns whether a fill holds
+ * the stream so. A thread's stream deletion does not wait, and the fill finds
+ * the stream gone.
  */
 async function endDeletedStreamReply(
   ctx: MutationCtx,
@@ -1054,34 +1076,21 @@ async function endDeletedStreamReply(
 ) {
   const stream = await ctx.db.get("streamingMessages", streamId);
   if (!stream) return false;
-  return endCarriedReply(
+  const reply = await replyCarrying(ctx, stream);
+  if (!reply) {
+    const ended = await rowsAt(ctx, stream, "failed");
+    return ended.some((m) => m.fillFrom === stream._id);
+  }
+  await endOrphanedReply(
     ctx,
-    stream,
+    reply,
     stream.state.kind === "aborted" ? stream.state.reason : "Stream deleted",
   );
-}
-
-async function replyCarrying(
-  ctx: QueryCtx,
-  stream: Doc<"streamingMessages">,
-) {
-  return (await pendingAt(ctx, stream)).find((m) => m.streamId === stream._id);
-}
-
-/**
- * Ends the pending reply a stream carries when its writer may never save it,
- * as on a stop, a timeout or a deletion: the reply keeps what the stream
- * carried. Returns whether the stream carried one.
- */
-async function endCarriedReply(
-  ctx: MutationCtx,
-  stream: Doc<"streamingMessages">,
-  reason: string,
-) {
-  const reply = await replyCarrying(ctx, stream);
-  if (!reply) return false;
-  await endOrphanedReply(ctx, reply, reason);
   return true;
+}
+
+async function replyCarrying(ctx: QueryCtx, stream: Doc<"streamingMessages">) {
+  return (await pendingAt(ctx, stream)).find((m) => m.streamId === stream._id);
 }
 
 export const deleteAllStreamsForThreadIdSync = action({

@@ -1157,9 +1157,17 @@ export async function addMessagesHandler(
 }
 
 /** The pending messages at an order: few, as each generation has one. */
-export async function pendingAt(
+export function pendingAt(
   ctx: QueryCtx,
   at: { threadId: Id<"threads">; order: number },
+) {
+  return rowsAt(ctx, at, "pending");
+}
+
+export async function rowsAt(
+  ctx: QueryCtx,
+  at: { threadId: Id<"threads">; order: number },
+  status: Doc<"messages">["status"],
 ) {
   const rows = await Promise.all(
     [false, true].map((tool) =>
@@ -1168,7 +1176,7 @@ export async function pendingAt(
         .withIndex("threadId_status_tool_order_stepOrder", (q) =>
           q
             .eq("threadId", at.threadId)
-            .eq("status", "pending")
+            .eq("status", status)
             .eq("tool", tool)
             .eq("order", at.order),
         )
@@ -1480,6 +1488,9 @@ export const _fillEnded = internalMutation({
           doc,
         })),
       );
+    } else if (filling) {
+      // The mark holds the stream's deletion for this fill: it is done.
+      await writeMessage(ctx, reply, {});
     }
     await scheduleStreamCleanup(ctx, stream);
     return null;
