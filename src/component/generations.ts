@@ -528,7 +528,8 @@ async function saveStep(
     { turnId: turn._id, step, next },
     pending,
   );
-  if (failed) return saved;
+  // A save into a row something else failed fails every row it writes.
+  if (saved.messages.some((m) => m.status === "failed")) return saved;
   // A step that asks for approvals ends the generation: the turn waits.
   const requestMessageId = continues
     ? undefined
