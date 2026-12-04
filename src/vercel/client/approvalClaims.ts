@@ -1,0 +1,322 @@
+import type { ToolResultOutput } from "@ai-sdk/provider-utils";
+import type {
+  ModelMessage,
+  Tool,
+  ToolExecutionOptions,
+  ToolResultPart,
+  ToolSet,
+} from "ai";
+import { createToolModelOutput } from "ai/internal";
+import { serializeMessage, toModelMessage } from "../mapping.js";
+import {
+  resultDetails,
+  withToolDetails,
+  type ToolDetails,
+} from "../../streaming/toolDetails.js";
+import {
+  encodeToolJsonInMessages,
+  sendToolJson,
+} from "../../streaming/toolJson.js";
+import { isAsyncIterable, yieldsOutputs } from "./createTool.js";
+import type { ApprovalDecision } from "./search.js";
+import type { ActionCtx, AgentComponent } from "./types.js";
+
+export const STARTED_ELSEWHERE =
+  "This approved call was started by an earlier generation that saved no result, so it was not run again. It may have taken effect.";
+export const SECOND_CALL =
+  "An approval continuation's agent.start args run one AI SDK call: call agent.start again to run another";
+
+/**
+ * An approval continuation's approved calls, which the AI SDK runs before the
+ * first step: each is claimed before its tool runs, and every result the SDK
+ * gives before the first step goes in the row holding its decision before
+ * the model is called, so a retry or another continuation finds it. Only the
+ * first AI SDK call on the args runs them: a later one is refused.
+ */
+export function approvalClaims(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  {
+    threadId,
+    generationId,
+    initialMessages,
+    decisions,
+    savedCalls,
+    onSaveMessages,
+  }: {
+    threadId: string;
+    generationId: string;
+    /**
+     * The messages the AI SDK is given. It runs approved calls on this array
+     * itself, and each step's calls on an array of their own.
+     */
+    initialMessages: ModelMessage[];
+    /** By the call's id: the decided calls with no result yet. */
+    decisions: Map<string, ApprovalDecision>;
+    savedCalls: Map<string, ToolDetails> | undefined;
+    onSaveMessages: string | undefined;
+  },
+) {
+  // By the AI SDK's first step's options, which each of its prepareSteps gets.
+  const answers = new WeakMap<object, Promise<ModelMessage[]>>();
+  const begun = new Set<string>();
+  // Each approved call's result as the AI SDK gives it to the model, until
+  // it is saved.
+  const ran = new Map<string, ToolResultPart>();
+  // By the call's id: what failed outside its tool's run, a claim that
+  // didn't commit or a conversion of a result it gave. It fails the AI SDK
+  // call instead of being saved as the call's result.
+  const failed = new Map<string, unknown>();
+
+  // Resolves to the result to reuse, or to undefined when this generation is
+  // to run the call.
+  const claimCall = async (
+    decision: ApprovalDecision,
+    toolCallId: string,
+  ): Promise<
+    { output: unknown; modelOutput: ToolResultOutput } | undefined
+  > => {
+    // The SDK keeps a thrown string as the result's text as it is, where an
+    // Error's would gain an "Error: " prefix.
+    if (begun.has(toolCallId)) throw SECOND_CALL;
+    begun.add(toolCallId);
+    const claim = await ctx
+      .runMutation(component.messages.claimApproval, {
+        threadId,
+        approvalId: decision.approvalId,
+        toolCallId,
+        messageId: decision.messageId,
+        generationId,
+      })
+      .catch((error: unknown) => {
+        failed.set(toolCallId, error);
+        throw error;
+      });
+    if (claim.kind === "run") return undefined;
+    if (claim.kind === "refused") throw STARTED_ELSEWHERE;
+    const [part] = toModelMessage({
+      role: "tool",
+      content: [claim.part],
+    }).content as ToolResultPart[];
+    const modelOutput = part.output;
+    if (modelOutput.type === "error-text") throw modelOutput.value;
+    return {
+      output: "value" in modelOutput ? modelOutput.value : undefined,
+      modelOutput,
+    };
+  };
+  const decisionOf = (options: ToolExecutionOptions<any>) =>
+    options.messages === initialMessages
+      ? decisions.get(options.toolCallId)
+      : undefined;
+
+  const claimed = (toolName: string, tool: Tool): Tool => {
+    const execute = tool.execute;
+    if (!execute) return tool;
+    // The AI SDK's own conversion of what this generation's run or claim
+    // gave to what the model sees. A reused result is its row's already, and
+    // a refused second call leaves the first call's result.
+    const keep = async (
+      toolCallId: string,
+      input: unknown,
+      output: unknown,
+      errorMode: "none" | "text",
+    ) => {
+      if (failed.has(toolCallId)) return;
+      if (errorMode === "text" && output === SECOND_CALL) return;
+      try {
+        ran.set(toolCallId, {
+          type: "tool-result",
+          toolCallId,
+          toolName,
+          output: await createToolModelOutput({
+            toolCallId,
+            input,
+            output,
+            tool,
+            errorMode,
+          }),
+        });
+      } catch (error) {
+        failed.set(toolCallId, error);
+      }
+    };
+    const toModelOutput = tool.toModelOutput;
+    // A reused result's stored model output, for its one execution.
+    const replayed = new Map<string, ToolResultOutput>();
+    const reuse = (
+      toolCallId: string,
+      claim: { output: unknown; modelOutput: ToolResultOutput },
+    ) => {
+      if (toModelOutput) replayed.set(toolCallId, claim.modelOutput);
+      return claim.output;
+    };
+    return {
+      ...tool,
+      execute: yieldsOutputs(execute)
+        ? async function* (
+            this: Tool,
+            input: unknown,
+            options: ToolExecutionOptions<any>,
+          ) {
+            const decision = decisionOf(options);
+            if (!decision) {
+              yield* execute.call(
+                this,
+                input,
+                options,
+              ) as AsyncIterable<unknown>;
+              return;
+            }
+            let last: unknown;
+            try {
+              const claim = await claimCall(decision, options.toolCallId);
+              if (claim) {
+                yield reuse(options.toolCallId, claim);
+                return;
+              }
+              for await (const output of execute.call(
+                this,
+                input,
+                options,
+              ) as AsyncIterable<unknown>) {
+                last = output;
+                yield output;
+              }
+            } catch (error) {
+              await keep(options.toolCallId, input, error, "text");
+              throw error;
+            }
+            await keep(options.toolCallId, input, last, "none");
+          }
+        : (function (
+            this: Tool,
+            input: unknown,
+            options: ToolExecutionOptions<any>,
+          ) {
+            const decision = decisionOf(options);
+            if (!decision) return execute.call(this, input, options);
+            return claimCall(decision, options.toolCallId)
+              .then(async (claim) => {
+                if (claim) return reuse(options.toolCallId, claim);
+                const result = execute.call(this, input, options);
+                let output: unknown;
+                if (isAsyncIterable(result)) {
+                  // Read here, as the SDK would have, since what it gets is
+                  // a promise: only the last output reaches it.
+                  for await (const each of result) output = each;
+                } else {
+                  output = await result;
+                }
+                await keep(options.toolCallId, input, output, "none");
+                return output;
+              })
+              .catch(async (error: unknown) => {
+                await keep(options.toolCallId, input, error, "text");
+                throw error;
+              });
+          } as typeof execute),
+      ...(toModelOutput
+        ? {
+            toModelOutput(
+              this: Tool,
+              options: Parameters<typeof toModelOutput>[0],
+            ) {
+              const stored = replayed.get(options.toolCallId);
+              replayed.delete(options.toolCallId);
+              return stored ?? toModelOutput.call(this, options);
+            },
+          }
+        : {}),
+    } as Tool;
+  };
+
+  const saveAnswers = async (responseMessages: ModelMessage[]) => {
+    const answered: ToolResultPart[] = [];
+    const left = responseMessages.flatMap((message): ModelMessage[] => {
+      if (message.role !== "tool") return [message];
+      const content = message.content.filter((part) => {
+        if (part.type !== "tool-result" || !decisions.has(part.toolCallId))
+          return true;
+        if (failed.has(part.toolCallId)) return false;
+        if (
+          part.output.type === "error-text" &&
+          part.output.value === SECOND_CALL
+        ) {
+          throw new Error(SECOND_CALL);
+        }
+        answered.push(part);
+        ran.delete(part.toolCallId);
+        return false;
+      });
+      return content.length ? [{ ...message, content }] : [];
+    });
+    if (answered.length) await save(answered);
+    const [error] = failed.values();
+    if (failed.size) throw error;
+    return left;
+  };
+  const save = async (answered: ToolResultPart[]) => {
+    const results = await Promise.all(
+      answered.map(async (part) => {
+        const { message, fileIds } = await serializeMessage(ctx, component, {
+          role: "tool",
+          content: [
+            withToolDetails(
+              part,
+              resultDetails(savedCalls?.get(part.toolCallId) ?? {}),
+            ),
+          ],
+        });
+        const { approvalId, messageId } = decisions.get(part.toolCallId)!;
+        return {
+          approvalId,
+          messageId,
+          message,
+          ...(fileIds?.length ? { fileIds } : {}),
+        };
+      }),
+    );
+    await sendToolJson(results, encodeToolJsonInMessages, (encoded) =>
+      ctx.runMutation(component.messages.answerApprovals, {
+        threadId,
+        generationId,
+        onSaveMessages,
+        results: encoded.map(({ message, ...result }) => ({
+          ...result,
+          part: (message.content as [unknown])[0],
+        })),
+      } as never),
+    );
+  };
+
+  return {
+    tools: (tools: ToolSet | undefined) =>
+      tools &&
+      (Object.fromEntries(
+        Object.entries(tools).map(([name, tool]) => [
+          name,
+          claimed(name, tool),
+        ]),
+      ) as ToolSet),
+    /**
+     * Saves the results the SDK gave before its first step in their
+     * decisions' rows, once per AI SDK call, and returns what is left of
+     * those messages for the step.
+     */
+    answer: (step: { responseMessages: ModelMessage[] }) => {
+      const answering = answers.get(step) ?? saveAnswers(step.responseMessages);
+      answers.set(step, answering);
+      return answering;
+    },
+    /**
+     * Saves the results the claimed tools kept that answer has not: a job
+     * whose own prepareStep replaced the one that calls answer saves them
+     * with its first step.
+     */
+    answerRan: async () => {
+      if (ran.size || failed.size)
+        await saveAnswers([{ role: "tool", content: [...ran.values()] }]);
+    },
+  };
+}

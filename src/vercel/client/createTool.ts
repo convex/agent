@@ -25,6 +25,22 @@ function warnDeprecation(key: string, message: string) {
   }
 }
 
+/** The AI SDK's test for an execute result whose outputs it reads. */
+export const isAsyncIterable = (
+  value: unknown,
+): value is AsyncIterable<unknown> =>
+  value != null &&
+  typeof (value as AsyncIterable<unknown>)[Symbol.asyncIterator] === "function";
+
+/**
+ * Whether a tool's execute yields its outputs, so the AI SDK gives each as a
+ * preliminary result and the last as the result. An async generator
+ * function's prototype is the prototype of every generator it returns, so the
+ * SDK's test on it answers before execute is called.
+ */
+export const yieldsOutputs = (execute: (...args: never[]) => unknown) =>
+  isAsyncIterable(execute.prototype);
+
 export type ToolCtx<DataModel extends GenericDataModel = GenericDataModel> =
   GenericActionCtx<DataModel> & {
     agent?: Agent;
@@ -287,6 +303,21 @@ export function createTool<
     );
   }
 
+  function withCtx(
+    this: Tool<INPUT, OUTPUT, TOOL_CONTEXT>,
+    input: INPUT,
+    options: ToolExecutionOptions<TOOL_CONTEXT>,
+  ) {
+    if (!getCtx(this)) {
+      throw new Error(
+        "To use a Convex tool, you must either provide the ctx" +
+          " at definition time (dynamically in an action), or use the Agent to" +
+          " call it (which injects the ctx, userId and threadId)",
+      );
+    }
+    return executeHandler(getCtx(this), input, options);
+  }
+
   const t = tool<INPUT, OUTPUT, TOOL_CONTEXT>({
     type: "function",
     __acceptsCtx: true,
@@ -315,20 +346,19 @@ export function createTool<
     strict: def.strict,
     ...(executeHandler
       ? {
-          execute(
-            this: Tool<INPUT, OUTPUT, TOOL_CONTEXT>,
-            input: INPUT,
-            options: ToolExecutionOptions<TOOL_CONTEXT>,
-          ) {
-            if (!getCtx(this)) {
-              throw new Error(
-                "To use a Convex tool, you must either provide the ctx" +
-                  " at definition time (dynamically in an action), or use the Agent to" +
-                  " call it (which injects the ctx, userId and threadId)",
-              );
-            }
-            return executeHandler(getCtx(this), input, options);
-          },
+          execute: yieldsOutputs(executeHandler)
+            ? async function* (
+                this: Tool<INPUT, OUTPUT, TOOL_CONTEXT>,
+                input: INPUT,
+                options: ToolExecutionOptions<TOOL_CONTEXT>,
+              ) {
+                yield* withCtx.call(
+                  this,
+                  input,
+                  options,
+                ) as AsyncIterable<OUTPUT>;
+              }
+            : withCtx,
         }
       : {}),
     outputSchema: def.outputSchema,

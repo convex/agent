@@ -22,6 +22,8 @@ import {
   vMessageWithMetadataInternal,
   vPaginationResult,
   vProviderOptions,
+  vToolContent,
+  vToolResultPart,
   type MessageDoc,
   type OnSaveMessagesArgs,
 } from "../validators.js";
@@ -1275,6 +1277,170 @@ export const respondToToolCallApprovals = mutation({
   },
 });
 
+async function approvalClaim(
+  ctx: QueryCtx,
+  threadId: Id<"threads">,
+  approvalId: string,
+) {
+  return await ctx.db
+    .query("approvalClaims")
+    .withIndex("threadId_approvalId", (q) =>
+      q.eq("threadId", threadId).eq("approvalId", approvalId),
+    )
+    .unique();
+}
+
+/** The row holding an approval's decision, as a tool message. */
+async function decisionRow(
+  ctx: QueryCtx,
+  threadId: Id<"threads">,
+  messageId: Id<"messages">,
+  approvalId: string,
+) {
+  const doc = await getInScope(ctx, "messages", messageId, { threadId });
+  const message = doc && withText(doc).message;
+  if (
+    message?.role !== "tool" ||
+    !message.content.some(
+      (part) =>
+        part.type === "tool-approval-response" &&
+        part.approvalId === approvalId,
+    )
+  ) {
+    return null;
+  }
+  return { doc: doc!, content: message.content };
+}
+
+/**
+ * Claims an approved call before its tool runs. A result its decision row
+ * already holds is reused, and a call another generation claimed is not run
+ * again, even if that generation never saved a result.
+ */
+export const claimApproval = mutation({
+  args: {
+    threadId: v.id("threads"),
+    approvalId: v.string(),
+    toolCallId: v.string(),
+    messageId: v.id("messages"),
+    generationId: v.string(),
+  },
+  returns: v.union(
+    v.object({ kind: v.literal("run") }),
+    v.object({ kind: v.literal("result"), part: vToolResultPart }),
+    v.object({ kind: v.literal("refused") }),
+  ),
+  handler: async (ctx, args) => {
+    const decision = await decisionRow(
+      ctx,
+      args.threadId,
+      args.messageId,
+      args.approvalId,
+    );
+    assert(decision, `No decision for approval ${args.approvalId}`);
+    const result = decision.content.find(
+      (part) =>
+        part.type === "tool-result" && part.toolCallId === args.toolCallId,
+    );
+    if (result?.type === "tool-result") {
+      return { kind: "result" as const, part: result };
+    }
+    const claim = await approvalClaim(ctx, args.threadId, args.approvalId);
+    if (claim) {
+      return { kind: "refused" as const };
+    }
+    await ctx.db.insert("approvalClaims", {
+      threadId: args.threadId,
+      approvalId: args.approvalId,
+      messageId: args.messageId,
+      generationId: args.generationId,
+    });
+    return { kind: "run" as const };
+  },
+});
+
+/**
+ * Puts the results a generation got before its first step in the rows holding
+ * their decisions. A row keeps the first result for a call, but the result of
+ * the generation that claimed the call replaces a stand-in another wrote.
+ */
+export const answerApprovals = mutation({
+  args: {
+    threadId: v.id("threads"),
+    generationId: v.string(),
+    results: v.array(
+      v.object({
+        approvalId: v.string(),
+        messageId: v.id("messages"),
+        part: vToolResultPart,
+        fileIds: v.optional(v.array(v.id("files"))),
+      }),
+    ),
+    onSaveMessages: vOnSaveMessages,
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const rows = new Map<
+      Id<"messages">,
+      {
+        doc: Doc<"messages">;
+        content: Infer<typeof vToolContent>;
+        fileIds: Id<"files">[];
+        changed: boolean;
+      }
+    >();
+    for (const { approvalId, messageId, part, fileIds } of args.results) {
+      const decision = await decisionRow(
+        ctx,
+        args.threadId,
+        messageId,
+        approvalId,
+      );
+      if (!decision) continue;
+      let row = rows.get(messageId);
+      if (!row) {
+        row = {
+          doc: decision.doc,
+          content: decision.content,
+          fileIds: decision.doc.fileIds ?? [],
+          changed: false,
+        };
+        rows.set(messageId, row);
+      }
+      const at = row.content.findIndex(
+        (p) => p.type === "tool-result" && p.toolCallId === part.toolCallId,
+      );
+      const claim = await approvalClaim(ctx, args.threadId, approvalId);
+      const byClaimant = claim?.generationId === args.generationId;
+      if (at !== -1 && !byClaimant) continue;
+      row.content =
+        at === -1
+          ? [...row.content, part]
+          : row.content.map((p, i) => (i === at ? part : p));
+      row.fileIds = [...new Set([...row.fileIds, ...(fileIds ?? [])])];
+      row.changed = true;
+    }
+    const updated: SavedMessage[] = [];
+    for (const { doc, content, fileIds, changed } of rows.values()) {
+      if (!changed) continue;
+      const message = { role: "tool" as const, content };
+      const text = extractText(message);
+      if (fileIds.length !== (doc.fileIds ?? []).length) {
+        await changeRefcount(ctx, doc.fileIds ?? [], fileIds);
+      }
+      const patch = {
+        text,
+        fileIds: fileIds.length ? fileIds : undefined,
+        ...leaveOutText(message, text),
+      };
+      await writeMessage(ctx, doc, patch);
+      updated.push({ kind: "update", doc: { ...doc, ...patch } });
+    }
+    await reportSavedMessages(ctx, args.onSaveMessages, updated);
+    return null;
+  },
+});
+
 async function* recentMessages(
   ctx: QueryCtx,
   threadId: Id<"threads">,
@@ -1388,7 +1554,7 @@ export const cloneMessageBatch = internalMutation({
           // parentMessageId would point into the source thread. Nothing
           // reads it yet, and remapping needs the parent copied first, which
           // descending batches do not guarantee, so the copy carries none.
-          await ctx.db.insert("messages", {
+          const copyId = await ctx.db.insert("messages", {
             ...omit(m, [
               "_id",
               "_creationTime",
@@ -1408,6 +1574,7 @@ export const cloneMessageBatch = internalMutation({
             threadId: args.targetThreadId,
             order: orderOffset + m.order,
           });
+          await copyApprovalClaims(ctx, m, copyId, args.targetThreadId);
         }),
     );
     return {
@@ -1417,6 +1584,30 @@ export const cloneMessageBatch = internalMutation({
     };
   },
 });
+
+/**
+ * A copied decision row's claims, so a continuation in the copy does not run
+ * a call the source's generation claimed.
+ */
+async function copyApprovalClaims(
+  ctx: MutationCtx,
+  source: Doc<"messages">,
+  copyId: Id<"messages">,
+  targetThreadId: Id<"threads">,
+) {
+  if (source.message?.role !== "tool") return;
+  for (const part of source.message.content) {
+    if (part.type !== "tool-approval-response") continue;
+    const claim = await approvalClaim(ctx, source.threadId, part.approvalId);
+    if (claim?.messageId !== source._id) continue;
+    if (await approvalClaim(ctx, targetThreadId, part.approvalId)) continue;
+    await ctx.db.insert("approvalClaims", {
+      ...pick(claim, ["approvalId", "generationId"]),
+      threadId: targetThreadId,
+      messageId: copyId,
+    });
+  }
+}
 
 export const cloneThread = action({
   args: {

@@ -1700,6 +1700,267 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         },
         Name
       >;
+      answerApprovals: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          generationId: string;
+          onSaveMessages?: string;
+          results: Array<{
+            approvalId: string;
+            fileIds?: Array<string>;
+            messageId: string;
+            part: {
+              args?: any;
+              experimental_content?: Array<
+                | { text: string; type: "text" }
+                | { data: string; mimeType?: string; type: "image" }
+              >;
+              isError?: boolean;
+              output?:
+                | {
+                    providerOptions?: Record<string, Record<string, any>>;
+                    type: "text";
+                    value: string;
+                  }
+                | {
+                    providerOptions?: Record<string, Record<string, any>>;
+                    type: "json";
+                    value: any;
+                  }
+                | {
+                    providerOptions?: Record<string, Record<string, any>>;
+                    type: "error-text";
+                    value: string;
+                  }
+                | {
+                    providerOptions?: Record<string, Record<string, any>>;
+                    type: "error-json";
+                    value: any;
+                  }
+                | {
+                    providerOptions?: Record<string, Record<string, any>>;
+                    reason?: string;
+                    type: "execution-denied";
+                  }
+                | {
+                    type: "content";
+                    value: Array<
+                      | {
+                          providerOptions?: Record<string, Record<string, any>>;
+                          text: string;
+                          type: "text";
+                        }
+                      | {
+                          data:
+                            | { type: "url"; url: string }
+                            | {
+                                reference: Record<string, string>;
+                                type: "reference";
+                              }
+                            | { data: string | ArrayBuffer; type: "data" }
+                            | { text: string; type: "text" };
+                          filename?: string;
+                          mediaType: string;
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "file";
+                        }
+                      | { data: string; mediaType: string; type: "media" }
+                      | {
+                          data: string;
+                          filename?: string;
+                          mediaType: string;
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "file-data";
+                        }
+                      | {
+                          mediaType?: string;
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "file-url";
+                          url: string;
+                        }
+                      | {
+                          fileId: string | Record<string, string>;
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "file-id";
+                        }
+                      | {
+                          providerOptions?: Record<string, Record<string, any>>;
+                          providerReference: Record<string, string>;
+                          type: "file-reference";
+                        }
+                      | {
+                          data: string;
+                          mediaType: string;
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "image-data";
+                        }
+                      | {
+                          providerOptions?: Record<string, Record<string, any>>;
+                          providerReference: Record<string, string>;
+                          type: "image-file-reference";
+                        }
+                      | {
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "image-url";
+                          url: string;
+                        }
+                      | {
+                          fileId: string | Record<string, string>;
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "image-file-id";
+                        }
+                      | {
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "custom";
+                        }
+                    >;
+                  };
+              providerExecuted?: boolean;
+              providerMetadata?: Record<string, Record<string, any>>;
+              providerOptions?: Record<string, Record<string, any>>;
+              result?: any;
+              toolCallId: string;
+              toolName: string;
+              type: "tool-result";
+            };
+          }>;
+          threadId: string;
+        },
+        null,
+        Name
+      >;
+      claimApproval: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          approvalId: string;
+          generationId: string;
+          messageId: string;
+          threadId: string;
+          toolCallId: string;
+        },
+        | { kind: "run" }
+        | {
+            kind: "result";
+            part: {
+              args?: any;
+              experimental_content?: Array<
+                | { text: string; type: "text" }
+                | { data: string; mimeType?: string; type: "image" }
+              >;
+              isError?: boolean;
+              output?:
+                | {
+                    providerOptions?: Record<string, Record<string, any>>;
+                    type: "text";
+                    value: string;
+                  }
+                | {
+                    providerOptions?: Record<string, Record<string, any>>;
+                    type: "json";
+                    value: any;
+                  }
+                | {
+                    providerOptions?: Record<string, Record<string, any>>;
+                    type: "error-text";
+                    value: string;
+                  }
+                | {
+                    providerOptions?: Record<string, Record<string, any>>;
+                    type: "error-json";
+                    value: any;
+                  }
+                | {
+                    providerOptions?: Record<string, Record<string, any>>;
+                    reason?: string;
+                    type: "execution-denied";
+                  }
+                | {
+                    type: "content";
+                    value: Array<
+                      | {
+                          providerOptions?: Record<string, Record<string, any>>;
+                          text: string;
+                          type: "text";
+                        }
+                      | {
+                          data:
+                            | { type: "url"; url: string }
+                            | {
+                                reference: Record<string, string>;
+                                type: "reference";
+                              }
+                            | { data: string | ArrayBuffer; type: "data" }
+                            | { text: string; type: "text" };
+                          filename?: string;
+                          mediaType: string;
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "file";
+                        }
+                      | { data: string; mediaType: string; type: "media" }
+                      | {
+                          data: string;
+                          filename?: string;
+                          mediaType: string;
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "file-data";
+                        }
+                      | {
+                          mediaType?: string;
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "file-url";
+                          url: string;
+                        }
+                      | {
+                          fileId: string | Record<string, string>;
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "file-id";
+                        }
+                      | {
+                          providerOptions?: Record<string, Record<string, any>>;
+                          providerReference: Record<string, string>;
+                          type: "file-reference";
+                        }
+                      | {
+                          data: string;
+                          mediaType: string;
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "image-data";
+                        }
+                      | {
+                          providerOptions?: Record<string, Record<string, any>>;
+                          providerReference: Record<string, string>;
+                          type: "image-file-reference";
+                        }
+                      | {
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "image-url";
+                          url: string;
+                        }
+                      | {
+                          fileId: string | Record<string, string>;
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "image-file-id";
+                        }
+                      | {
+                          providerOptions?: Record<string, Record<string, any>>;
+                          type: "custom";
+                        }
+                    >;
+                  };
+              providerExecuted?: boolean;
+              providerMetadata?: Record<string, Record<string, any>>;
+              providerOptions?: Record<string, Record<string, any>>;
+              result?: any;
+              toolCallId: string;
+              toolName: string;
+              type: "tool-result";
+            };
+          }
+        | { kind: "refused" },
+        Name
+      >;
       cloneThread: FunctionReference<
         "action",
         "internal",
