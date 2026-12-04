@@ -835,9 +835,15 @@ export async function startTurnGeneration<
       : undefined;
   const wrapped = wrapTools(toolCtx, generation, args.tools);
   const current = (claims ? claims.tools(wrapped) : wrapped) ?? {};
-  const replayOnly = plan
-    ? replayOnlyTools(toolCtx, generation, plan, current)
-    : {};
+  const { tools: replayOnly, open: openReplays } = plan
+    ? await replayOnlyTools(
+        toolCtx,
+        generation,
+        plan,
+        current,
+        resume?.steps?.[0]?.step,
+      )
+    : { tools: {}, open: new Set<string>() };
   // A replayed step's calls to these names go to the replay-only tools; a
   // live step's go to the current tool of the name, if there is one.
   const shadowed = Object.keys(replayOnly).filter((name) =>
@@ -911,9 +917,10 @@ export async function startTurnGeneration<
     // The AI SDK has no per-step tools: it reads this step's after
     // prepareStep, from the call's own tool set.
     for (const name of shadowed) {
-      (tools as ToolSet)[name] = generation.replaying
-        ? replayOnly[name]
-        : current[name];
+      (tools as ToolSet)[name] =
+        generation.replaying || (plan?.steps[at] && openReplays.has(name))
+          ? replayOnly[name]
+          : current[name];
     }
     const chosen = await chosenPrepareStep?.(step as never);
     // A plain step the app's prepareStep chose no model for keeps the AI SDK

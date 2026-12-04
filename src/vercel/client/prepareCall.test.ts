@@ -243,35 +243,45 @@ test("a retry whose tool lost its execute replays that tool's saved calls", asyn
   expect(prompts).toHaveLength(3);
 });
 
-test("a retry whose prepareCall dropped a mutation tool gets its cut-off step's recorded result", async () => {
-  firstTools = { place };
-  cutAfterPlace = true;
-  steps = [
-    [
-      { type: "stream-start", warnings: [] },
-      {
-        type: "tool-call",
-        toolCallId: "order",
-        toolName: "place",
-        input: JSON.stringify({ item: "tea" }),
-      },
-      finish("tool-calls"),
-    ],
-    [
-      { type: "stream-start", warnings: [] },
-      { type: "text-start", id: "t" },
-      { type: "text-delta", id: "t", delta: "Ordered." },
-      { type: "text-end", id: "t" },
-      finish("stop"),
-    ],
-  ];
-  expect(await answer("research")).toMatchObject({
-    status: "success",
-    text: "Ordered.",
-  });
-  expect(orders).toHaveLength(1);
-  expect(resultsOf(prompts[1]).order).toEqual({
-    type: "text",
-    value: "placed tea",
-  });
-});
+test.each([
+  ["dropped a mutation tool", {}],
+  [
+    "kept a mutation tool without its execute",
+    { place: tool({ inputSchema: z.object({ item: z.string() }) }) },
+  ],
+])(
+  "a retry whose prepareCall %s gets its cut-off step's recorded result",
+  async (_, tools) => {
+    firstTools = { place };
+    retryTools = tools;
+    cutAfterPlace = true;
+    steps = [
+      [
+        { type: "stream-start", warnings: [] },
+        {
+          type: "tool-call",
+          toolCallId: "order",
+          toolName: "place",
+          input: JSON.stringify({ item: "tea" }),
+        },
+        finish("tool-calls"),
+      ],
+      [
+        { type: "stream-start", warnings: [] },
+        { type: "text-start", id: "t" },
+        { type: "text-delta", id: "t", delta: "Ordered." },
+        { type: "text-end", id: "t" },
+        finish("stop"),
+      ],
+    ];
+    expect(await answer("research")).toMatchObject({
+      status: "success",
+      text: "Ordered.",
+    });
+    expect(orders).toHaveLength(1);
+    expect(resultsOf(prompts[1]).order).toEqual({
+      type: "text",
+      value: "placed tea",
+    });
+  },
+);

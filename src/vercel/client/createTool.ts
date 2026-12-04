@@ -691,8 +691,9 @@ async function recordedOutput(
   ctx: ToolCtx,
   generation: GenerationState,
   toolCallId: string,
+  step = generation.step,
 ) {
-  const { component, threadId, turn, step } = generation;
+  const { component, threadId, turn } = generation;
   if (!turn || step === undefined) return null;
   return ctx.runQuery(component.generations.recordedOutput, {
     threadId,
@@ -706,10 +707,11 @@ async function recordedOutput(
 /**
  * Tools for the calls an earlier attempt made that this call's tools can't
  * replay: to a tool it lacks, or to one that lost its execute, for a call
- * with a saved result. Each gives the model what its call gave it, or what
- * the open step's mutation recorded, and never runs.
+ * with a saved result or, in the open step, a recorded one. Each gives the
+ * model what its call gave it, or what the open step's mutation recorded, and
+ * never runs. `open` names the ones the open step replays.
  */
-export function replayOnlyTools(
+export async function replayOnlyTools(
   ctx: ToolCtx,
   generation: GenerationState,
   plan: {
@@ -717,23 +719,37 @@ export function replayOnlyTools(
     known: Map<string, unknown>[];
   },
   tools: ToolSet,
-): ToolSet {
+  openStep: number | undefined,
+): Promise<{ tools: ToolSet; open: Set<string> }> {
   const names = new Set<string>();
-  plan.steps.forEach(({ content }, at) => {
+  const open = new Set<string>();
+  const recorded = new Map<string, { output: unknown }>();
+  for (const [at, { content }] of plan.steps.entries()) {
+    const saved = plan.known[at];
     for (const part of content) {
       if (part.type !== "tool-call" || part.providerExecuted) continue;
       const current = Object.hasOwn(tools, part.toolName)
         ? tools[part.toolName]
         : undefined;
-      if (
-        !current ||
-        (!current.execute && plan.known[at]?.has(part.toolCallId))
-      ) {
+      if (current?.execute) continue;
+      if (saved) {
+        if (!current || saved.has(part.toolCallId)) names.add(part.toolName);
+        continue;
+      }
+      const output = await recordedOutput(
+        ctx,
+        generation,
+        part.toolCallId,
+        openStep,
+      );
+      if (output) recorded.set(part.toolCallId, output);
+      if (!current || output) {
         names.add(part.toolName);
+        open.add(part.toolName);
       }
     }
-  });
-  return Object.fromEntries(
+  }
+  const replayOnly = Object.fromEntries(
     [...names].map((name) => [
       name,
       tool({
@@ -742,6 +758,7 @@ export function replayOnlyTools(
           generation.ran.add(toolCallId);
           const known =
             replayed(generation, toolCallId) ??
+            recorded.get(toolCallId) ??
             (await recordedOutput(ctx, generation, toolCallId));
           if (!known) {
             throw new Error(`The tool ${name} is no longer available`);
@@ -757,6 +774,7 @@ export function replayOnlyTools(
       }),
     ]),
   );
+  return { tools: replayOnly, open };
 }
 
 type ToolApproval = (...args: any[]) => unknown;
