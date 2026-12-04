@@ -735,6 +735,10 @@ async function saveOnce(
   if (args.messages.length === 0) {
     throw new Error("An idempotencyKey needs messages to save");
   }
+  // A repeat would return the reused reply without the resume it came with.
+  if (args.reuseReply !== undefined) {
+    throw new Error("An idempotencyKey cannot be sent with reuseReply");
+  }
   const { threadId } = args;
   const { userId, earlier, messages } = await savedWithKey(
     ctx,

@@ -275,3 +275,17 @@ test("a repeated keyed fill returns the row it filled", async () => {
     ),
   ).rejects.toThrow("This idempotencyKey filled another pending message");
 });
+
+test("a key with reuseReply is refused", async () => {
+  const s = await setup();
+  await expect(
+    s.t.mutation((ctx) =>
+      ctx.runMutation(component.messages.addMessages, {
+        threadId: s.threadId,
+        messages: [{ message: { role: "user", content: "Hello" } }],
+        idempotencyKey: "evt1",
+        reuseReply: "reply1",
+      }),
+    ),
+  ).rejects.toThrow("An idempotencyKey cannot be sent with reuseReply");
+});
