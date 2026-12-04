@@ -45,7 +45,7 @@ import { omit, pick } from "convex-helpers";
 import {
   decodeToolJsonFields,
   encodeToolJsonFields,
-  loadApprovalInput,
+  loadInputSchemaInput,
   messageProviderMetadata,
 } from "../streaming/toolJson.js";
 import {
@@ -529,7 +529,7 @@ function createAssistantUIMessage<
         if (part.type === "tool-approval-request") {
           approvalParts.push({
             ...part,
-            ...loadApprovalInput(part.providerOptions),
+            ...loadInputSchemaInput(part.providerOptions),
           });
         } else if (part.type === "tool-approval-response") {
           approvalParts.push(part);

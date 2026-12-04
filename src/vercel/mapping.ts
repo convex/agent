@@ -22,6 +22,7 @@ import {
   type JSONValue,
   type TextStreamPart,
   type UIMessageChunk,
+  isDeepEqualData,
   toUIMessageChunk,
 } from "ai";
 import {
@@ -53,8 +54,8 @@ import { materializeCanonicalToolResultContentFiles } from "./fileMaterializatio
 import type { Infer } from "convex/values";
 import {
   decodeToolJsonFields,
-  loadApprovalInput,
-  storeApprovalInput,
+  loadInputSchemaInput,
+  storeInputSchemaInput,
 } from "../streaming/toolJson.js";
 import {
   callDetails,
@@ -367,6 +368,8 @@ export type StepToolDetails = {
   tools?: ToolSet;
   /** Saved calls the step answers, such as the ones an approval continues. */
   savedCalls?: Map<string, ToolDetails>;
+  /** Each call's input as the AI SDK accepted it, which a replay returns. */
+  modelInputs?: Map<string, { toolName: string; input: unknown }>;
 };
 
 /**
@@ -379,7 +382,7 @@ export type StepToolDetails = {
 function withStepToolDetails<TOOLS extends ToolSet>(
   step: StepResult<TOOLS>,
   messages: ModelMessage[],
-  { tools, savedCalls }: StepToolDetails = {},
+  { tools, savedCalls, modelInputs }: StepToolDetails = {},
 ): ModelMessage[] {
   const calls = new Map<string, { toolName: string } & ToolDetails>();
   for (const part of step.content) {
@@ -402,9 +405,21 @@ function withStepToolDetails<TOOLS extends ToolSet>(
       content: message.content.map((part) => {
         if (part.type === "tool-call") {
           const { toolName, ...call } = calls.get(part.toolCallId) ?? {};
+          const model = modelInputs?.get(part.toolCallId);
+          const kept =
+            model?.toolName === part.toolName &&
+            !isDeepEqualData(model.input, part.input)
+              ? {
+                  ...part,
+                  providerOptions: storeInputSchemaInput(
+                    model.input,
+                    part.providerOptions,
+                  ),
+                }
+              : part;
           return toolName === part.toolName
-            ? withToolDetails(part, call)
-            : part;
+            ? withToolDetails(kept, call)
+            : kept;
         }
         if (part.type === "tool-result") {
           const call =
@@ -890,12 +905,20 @@ export function toModelMessageContent(
         case "tool-call": {
           // Handle legacy data where only args field exists
           const input = part.input ?? (part as any)?.args ?? {};
+          const { providerOptions, ...call } = decodeToolJsonFields(
+            { input, ...metadata },
+            ["input"],
+          );
+          // The model's own input is only for a replay of its step.
+          const { inputSchemaInput: _, ...options } =
+            loadInputSchemaInput(providerOptions);
           return {
             type: part.type,
             toolCallId: part.toolCallId,
             toolName: part.toolName,
             providerExecuted: part.providerExecuted,
-            ...decodeToolJsonFields({ input, ...metadata }, ["input"]),
+            ...call,
+            ...options,
           } satisfies ToolCallPart;
         }
         case "tool-result": {
@@ -944,7 +967,7 @@ export function toModelMessageContent(
                   inputSchemaInput: part.inputSchemaInput,
                   providerOptions: metadata.providerOptions,
                 }
-              : loadApprovalInput(metadata.providerOptions);
+              : loadInputSchemaInput(metadata.providerOptions);
           return {
             type: part.type,
             approvalId: part.approvalId,
@@ -1000,7 +1023,7 @@ function serializeApprovalRequest(
     providerMetadata?: ProviderMetadata;
   },
 ): Infer<typeof vToolApprovalRequest> {
-  const providerOptions = storeApprovalInput(
+  const providerOptions = storeInputSchemaInput(
     "inputSchemaInput" in part ? part.inputSchemaInput : undefined,
     metadata.providerOptions,
   );

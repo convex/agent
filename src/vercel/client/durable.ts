@@ -4,6 +4,7 @@ import type {
   LanguageModelV4File,
   LanguageModelV4FinishReason,
   LanguageModelV4StreamPart,
+  LanguageModelV4ToolCall,
   LanguageModelV4ToolResult,
   LanguageModelV4Usage,
   SharedV4ProviderMetadata,
@@ -15,11 +16,17 @@ import {
   isAbortError,
   type ToolResultOutput,
 } from "@ai-sdk/provider-utils";
-import type { LanguageModel, ModelMessage } from "ai";
+import type {
+  LanguageModel,
+  ModelMessage,
+  ToolCallRepairFunction,
+  ToolSet,
+} from "ai";
 import { RetryError } from "ai";
 import { resolveLanguageModel } from "ai/internal";
 import { ConvexError } from "convex/values";
 import type { MessageDoc, Usage } from "../../validators.js";
+import { loadInputSchemaInput } from "../../streaming/toolJson.js";
 import { docsToModelMessages } from "../mapping.js";
 import type { ActionCtx, AgentComponent } from "./types.js";
 import { errorToString } from "./utils.js";
@@ -134,6 +141,10 @@ export type GenerationState = {
   step?: number;
   /** The content the model has produced in the current step so far. */
   content: LanguageModelV4Content[];
+  /** The current step's repaired calls, by the model's call they repair. */
+  repairs: Map<string, LanguageModelV4ToolCall>;
+  /** The current step's calls the SDK ran: it runs only a call it accepted. */
+  ran: Set<string>;
   /** The current step started an `execute` tool, which a rerun runs again. */
   executed?: boolean;
   /**
@@ -202,8 +213,30 @@ function fileDataOf(data: unknown): LanguageModelV4File["data"] | undefined {
     : undefined;
 }
 
+/**
+ * Each call's input as the AI SDK accepted it, before its tool's schema ran,
+ * parsed as the AI SDK parses it.
+ */
+export function modelInputsOf(content: LanguageModelV4Content[]) {
+  const inputs = new Map<string, { toolName: string; input: unknown }>();
+  for (const part of content) {
+    if (part.type !== "tool-call") continue;
+    const text = part.input.trim();
+    try {
+      const input = text === "" ? {} : JSON.parse(text);
+      inputs.set(part.toolCallId, { toolName: part.toolName, input });
+    } catch {
+      // The AI SDK keeps input that isn't JSON as the model sent it.
+    }
+  }
+  return inputs;
+}
+
 /** A saved step's model output, as the model returned it. */
-function contentOf(messages: ModelMessage[]): LanguageModelV4Content[] {
+function contentOf(
+  messages: ModelMessage[],
+  modelInputs: Map<string, unknown>,
+): LanguageModelV4Content[] {
   return messages.flatMap((m): LanguageModelV4Content[] => {
     if (m.role !== "assistant") return [];
     if (typeof m.content === "string") {
@@ -230,7 +263,11 @@ function contentOf(messages: ModelMessage[]): LanguageModelV4Content[] {
             type: "tool-call",
             toolCallId: p.toolCallId,
             toolName: p.toolName,
-            input: JSON.stringify(p.input ?? {}),
+            input: JSON.stringify(
+              modelInputs.has(p.toolCallId)
+                ? modelInputs.get(p.toolCallId)
+                : (p.input ?? {}),
+            ),
             providerExecuted: p.providerExecuted,
             ...meta,
           },
@@ -261,8 +298,19 @@ function contentOf(messages: ModelMessage[]): LanguageModelV4Content[] {
 
 /** A saved step, with the usage, finish and metadata its row kept. */
 function stepOf(docs: MessageDoc[]): Step {
+  const modelInputs = new Map<string, unknown>();
+  for (const doc of docs) {
+    if (!Array.isArray(doc.message?.content)) continue;
+    for (const part of doc.message.content) {
+      if (part.type !== "tool-call") continue;
+      const { inputSchemaInput } = loadInputSchemaInput(part.providerOptions);
+      if (inputSchemaInput !== undefined) {
+        modelInputs.set(part.toolCallId, inputSchemaInput);
+      }
+    }
+  }
   const content = [
-    ...contentOf(docsToModelMessages(docs)),
+    ...contentOf(docsToModelMessages(docs), modelInputs),
     ...docs.flatMap((d) =>
       (d.sources ?? []).map(
         ({ providerOptions: _, ...source }) =>
@@ -425,12 +473,16 @@ function recording(
   const wrapped = Object.create(model) as LanguageModelV4;
   wrapped.doGenerate = async (options) => {
     state.content = [];
+    state.repairs = new Map();
+    state.ran = new Set();
     const result = await model.doGenerate(options);
     state.content = result.content.filter(kept);
     return result;
   };
   wrapped.doStream = async (options) => {
     state.content = [];
+    state.repairs = new Map();
+    state.ran = new Set();
     const result = await model.doStream(options);
     const open = new Map<
       string,
@@ -480,6 +532,36 @@ function recording(
     };
   };
   return wrapped;
+}
+
+/** The app's repair, remembering each call it repairs. */
+export function recordingRepairs<TOOLS extends ToolSet>(
+  repair: ToolCallRepairFunction<TOOLS>,
+  state: GenerationState,
+): ToolCallRepairFunction<TOOLS> {
+  return async (options) => {
+    const repaired = await repair(options);
+    if (repaired) state.repairs.set(options.toolCall.toolCallId, repaired);
+    return repaired;
+  };
+}
+
+/**
+ * The step's content with each repaired call the AI SDK accepted in place of
+ * the model's: a replay returns that call, and never repairs it again. A
+ * repair the SDK refused leaves the model's call, as its invalid call kept it.
+ */
+export function acceptedContent(
+  state: GenerationState,
+  accepted: (toolCallId: string) => boolean,
+): LanguageModelV4Content[] {
+  return state.content.map((part) => {
+    const repaired =
+      part.type === "tool-call"
+        ? state.repairs.get(part.toolCallId)
+        : undefined;
+    return repaired && accepted(repaired.toolCallId) ? repaired : part;
+  });
 }
 
 /**

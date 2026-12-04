@@ -18,7 +18,9 @@ import {
   streamText,
   tool,
   type Tool,
+  type ToolCallRepairFunction,
   type ToolExecutionOptions,
+  type ToolSet,
 } from "ai";
 import { z } from "zod/v4";
 import componentTest from "../../test.js";
@@ -189,6 +191,10 @@ function around<T extends Tool>(
 }
 // Holds the next approved place before it runs, while a test races it.
 let holding: { began: () => void; opened: Promise<void> } | undefined;
+// A schema whose output its own input check refuses.
+const named = z
+  .object({ name: z.string() })
+  .transform(({ name }) => ({ item: name }));
 const tools = {
   soldOut: createTool({
     inputSchema: z.object({ item: z.string() }),
@@ -204,6 +210,11 @@ const tools = {
       ran.push("lookup");
       return "found";
     },
+  }),
+  placeNamed: createTool({ inputSchema: named, mutation: placeRef }),
+  lookupNamed: createTool({
+    inputSchema: named,
+    execute: async (_ctx, { item }) => `found ${item}`,
   }),
   boom: createTool({
     inputSchema: z.object({}),
@@ -859,6 +870,211 @@ test("a replayed step sends the next real step what the model returned: a reason
     warnings: [{ type: "other", message: "Slow." }],
   });
 });
+test.each(["lookupNamed", "placeNamed"])(
+  "a replayed %s call whose schema transforms its input sends the next real step the prompt the live run sent",
+  async (tool) => {
+    const prompts: unknown[] = [];
+    const next = (then: Step) =>
+      mockModel({
+        doStream: async (options) => {
+          prompts.push(options.prompt);
+          return scripted(then).doStream(options);
+        },
+      }) as MockModel;
+    job.push(async (ctx, ids) => {
+      const first = scripted(
+        toolStep([{ id: "c1", tool, input: { name: "book" } }]),
+      );
+      const second = next(new Error("socket hang up"));
+      let call = 0;
+      const model = mockModel({
+        doStream: (options) =>
+          (call++ === 0 ? first : second).doStream(options),
+      }) as MockModel;
+      await text(ctx, ids, model).catch(() => {});
+      throw new Error("crashed");
+    });
+    job.push(async (ctx, ids) => {
+      await text(ctx, ids, next("Done."));
+    });
+    const s = await sent(custom);
+    await s.drain();
+    await s.retry();
+    await s.drain();
+    expect(prompts[1]).toEqual(prompts[0]);
+  },
+);
+test.each([
+  ["place", { item: "book" }],
+  ["placeNamed", { name: "book" }],
+])(
+  "a replayed %s call its repair fixed replays as repaired, without repairing it again",
+  async (tool, repairedInput) => {
+    const prompts: unknown[] = [];
+    let repairs = 0;
+    const repairToolCall: ToolCallRepairFunction<ToolSet> = async ({
+      toolCall,
+    }) => {
+      if (repairs++) throw new Error("repaired again");
+      return { ...toolCall, input: JSON.stringify(repairedInput) };
+    };
+    const next = (then: Step) =>
+      mockModel({
+        doStream: async (options) => {
+          prompts.push(options.prompt);
+          return scripted(then).doStream(options);
+        },
+      }) as MockModel;
+    const run = async (ctx: ActionCtx, ids: Partial<Ids>, model: MockModel) =>
+      (
+        await chat.streamText(
+          ctx,
+          { threadId: ids.threadId },
+          { ...turnOf(ids), model, repairToolCall },
+          deltas,
+        )
+      ).consumeStream();
+    job.push(async (ctx, ids) => {
+      const first = scripted(
+        toolStep([{ id: "c1", tool, input: { title: "book" } }]),
+      );
+      const second = next(new Error("socket hang up"));
+      let call = 0;
+      const model = mockModel({
+        doStream: (options) =>
+          (call++ === 0 ? first : second).doStream(options),
+      }) as MockModel;
+      await run(ctx, ids, model).catch(() => {});
+      throw new Error("crashed");
+    });
+    job.push(async (ctx, ids) => {
+      await run(ctx, ids, next("Done."));
+    });
+    const s = await sent(custom);
+    await s.drain();
+    await s.retry();
+    await s.drain();
+    expect(repairs).toBe(1);
+    expect(prompts[1]).toEqual(prompts[0]);
+  },
+);
+test("a replayed call its repair left invalid sends the next real step the prompt the live run sent", async () => {
+  const prompts: unknown[] = [];
+  const repairToolCall: ToolCallRepairFunction<ToolSet> = async ({
+    toolCall,
+  }) => ({ ...toolCall, input: JSON.stringify({ title: "still" }) });
+  const next = (then: Step) =>
+    mockModel({
+      doStream: async (options) => {
+        prompts.push(options.prompt);
+        return scripted(then).doStream(options);
+      },
+    }) as MockModel;
+  const run = async (ctx: ActionCtx, ids: Partial<Ids>, model: MockModel) =>
+    (
+      await chat.streamText(
+        ctx,
+        { threadId: ids.threadId },
+        { ...turnOf(ids), model, repairToolCall },
+        deltas,
+      )
+    ).consumeStream();
+  job.push(async (ctx, ids) => {
+    const first = scripted(
+      toolStep([{ id: "c1", tool: "place", input: { title: "book" } }]),
+    );
+    const second = next(new Error("socket hang up"));
+    let call = 0;
+    const model = mockModel({
+      doStream: (options) => (call++ === 0 ? first : second).doStream(options),
+    }) as MockModel;
+    await run(ctx, ids, model).catch(() => {});
+    throw new Error("crashed");
+  });
+  job.push(async (ctx, ids) => {
+    await run(ctx, ids, next("Done."));
+  });
+  const s = await sent(custom);
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  expect(prompts[1]).toEqual(prompts[0]);
+});
+test("a crashed step's two repaired mutation calls both replay as repaired, without repairing either again", async () => {
+  const crashed = gate();
+  let crashAfter: string | undefined;
+  const repaired: string[] = [];
+  const repairToolCall: ToolCallRepairFunction<ToolSet> = async ({
+    toolCall,
+  }) => {
+    repaired.push(toolCall.toolCallId);
+    const { title } = JSON.parse(toolCall.input) as { title: string };
+    return { ...toolCall, input: JSON.stringify({ item: title }) };
+  };
+  const tools = {
+    hold: around(
+      createTool({
+        inputSchema: z.object({ item: z.string() }),
+        mutation: placeRef,
+      }),
+      async (call, { item }) => {
+        const out = await call();
+        if (item === crashAfter) {
+          crashAfter = undefined;
+          crashed.open();
+          await forever;
+        }
+        return out;
+      },
+    ),
+  };
+  const prompts: unknown[] = [];
+  const run = async (
+    ctx: ActionCtx,
+    ids: Ids,
+    contentSteps: LanguageModelV4Content[][],
+  ) => {
+    const model = mockModel({ contentSteps });
+    const doStream = model.doStream.bind(model);
+    model.doStream = (o) => (prompts.push(o.prompt), doStream(o));
+    const r = await chat.streamText(
+      ctx,
+      { threadId: ids.threadId },
+      { ...turnOf(ids), model, tools, repairToolCall },
+      deltas,
+    );
+    await r.consumeStream();
+  };
+  const step0: LanguageModelV4Content[] = ["h1", "h2"].map((id) => ({
+    type: "tool-call",
+    toolCallId: id,
+    toolName: "hold",
+    input: JSON.stringify({ title: id }),
+  }));
+  const done: LanguageModelV4Content[] = [{ type: "text", text: "Done." }];
+  job.push((ctx, ids) => run(ctx, ids, [step0, done]));
+  const live = await sent(custom);
+  await live.drain();
+  const asLive = prompts.at(-1);
+  crashAfter = "h2";
+  job.push(async (ctx, ids) => {
+    void run(ctx, ids, [step0]).catch(() => {});
+    await crashed.opened;
+    throw new Error("job died mid-tool");
+  });
+  job.push((ctx, ids) => run(ctx, ids, [done]));
+  const s = await sent(custom);
+  await s.drain();
+  repaired.length = 0;
+  await s.retry();
+  await s.drain();
+  expect({
+    orders: (await s.orders()).map((o) => o.item),
+    repaired,
+    prompt: prompts.at(-1),
+  }).toEqual({ orders: ["h1", "h2"], repaired: [], prompt: asLive });
+});
+
 test("a replayed mutation tool's ConvexError reaches the next real step as the live run's model got it", async () => {
   const prompts: unknown[] = [];
   const recording = (then: Step) =>

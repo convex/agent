@@ -185,11 +185,12 @@ export function decodeToolJsonFields<T extends object>(
 }
 
 /**
- * A stored approval request keeps the AI SDK's `inputSchemaInput`, the call's
- * input before its schema ran, as JSON text in its providerOptions: every
- * version's schema accepts it there, and text always fits Convex.
+ * A stored approval request, and a turn's tool call whose schema changed its
+ * input, keep the AI SDK's `inputSchemaInput`, the call's input before its
+ * schema ran, as JSON text in its providerOptions: every version's schema
+ * accepts it there, and text always fits Convex.
  */
-export function storeApprovalInput(
+export function storeInputSchemaInput(
   inputSchemaInput: unknown,
   providerOptions?: ProviderOptions,
 ): ProviderOptions | undefined {
@@ -203,9 +204,9 @@ export function storeApprovalInput(
   };
 }
 
-export function loadApprovalInput(
-  providerOptions: ProviderOptions | undefined,
-): { inputSchemaInput?: unknown; providerOptions?: ProviderOptions } {
+export function loadInputSchemaInput<O extends ProviderOptions>(
+  providerOptions: O | undefined,
+): { inputSchemaInput?: unknown; providerOptions?: O } {
   const text = providerOptions?.[NAMESPACE]?.inputSchemaInput;
   if (typeof text !== "string") {
     return providerOptions ? { providerOptions } : {};
@@ -213,7 +214,7 @@ export function loadApprovalInput(
   const { [NAMESPACE]: _, ...rest } = providerOptions!;
   return {
     inputSchemaInput: JSON.parse(text),
-    ...(Object.keys(rest).length ? { providerOptions: rest } : {}),
+    ...(Object.keys(rest).length ? { providerOptions: rest as O } : {}),
   };
 }
 
