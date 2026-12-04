@@ -1792,8 +1792,8 @@ export async function approvalClaim(
 /**
  * A mutation tool's call claimed under its request's step passes to a retry
  * that runs it as a mutation tool too: its run is recorded under that key.
- * Any other claim stays its claimant's. A claim with no tool, which
- * 0.7.12-beta.0 wrote, passes as a mutation claim, as beta.0's did.
+ * Any other claim stays its claimant's. No tool means a mutation tool, as in
+ * 0.7.12-beta.0: on a claim it wrote, and on an answer its client sends.
  */
 function passesToRetry(
   claim: Doc<"approvalClaims">,
@@ -1801,7 +1801,7 @@ function passesToRetry(
 ) {
   return (
     (claim.tool ?? "mutation") === "mutation" &&
-    tool === "mutation" &&
+    (tool ?? "mutation") === "mutation" &&
     claim.key !== undefined
   );
 }
