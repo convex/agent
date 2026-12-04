@@ -754,3 +754,25 @@ test("an approved charge's key is its approval's, in a plain continuation too", 
   });
   expect(charges).toEqual([[`${s.threadId}:${approvalId}`, 9]]);
 });
+
+test("a charge's key never answers a mutation call whose id ends like it", async () => {
+  const s = await sent();
+  steps.push(
+    [
+      { type: "stream-start", warnings: [] },
+      call("charge", { amount: 1 }, "a")[1],
+      call("place", { item: "book" }, "a:key")[1],
+      {
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "" },
+        usage,
+      },
+    ],
+    answer("Done."),
+  );
+  await s.drain();
+  expect({
+    charges: charges.length,
+    orders: (await s.orders()).length,
+  }).toEqual({ charges: 1, orders: 1 });
+});

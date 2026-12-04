@@ -1239,8 +1239,9 @@ export const callKey = mutation({
     const turn = await runnerOf(ctx, args);
     if (turn?.openStep !== args.step) throw new Error(REFUSED);
     const callKey = `${stepKey(turn._id, args.step)}:${args.toolCallId}`;
-    // runMutation's record of a call is at callKey itself, so this key is free.
-    const key = `${callKey}:key`;
+    // runMutation's records are at keys that start with a turn's id, which has
+    // no ":", so no call id can make one of them equal this.
+    const key = `key:${callKey}`;
     const record = await ctx.db
       .query("records")
       .withIndex("key", (q) => q.eq("key", key))
