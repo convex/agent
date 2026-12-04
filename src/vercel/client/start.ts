@@ -546,10 +546,10 @@ export async function startTurnGeneration<
   // The turn's step of each step of the generation's one AI SDK call, by its
   // stepNumber: the saved steps begin listed, replaying, then its open step,
   // then each the component opens with the save before it, in order.
-  const turn = resume && {
-    handle: resume.generationId,
-    generation: resume.generation,
-  };
+  const turn =
+    resume && turnHandle !== undefined
+      ? { handle: resume.generationId, generation: resume.generation }
+      : undefined;
   const [first] = resume?.steps ?? [];
   const queue = [
     ...(resume?.replay ?? []).map(({ step }) => ({ step, replayed: true })),
@@ -735,7 +735,7 @@ export async function startTurnGeneration<
           threadId,
           generationId,
           initialMessages: context.messages,
-          turn: turnHandle === undefined ? undefined : turn,
+          turn,
           decisions,
           savedCalls,
           onSaveMessages,
@@ -796,7 +796,7 @@ export async function startTurnGeneration<
       await claims.answer(step);
     }
     if (unsaved) throw unsaved.error;
-    if (turn) {
+    if (resume) {
       steps[at] ??=
         queue.shift() ??
         (await ends(new Error("The turn ended or was retried")));
@@ -1039,8 +1039,8 @@ export async function startTurnGeneration<
     },
     fail: (reason, cause = reason) => settle({ error: reason, cause }),
     endStep: async (step, error) => {
-      if (turn && steps[step.stepNumber].replayed) {
-        restoreApprovalIds(step, resume!.replay);
+      if (resume && steps[step.stepNumber]?.replayed) {
+        restoreApprovalIds(step, resume.replay);
         return;
       }
       // A step that ends after the generation did is only reported.
@@ -1085,7 +1085,7 @@ export async function startTurnGeneration<
        */
       finishStreamId?: string,
     ) => {
-      if (resume?.done || (turn && entryOf(toSave)?.replayed)) return;
+      if (resume?.done || entryOf(toSave)?.replayed) return;
       // The approved calls' results a job's own prepareStep kept from answer
       // are saved with its step. A caller may save a plain step again, but
       // not those results, nor a turn's step.
