@@ -168,18 +168,42 @@ export function mergeUIMessages<M extends UIMessageLike & { id: string }>(
   messages: M[],
   streamMessages: M[],
 ): M[] {
+  const saved = messages.map(decodeUIMessageToolJson);
   const { rows, streams } = resolveStreams(
-    messages.map(decodeUIMessageToolJson),
-    streamMessages.map((m) => ({
-      id: m.id,
-      order: m.order,
-      stepOrder: m.stepOrder,
-      live: m.status === "streaming",
-      value: m,
-    })),
+    saved,
+    streamMessages
+      .filter((m) => m.status === "streaming" || !savedInto(saved, m))
+      .map((m) => ({
+        id: m.id,
+        order: m.order,
+        stepOrder: m.stepOrder,
+        live: m.status === "streaming",
+        value: m,
+      })),
   );
   // Messages may have been split by pagination. Re-combine them here.
   return combineUIMessages(
     sorted([...rows, ...streams]) as unknown as UIMessage[],
   ) as unknown as M[];
+}
+
+// A UIMessage holds its order's rows from its stepOrder up to the next
+// message's, with the status of the last of them: an ended stream that starts
+// inside a finalized assistant message had its rows saved into it.
+function savedInto(messages: UIMessageLike[], stream: UIMessageLike) {
+  let holder: UIMessageLike | undefined;
+  for (const m of messages) {
+    if (
+      m.order === stream.order &&
+      m.stepOrder <= stream.stepOrder &&
+      (!holder || m.stepOrder > holder.stepOrder)
+    ) {
+      holder = m;
+    }
+  }
+  return (
+    holder?.role === "assistant" &&
+    holder.status !== "pending" &&
+    holder.status !== "streaming"
+  );
 }
