@@ -227,7 +227,7 @@ async function endTurn(
   how: { stop?: boolean; hook?: string; running?: boolean } = {},
 ) {
   // Ended first: the rows it ends report to the outcome's hook.
-  await markEnded(ctx, turn, kind, reason, how.hook ?? turn.onSaveMessages);
+  await markEnded(ctx, turn, kind, reason, how.hook);
   // The job's own return needs no cancel. A queued job is no writer.
   const job = how.running ? null : await cancelQueued(ctx, turn.job.id);
   const stopsWriter = !!how.stop && job?.state.kind === "inProgress";
@@ -248,11 +248,11 @@ export async function markEnded(
   reason: string,
   onSaveMessages?: string,
 ) {
+  const hook = onSaveMessages ?? turn.onSaveMessages;
   await ctx.db.patch("turns", turn._id, {
     status: "ended",
-    outcome: { kind, reason, onSaveMessages },
+    outcome: { kind, reason, onSaveMessages: hook },
   });
-  const hook = onSaveMessages ?? turn.onSaveMessages;
   if (turn.status === "ended" || !hook) return;
   await ctx.scheduler.runAfter(
     0,

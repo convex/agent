@@ -50,7 +50,11 @@ const hookRef = (hook: "sender" | "writer") =>
   makeFunctionReference<"mutation">(`hooks:${hook}`);
 const heard = (hook: string) =>
   app.internalMutation({
-    args: { threadId: v.string(), messages: v.array(v.any()) },
+    args: {
+      threadId: v.string(),
+      messages: v.array(v.any()),
+      ended: v.optional(v.any()),
+    },
     handler: async (ctx, { messages }) => {
       await ctx.db.insert("heard", {
         hook,
@@ -2136,4 +2140,32 @@ test("a final failure stays its attempt's answer through a later generation of i
   });
   await s.drain();
   expect(await s.retry()).toBe(false);
+});
+
+test("a turn a call with no hook ended keeps the turn's hook: its writer's late save reports to it", async () => {
+  const s = await sent();
+  const gates = { began: gate(), deleted: gate() };
+  let late: string | undefined;
+  jobs.push(async (ctx, ids) => {
+    const { messages } = await begin(ctx, ids, streaming);
+    gates.began.open();
+    await gates.deleted.opened;
+    late = await refused(fill(ctx, ids, messages[0]._id, "Late tail."));
+    return "forget";
+  });
+  const running = s.drain();
+  await gates.began.opened;
+  // One batch of a deletion with no hook: the turn ends, its reply stays.
+  await s.t.mutation((ctx) =>
+    ctx.runMutation(agent.threads.deleteAllForThreadIdAsync, {
+      threadId: s.ids.threadId,
+      limit: 1,
+    }),
+  );
+  gates.deleted.open();
+  await running;
+  expect({ late, endings: await s.endings() }).toEqual({
+    late: "ran",
+    endings: ["sender"],
+  });
 });
