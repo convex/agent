@@ -167,10 +167,12 @@ export async function replaceAnswer(
     threadId: prompt.threadId,
   });
   if (turn && turn.status !== "ended") {
-    await ctx.db.patch(
-      "turns",
-      turn._id,
-      generations.ended("replaced", REPLACED, onSaveMessages),
+    await generations.markEnded(
+      ctx,
+      turn,
+      "replaced",
+      REPLACED,
+      onSaveMessages,
     );
     await cancelQueued(ctx, turn.job.id);
   }

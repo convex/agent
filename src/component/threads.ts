@@ -264,7 +264,12 @@ export async function deleteThreadStep(
   // step that is done read all of them. Streams share only its bytes: their
   // deltas page as a stream's own deletion does.
   const budget = deleteBudget(args.limit ?? 100);
-  const ended = await endTurnsOf(ctx, args.threadId, budget);
+  const ended = await endTurnsOf(
+    ctx,
+    args.threadId,
+    budget,
+    args.onSaveMessages,
+  );
   const messages = ended
     ? await deletePageForThreadIdHandler(ctx, args, budget)
     : { isDone: false, cursor: undefined };

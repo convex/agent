@@ -16,7 +16,7 @@ import { typedV } from "convex-helpers/validators";
 import vectorTables, { vVectorId } from "./vector/tables.js";
 
 // A turn generation's failure: a transient one runs the job again by itself, a
-// retryable one only by retryGeneration, and a final one is the turn's answer.
+// retryable one only by retryGeneration, and a final one ends the turn.
 export const vFailureKind = v.union(
   v.literal("transient"),
   v.literal("retryable"),
