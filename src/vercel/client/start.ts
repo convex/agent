@@ -355,10 +355,11 @@ export async function startTurnGeneration<
   };
   const turnHandle = (args as { [TURN]?: string })[TURN];
   // A turn's generation reads its context after its begin, which names the
-  // turn's prompt and the steps that replay.
+  // turn's prompt and the steps that replay. A generation at a prompt reads it
+  // after its save, which replaces the prompt's finished answer.
   let fetched =
-    turnHandle === undefined
-      ? await contextFor(args.promptMessageId)
+    turnHandle === undefined && !args.promptMessageId
+      ? await contextFor(undefined)
       : undefined;
 
   const model = args.model ?? opts.languageModel;
@@ -417,7 +418,19 @@ export async function startTurnGeneration<
       reemitted(resume.replay),
     );
   }
-  fetched ??= await contextFor(args.promptMessageId);
+  fetched ??= await contextFor(args.promptMessageId).catch(
+    async (error: unknown) => {
+      // The reply its save made fails with the read.
+      if (turnHandle === undefined && pendingMessage) {
+        await ctx.runMutation(component.messages.finalizeMessage, {
+          messageId: pendingMessage._id,
+          result: { status: "failed", error: errorToString(error) },
+          onSaveMessages,
+        });
+      }
+      throw error;
+    },
+  );
   const { savedCalls, decisions, ...context } = fetched;
   // The turn's step of each step of the generation's one AI SDK call, by its
   // stepNumber: the saved steps begin listed, replaying, then its open step,

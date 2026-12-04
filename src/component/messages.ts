@@ -176,27 +176,14 @@ export async function replaceAnswer(
     );
     await cancelQueued(ctx, turn.job.id);
   }
-  const rows = await orderedMessagesStream(ctx, {
-    threadId: prompt.threadId,
-    sortOrder: "asc",
-    startOrder: prompt.order,
-    startOrderBound: "eq",
-    afterStepOrder: prompt.stepOrder,
-  }).collect();
-  const gone = new Set<Id<"messages"> | undefined>();
+  const deleted = await answerRows(
+    ctx,
+    prompt,
+    (row) => row.parentMessageId !== prompt._id || row.turnId === answer,
+  );
   const owners = new Set<string | undefined>([answer]);
-  const deleted: Doc<"messages">[] = [];
-  // A row comes after the row it answers.
-  for (const row of rows) {
-    const parent = row.parentMessageId;
-    if (
-      !(gone.has(parent) || (parent === prompt._id && row.turnId === answer))
-    ) {
-      continue;
-    }
-    gone.add(row._id);
+  for (const row of deleted) {
     if (row.turnId) owners.add(row.turnId);
-    deleted.push(row);
     await deleteMessage(ctx, row);
   }
   for (const kind of ["streaming", "finished", "aborted"] as const) {
@@ -219,6 +206,78 @@ export async function replaceAnswer(
     ctx,
     onSaveMessages,
     deleted.map((doc) => ({ kind: "delete" as const, doc })),
+  );
+}
+
+/**
+ * A plain generation at a prompt replaces its finished answer, as the AI SDK's
+ * regenerate does: the rows no turn wrote answering the prompt, the rows
+ * answering those, and their ended streams are deleted. An unfinished answer,
+ * one ending in a tool result or an open tool call, is what the generation
+ * continues, so it stays.
+ */
+async function replaceFinishedAnswer(
+  ctx: MutationCtx,
+  prompt: Doc<"messages">,
+): Promise<SavedMessage[]> {
+  const answer = await answerRows(ctx, prompt, (row) => !row.turnId);
+  const last = answer.filter((row) => row.status === "success").at(-1);
+  if (!last || !finishesAnswer(last)) return [];
+  // Another generation's pending reply is failed by the restart instead.
+  const replaced = answer.filter((row) => row.status !== "pending");
+  for (const row of replaced) await deleteMessage(ctx, row);
+  for (const kind of ["finished", "aborted"] as const) {
+    const streams = await ctx.db
+      .query("streamingMessages")
+      .withIndex("threadId_state_order_stepOrder", (q) =>
+        q
+          .eq("threadId", prompt.threadId)
+          .eq("state.kind", kind)
+          .eq("order", prompt.order)
+          .gt("stepOrder", prompt.stepOrder),
+      )
+      .collect();
+    for (const stream of streams) {
+      if (!stream.turnId) await removeStream(ctx, stream);
+    }
+  }
+  return replaced.map((doc) => ({ kind: "delete" as const, doc }));
+}
+
+/** The rows `takes` accepts answering the prompt, and answering those. */
+async function answerRows(
+  ctx: MutationCtx,
+  prompt: Doc<"messages">,
+  takes: (row: Doc<"messages">) => boolean,
+) {
+  const rows = await orderedMessagesStream(ctx, {
+    threadId: prompt.threadId,
+    sortOrder: "asc",
+    startOrder: prompt.order,
+    startOrderBound: "eq",
+    afterStepOrder: prompt.stepOrder,
+  }).collect();
+  const answering = new Set<Id<"messages"> | undefined>([prompt._id]);
+  const answer: Doc<"messages">[] = [];
+  // A row comes after the row it answers.
+  for (const row of rows) {
+    if (!answering.has(row.parentMessageId) || !takes(row)) continue;
+    answering.add(row._id);
+    answer.push(row);
+  }
+  return answer;
+}
+
+function finishesAnswer(row: Doc<"messages">) {
+  const message = row.message;
+  if (message?.role !== "assistant") return false;
+  return (
+    typeof message.content === "string" ||
+    !message.content.some(
+      (part) =>
+        (part.type === "tool-call" && !part.providerExecuted) ||
+        part.type === "tool-approval-request",
+    )
   );
 }
 
@@ -671,6 +730,10 @@ export async function addMessagesHandler(
           )
           .order("desc")
           .take(100);
+    // A generation starting at the prompt, not an app's save at it.
+    if (promptMessage && !pendingMessageId && generationId !== undefined) {
+      saved.push(...(await replaceFinishedAnswer(ctx, promptMessage)));
+    }
     saved.push(
       ...(await restartPending(ctx, pendingMessages, pendingMessageId)),
     );

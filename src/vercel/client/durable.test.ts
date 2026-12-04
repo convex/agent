@@ -1367,6 +1367,29 @@ test("a later turn reads only the answer a regenerated prompt kept", async () =>
   });
 });
 
+test("a new turn at a prompt replaces the finished answer a plain generation saved there", async () => {
+  const s = await sent();
+  steps.push(answer("Mars."));
+  await s.drain();
+  await s.t.action(async (ctx) => {
+    await chat.generateText(
+      ctx,
+      { threadId: s.ids.threadId },
+      {
+        promptMessageId: s.ids.promptMessageId,
+        model: mockModel({ content: [{ type: "text", text: "Plain." }] }),
+      },
+    );
+  });
+  await s.regenerate();
+  steps.push(answer("Venus."));
+  await s.drain();
+  expect(await s.rows()).toEqual([
+    ["user", "success", "Go."],
+    ["assistant", "success", "Venus."],
+  ]);
+});
+
 test("regenerating while the old turn streams: its reply and stream leave at once, and its later save adds nothing", async () => {
   const s = await sent();
   const held = gate();

@@ -129,9 +129,12 @@ a few benefits:
 - You can save the message in the same mutation (transaction) as other writes to
   the database. This message can then be used and re-used in an action with
   retries, without duplicating the prompt message in the history. If the
-  `promptMessageId` is used for multiple generations, any previous responses
-  will automatically be included as context, so the LLM can continue where it
-  left off. See [workflows](./workflows.mdx) for more details.
+  `promptMessageId` is used for multiple generations, a previous response that
+  stopped partway, at a tool call or its result, is included as context, so the
+  LLM can continue where it left off. A finished response is replaced by the new
+  one, like the AI SDK's regenerate: its messages are deleted, reported to
+  `onSaveMessages` as deletes. See [workflows](./workflows.mdx) for more
+  details.
 - Thanks to the idempotent guarantees of mutations, the client can safely retry
   mutations for days until they run exactly once. Actions can transiently fail.
 
