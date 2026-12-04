@@ -2630,8 +2630,15 @@ describe("abandoning a save whose prompt was deleted (issue #300)", () => {
     const first = await save();
     // As beta.0 kept it: under the owner the save's messages got.
     await t.run(async (ctx) => {
-      const row = (await ctx.db.query("savedKeys").first())!;
-      await ctx.db.patch("savedKeys", row._id, { userId: "alice" });
+      const { _id, threadId, key, messageIds } = (await ctx.db
+        .query("savedKeys")
+        .first())!;
+      await ctx.db.replace("savedKeys", _id, {
+        threadId,
+        userId: "alice",
+        key,
+        messageIds,
+      });
     });
     const again = await save();
     const { page } = await t.query(api.messages.listMessagesByThreadId, {

@@ -187,6 +187,28 @@ test("a key saved with no userId repeats for its messages' user, and another use
   }).toEqual({ alice: [true, true], bob: [false, "bob"] });
 });
 
+test("a key the thread's owner saved by passing its userId is not repeated by a save passing none", async () => {
+  const s = await setup();
+  const threadId = await s.t.mutation((ctx) =>
+    createThread(ctx, component, { userId: "alice" }),
+  );
+  const save = (userId?: string) =>
+    s.t.mutation((ctx) =>
+      saveMessage(ctx, component, {
+        threadId,
+        userId,
+        prompt: "Event.",
+        idempotencyKey: "evt1",
+      }),
+    );
+  const alice = await save("alice");
+  const unowned = await save();
+  expect({
+    repeated: unowned.repeated,
+    same: unowned.messageId === alice.messageId,
+  }).toEqual({ repeated: false, same: false });
+});
+
 test("an empty idempotencyKey is refused", async () => {
   const s = await setup();
   await expect(
