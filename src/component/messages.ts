@@ -410,7 +410,8 @@ export async function writeMessage(
     stored.status === "pending" &&
     next.status !== undefined &&
     next.status !== "pending";
-  const fillFrom = next.fillFrom;
+  // Both marks belong to the fill: any other write clears them.
+  const { fillFrom, filledFrom } = next;
   const named =
     write === "replace" || "embeddingId" in next
       ? next.embeddingId
@@ -429,6 +430,7 @@ export async function writeMessage(
       streamId: leaves ? undefined : stored.streamId,
       generationId: leaves ? undefined : stored.generationId,
       fillFrom,
+      filledFrom,
       turnPrompt: stored.turnPrompt,
       answer: stored.answer,
     });
@@ -447,8 +449,9 @@ export async function writeMessage(
             streamId: undefined,
             generationId: undefined,
             fillFrom,
+            filledFrom,
           }
-        : { ...next, ...embedding, fillFrom },
+        : { ...next, ...embedding, fillFrom, filledFrom },
     );
   }
 }
