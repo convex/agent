@@ -664,6 +664,7 @@ export async function fetchContextWithPrompt(
   const {
     savedCalls: _,
     decisions: __,
+    approvalRequestMessageId: ___,
     ...context
   } = await fetchPromptContext(ctx, component, args);
   return context;
@@ -689,6 +690,8 @@ export async function fetchPromptContext(
   stepOrder: number | undefined;
   savedCalls?: Map<string, ToolDetails>;
   decisions?: Map<string, ApprovalDecision>;
+  /** The request whose decisions this context continues. */
+  approvalRequestMessageId?: string;
 }> {
   const { threadId, userId, textEmbeddingModel, embeddingModel } = args;
   const effectiveEmbeddingModel = embeddingModel ?? textEmbeddingModel;
@@ -767,8 +770,18 @@ export async function fetchPromptContext(
   }
 
   const continuation =
-    args.prompt === undefined
-      ? approvalContinuation(promptMessage, searchMessages, recentMessages)
+    args.prompt === undefined && promptMessage?.message?.role === "tool"
+      ? approvalContinuation(
+          promptMessage,
+          threadId
+            ? await ctx.runQuery(component.messages.getRequestMessageId, {
+                threadId,
+                messageId: promptMessage._id,
+              })
+            : null,
+          searchMessages,
+          recentMessages,
+        )
       : undefined;
   const search = docsToModelMessages(searchMessages);
   const recent = docsToModelMessages(prePromptDocs);
@@ -824,13 +837,15 @@ export async function fetchPromptContext(
     stepOrder: promptMessage?.stepOrder,
     savedCalls: continuation?.savedCalls,
     decisions: keepsResults ? continuation?.decisions : undefined,
+    approvalRequestMessageId: continuation?.requestMessageId,
   };
 }
 
 // Read before the context handler runs and from copies, since the messages
 // it is given share nested objects with these docs.
 function approvalContinuation(
-  promptMessage: MessageDoc | undefined,
+  promptMessage: MessageDoc,
+  requestMessageId: string | null,
   searchMessages: MessageDoc[],
   recentMessages: MessageDoc[],
 ):
@@ -839,9 +854,10 @@ function approvalContinuation(
       decisions: Map<string, ApprovalDecision>;
       storedContext: ModelMessage[];
       savedCalls: Map<string, ToolDetails>;
+      requestMessageId: string;
     }
   | undefined {
-  if (promptMessage?.message?.role !== "tool") return undefined;
+  if (promptMessage.message?.role !== "tool") return undefined;
   const responseIds = new Set(
     promptMessage.message.content.flatMap((part) =>
       part.type === "tool-approval-response" ? [part.approvalId] : [],
@@ -852,33 +868,45 @@ function approvalContinuation(
       part.type === "tool-result" ? [part.toolCallId] : [],
     ),
   );
-  // Decisions name their request by its approval ids, where a model may reuse
-  // a call id across requests. A client tool's result continues its step like
-  // a decision does when that step also requested approvals.
-  const requestContents = recentMessages.flatMap((doc) =>
-    doc.order === promptMessage.order &&
-    doc.message?.role === "assistant" &&
-    Array.isArray(doc.message.content) &&
-    doc.message.content.some((part) => part.type === "tool-approval-request") &&
-    doc.message.content.some((part) =>
-      responseIds.size
-        ? part.type === "tool-approval-request" &&
-          responseIds.has(part.approvalId)
-        : part.type === "tool-call" && resultCallIds.has(part.toolCallId),
-    )
-      ? [doc.message.content]
-      : [],
-  );
-  if (responseIds.size === 0 && requestContents.length === 0) {
-    return undefined;
-  }
-  if (requestContents.length !== 1) {
+  // The request is the row the decision was saved for, or, for a row with no
+  // parent (a copy's, or one the app saved itself), the row asking for its
+  // approvals or holding its results' calls. A client tool's result
+  // continues its step like a decision does when that step also requested
+  // approvals.
+  const request = recentMessages.find((doc) => {
+    const content = doc.message?.content;
+    return (
+      doc.order === promptMessage.order &&
+      doc.message?.role === "assistant" &&
+      Array.isArray(content) &&
+      (requestMessageId !== null
+        ? doc._id === requestMessageId
+        : content.some((part) =>
+            responseIds.size
+              ? part.type === "tool-approval-request" &&
+                responseIds.has(part.approvalId)
+              : part.type === "tool-call" && resultCallIds.has(part.toolCallId),
+          )) &&
+      content.some((part) => part.type === "tool-approval-request") &&
+      content.some(
+        (part) =>
+          (part.type === "tool-approval-request" &&
+            responseIds.has(part.approvalId)) ||
+          (part.type === "tool-call" && resultCallIds.has(part.toolCallId)),
+      )
+    );
+  });
+  const requestContent = Array.isArray(request?.message?.content)
+    ? request.message.content
+    : undefined;
+  if (!request || !requestContent) {
+    if (responseIds.size === 0) return undefined;
     throw new Error(
       "Approval continuation requires one complete request message",
     );
   }
   const approvalIds = new Set(
-    requestContents[0].flatMap((part) =>
+    requestContent.flatMap((part) =>
       part.type === "tool-approval-request" ? [part.approvalId] : [],
     ),
   );
@@ -901,7 +929,7 @@ function approvalContinuation(
   return {
     approvalIds,
     decisions: new Map(
-      requestContents[0].flatMap((part) =>
+      requestContent.flatMap((part) =>
         part.type === "tool-approval-request" &&
         decisions.has(part.approvalId) &&
         // The AI SDK runs no approved call with a result in the last message.
@@ -918,11 +946,12 @@ function approvalContinuation(
           : [],
       ),
     ),
+    requestMessageId: request._id,
     storedContext: docsToModelMessages(
       structuredClone([...searchMessages, ...recentMessages]),
     ),
     savedCalls: new Map(
-      requestContents[0].flatMap((part) =>
+      requestContent.flatMap((part) =>
         part.type === "tool-call"
           ? [[part.toolCallId, savedToolDetails(part)] as const]
           : [],

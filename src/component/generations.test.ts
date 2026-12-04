@@ -1509,6 +1509,503 @@ test("a thread deletion between batches refuses a live turn's recorded key inste
   });
 });
 
+const requestStep = (ctx: ActionCtx, ids: Ids, pendingMessageId: string) =>
+  ctx.runMutation(agent.messages.addMessages, {
+    threadId: ids.threadId,
+    promptMessageId: ids.promptMessageId,
+    pendingMessageId,
+    generationId: ids.turn,
+    turn: ids.turn,
+    ...at(ids),
+    messages: [
+      {
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "c0",
+              toolName: "place",
+              input: {},
+            },
+            {
+              type: "tool-approval-request",
+              approvalId: "a0",
+              toolCallId: "c0",
+            },
+          ],
+        },
+      },
+    ],
+  });
+const asksApproval = async (ctx: ActionCtx, ids: Ids) => {
+  const { messages } = await begin(ctx, ids);
+  await requestStep(ctx, ids, messages[0]._id);
+};
+const approve = (s: Awaited<ReturnType<typeof sent>>, generate?: boolean) =>
+  s.t.mutation(async (ctx) =>
+    ctx.runMutation(agent.messages.respondToToolCallApprovals, {
+      threadId: s.ids.threadId,
+      decisions: [{ approvalId: "a0", approved: true }],
+      ...(generate ? { generate: await createFunctionHandle(runRef) } : {}),
+    }),
+  );
+const stopAt = (ctx: ActionCtx, ids: Ids) =>
+  ctx.runMutation(agent.streams.abortByOrder, {
+    threadId: ids.threadId,
+    order: 0,
+    reason: "Stopped by user",
+  });
+
+test("a call with a turn's handle but no generation is refused while the turn has none open", async () => {
+  const s = await sent();
+  const seen: Record<string, unknown> = {};
+  jobs.push(async (ctx, ids) => {
+    seen.answer = await refused(
+      ctx.runMutation(agent.messages.answerApprovals, {
+        threadId: ids.threadId,
+        generationId: ids.turn,
+        turn: ids.turn,
+        results: [],
+      }),
+    );
+  });
+  await s.drain();
+  expect(seen).toEqual({ answer: REFUSED });
+});
+
+test("a call without its turn's handle can neither claim nor answer an approved call of a turn that hasn't ended", async () => {
+  const s = await sent();
+  const seen: Record<string, unknown> = {};
+  jobs.push(asksApproval, async (ctx, ids) => {
+    await begin(ctx, ids);
+    const claim = (generationId: string, fence = {}) =>
+      ctx
+        .runMutation(agent.messages.claimApproval, {
+          tool: "mutation",
+          threadId: ids.threadId,
+          approvalId: "a0",
+          toolCallId: "c0",
+          messageId: ids.promptMessageId,
+          generationId,
+          ...fence,
+        })
+        .then(
+          ({ kind }) => kind,
+          (e: Error) => e.message,
+        );
+    seen.unclaimed = await claim("plain");
+    seen.own = await claim(ids.turn, {
+      turn: ids.turn,
+      generation: at(ids).generation,
+    });
+    seen.claimed = await claim("plain");
+    seen.answer = await refused(
+      ctx.runMutation(agent.messages.answerApprovals, {
+        threadId: ids.threadId,
+        generationId: "plain",
+        results: [
+          {
+            approvalId: "a0",
+            messageId: ids.promptMessageId,
+            part: {
+              type: "tool-result",
+              toolCallId: "c0",
+              toolName: "place",
+              output: { type: "text", value: "placed unfenced" },
+            },
+          },
+        ],
+      }),
+    );
+  });
+  await s.drain();
+  await approve(s, true);
+  await s.drain();
+  expect(seen).toEqual({
+    unclaimed: REFUSED,
+    own: "run",
+    claimed: REFUSED,
+    answer: REFUSED,
+  });
+});
+
+test("a turn's generation can neither claim nor answer an approved call of another turn that hasn't ended", async () => {
+  const s = await sent();
+  let live!: Ids;
+  jobs.push(
+    async (ctx, ids) => {
+      await begin(ctx, ids);
+      live = ids;
+      return "forget";
+    },
+    async (ctx, ids) => {
+      const { messages } = await begin(ctx, ids);
+      await ctx.runMutation(agent.messages.addMessages, {
+        threadId: ids.threadId,
+        promptMessageId: ids.promptMessageId,
+        pendingMessageId: messages[0]._id,
+        generationId: ids.turn,
+        turn: ids.turn,
+        ...at(ids),
+        messages: [
+          {
+            message: {
+              role: "assistant",
+              content: ["c0", "c1"].flatMap((toolCallId, i) => [
+                {
+                  type: "tool-call" as const,
+                  toolCallId,
+                  toolName: "place",
+                  input: {},
+                },
+                {
+                  type: "tool-approval-request" as const,
+                  approvalId: `a${i}`,
+                  toolCallId,
+                },
+              ]),
+            },
+          },
+        ],
+      });
+    },
+  );
+  await s.drain();
+  // A later send leaves the first turn live, as it is at another order.
+  await s.t.mutation(async (ctx) =>
+    ctx.runMutation(agent.messages.addMessages, {
+      threadId: s.ids.threadId,
+      messages: [{ message: { role: "user", content: "Also." } }],
+      generate: await createFunctionHandle(runRef),
+    }),
+  );
+  await s.drain();
+  // a1 stays undecided, so the later turn waits.
+  const { messageId } = await approve(s);
+  const fence = {
+    threadId: s.ids.threadId,
+    generationId: live.turn,
+    turn: live.turn,
+    generation: at(live).generation,
+  };
+  const claim = await refused(
+    s.t.mutation((ctx) =>
+      ctx.runMutation(agent.messages.claimApproval, {
+        tool: "mutation",
+        ...fence,
+        approvalId: "a0",
+        toolCallId: "c0",
+        messageId,
+      }),
+    ),
+  );
+  const answer = await refused(
+    s.t.mutation((ctx) =>
+      ctx.runMutation(agent.messages.answerApprovals, {
+        ...fence,
+        results: [
+          {
+            approvalId: "a0",
+            messageId,
+            part: {
+              type: "tool-result",
+              toolCallId: "c0",
+              toolName: "place",
+              output: { type: "text", value: "placed by another turn" },
+            },
+          },
+        ],
+      }),
+    ),
+  );
+  expect({ claim, answer }).toEqual({ claim: REFUSED, answer: REFUSED });
+});
+
+test("a stopped continuation's job neither claims its approved call nor writes its result", async () => {
+  const s = await sent();
+  const seen: Record<string, unknown> = {};
+  jobs.push(asksApproval, async (ctx, ids) => {
+    await begin(ctx, ids);
+    await stopAt(ctx, ids);
+    const fence = { turn: ids.turn, generation: at(ids).generation };
+    seen.claim = await ctx
+      .runMutation(agent.messages.claimApproval, {
+        tool: "execute",
+        threadId: ids.threadId,
+        approvalId: "a0",
+        toolCallId: "c0",
+        messageId: ids.promptMessageId,
+        generationId: ids.turn,
+        ...fence,
+      })
+      .then(
+        ({ kind }) => kind,
+        (e: Error) => e.message,
+      );
+    seen.answer = await refused(
+      ctx.runMutation(agent.messages.answerApprovals, {
+        threadId: ids.threadId,
+        generationId: ids.turn,
+        ...fence,
+        results: [
+          {
+            approvalId: "a0",
+            messageId: ids.promptMessageId,
+            part: {
+              type: "tool-result",
+              toolCallId: "c0",
+              toolName: "place",
+              output: { type: "text", value: "placed after the stop" },
+            },
+          },
+        ],
+      }),
+    );
+  });
+  await s.drain();
+  await approve(s, true);
+  await s.drain();
+  const all = await s.t.query((ctx) =>
+    ctx.runQuery(agent.messages.listMessagesByThreadId, {
+      threadId: s.ids.threadId,
+      order: "asc",
+    }),
+  );
+  expect({
+    seen,
+    afterStop: JSON.stringify(all.page).includes("placed after the stop"),
+  }).toEqual({
+    seen: { claim: REFUSED, answer: REFUSED },
+    afterStop: false,
+  });
+});
+
+test("a stopped continuation's job can't take over the approved mutation call a plain generation claimed after the stop, which runs it once", async () => {
+  const s = await sent();
+  const seen: Record<string, unknown> = {};
+  jobs.push(asksApproval, async (ctx, ids) => {
+    await begin(ctx, ids);
+    await stopAt(ctx, ids);
+    const claim = (generationId: string, fence = {}) =>
+      ctx
+        .runMutation(agent.messages.claimApproval, {
+          tool: "mutation",
+          threadId: ids.threadId,
+          approvalId: "a0",
+          toolCallId: "c0",
+          messageId: ids.promptMessageId,
+          generationId,
+          ...fence,
+        })
+        .then(
+          ({ kind }) => kind,
+          (e: Error) => e.message,
+        );
+    const run = async (extra: object) =>
+      refused(
+        ctx.runMutation(agent.generations.runMutation, {
+          threadId: ids.threadId,
+          approvalId: "a0",
+          toolCallId: "c0",
+          handle: await createFunctionHandle(placeRef),
+          args: { item: "book" },
+          ...extra,
+        }),
+      );
+    seen.plainClaim = await claim("plain");
+    seen.staleClaim = await claim(ids.turn, {
+      turn: ids.turn,
+      generation: at(ids).generation,
+    });
+    seen.stale = await run({
+      generationId: ids.turn,
+      turn: ids.turn,
+      ...at(ids),
+    });
+    seen.plain = await run({ generationId: "plain" });
+  });
+  await s.drain();
+  await approve(s, true);
+  await s.drain();
+  expect({ seen, orders: (await s.orders()).length }).toEqual({
+    seen: {
+      plainClaim: "run",
+      staleClaim: REFUSED,
+      stale: REFUSED,
+      plain: "ran",
+    },
+    orders: 1,
+  });
+});
+
+test("only an approved call's claimant writes its first result: a taken-over claimant's error is dropped, and the next claimant reads the recorded run", async () => {
+  const s = await sent();
+  jobs.push(asksApproval);
+  await s.drain();
+  const { messageId } = await approve(s);
+  const { threadId } = s.ids;
+  const claim = async (generationId: string) =>
+    (
+      await s.t.mutation((ctx) =>
+        ctx.runMutation(agent.messages.claimApproval, {
+          tool: "mutation",
+          threadId,
+          approvalId: "a0",
+          toolCallId: "c0",
+          messageId,
+          generationId,
+        }),
+      )
+    ).kind;
+  const run = (generationId: string) =>
+    s.t
+      .mutation(async (ctx) =>
+        ctx.runMutation(agent.generations.runMutation, {
+          threadId,
+          approvalId: "a0",
+          generationId,
+          toolCallId: "c0",
+          handle: await createFunctionHandle(placeRef),
+          args: { item: "book" },
+        }),
+      )
+      .catch((e: Error) => (e.message.includes(REFUSED) ? REFUSED : e));
+  const answer = (
+    generationId: string,
+    output: { type: "text" | "error-text"; value: string },
+  ) =>
+    s.t.mutation((ctx) =>
+      ctx.runMutation(agent.messages.answerApprovals, {
+        threadId,
+        generationId,
+        results: [
+          {
+            approvalId: "a0",
+            messageId,
+            part: {
+              type: "tool-result",
+              toolCallId: "c0",
+              toolName: "place",
+              output,
+            },
+          },
+        ],
+      }),
+    );
+  const stored = async () => {
+    const [doc] = await s.t.query((ctx) =>
+      ctx.runQuery(agent.messages.getMessagesByIds, {
+        messageIds: [messageId],
+      }),
+    );
+    return (doc!.message!.content as { type: string; output?: unknown }[])
+      .filter((p) => p.type === "tool-result")
+      .map((p) => p.output);
+  };
+  const seen: Record<string, unknown> = {
+    first: await claim("first"),
+    second: await claim("second"),
+    firstRun: await run("first"),
+  };
+  await answer("first", { type: "error-text", value: REFUSED });
+  seen.afterFirst = await stored();
+  // The second claimant committed its run, then died before its answer.
+  seen.secondRun = await run("second");
+  seen.third = await claim("third");
+  seen.thirdRun = await run("third");
+  await answer("third", { type: "text", value: "placed book" });
+  expect({
+    seen,
+    stored: await stored(),
+    orders: (await s.orders()).length,
+  }).toEqual({
+    seen: {
+      first: "run",
+      second: "run",
+      firstRun: REFUSED,
+      afterFirst: [],
+      secondRun: "placed book",
+      third: "run",
+      thirdRun: "placed book",
+    },
+    stored: [{ type: "text", value: "placed book" }],
+    orders: 1,
+  });
+});
+
+test("a thread deletion's steps never let a plain continuation run again an approved mutation call whose result its decision never saved", async () => {
+  const s = await sent();
+  const { threadId } = s.ids;
+  jobs.push(asksApproval, async (ctx, ids) => {
+    await begin(ctx, ids);
+    const fence = { turn: ids.turn, generation: at(ids).generation };
+    await ctx.runMutation(agent.messages.claimApproval, {
+      tool: "mutation",
+      threadId,
+      approvalId: "a0",
+      toolCallId: "c0",
+      messageId: ids.promptMessageId,
+      generationId: ids.turn,
+      ...fence,
+    });
+    await ctx.runMutation(agent.generations.runMutation, {
+      threadId,
+      approvalId: "a0",
+      generationId: ids.turn,
+      ...fence,
+      toolCallId: "c0",
+      handle: await createFunctionHandle(placeRef),
+      args: { item: "book" },
+    });
+    return "crash";
+  });
+  await s.drain();
+  const { messageId } = await approve(s, true);
+  await s.drain();
+  // A plain continuation at the decision, as an app might start between the
+  // deletion's steps.
+  const plain = async (generationId: string) => {
+    const claim = await s.t.mutation((ctx) =>
+      ctx.runMutation(agent.messages.claimApproval, {
+        tool: "mutation",
+        threadId,
+        approvalId: "a0",
+        toolCallId: "c0",
+        messageId,
+        generationId,
+      }),
+    );
+    if (claim.kind !== "run") return;
+    await s.t.mutation(async (ctx) =>
+      ctx.runMutation(agent.generations.runMutation, {
+        threadId,
+        approvalId: "a0",
+        generationId,
+        toolCallId: "c0",
+        handle: await createFunctionHandle(placeRef),
+        args: { item: "book" },
+      }),
+    );
+  };
+  let done = false;
+  for (let i = 0; !done && i < 50; i++) {
+    done = (
+      await s.t.mutation((ctx) =>
+        ctx.runMutation(agent.threads.deleteAllForThreadIdAsync, {
+          threadId,
+          limit: 1,
+        }),
+      )
+    ).isDone;
+    await plain(`plain${i}`).catch(() => {});
+  }
+  expect({ done, orders: (await s.orders()).length }).toEqual({
+    done: true,
+    orders: 1,
+  });
+});
+
 /** A turn at a new thread's prompt, written as the given state. */
 async function turnIn(state: Partial<Doc<"turns">>) {
   const t = convexTest(schema, modules);
@@ -1531,6 +2028,7 @@ async function turnIn(state: Partial<Doc<"turns">>) {
       generations: 1,
       nextStep: 1,
       openStep: 0,
+      firstStep: 0,
       ...state,
     }),
   );

@@ -9,6 +9,7 @@ import {
 import {
   addMessagesArgs,
   addMessagesHandler,
+  approvalClaim,
   deleteMessage,
   endOrphanedReply,
   orderedMessagesStream,
@@ -28,7 +29,7 @@ import {
   spend,
   type DeleteBudget,
 } from "./streams.js";
-import { cancelQueued, turnsAt } from "./stamps.js";
+import { cancelQueued, turnOfRow, turnsAt } from "./stamps.js";
 import type { MessageDoc } from "../validators.js";
 
 // The durable module: a turn is answered by the one generation its job hands
@@ -45,6 +46,9 @@ const MAX_RETRIES = 2;
 type Args = ObjectType<typeof addMessagesArgs>;
 type Turn = Doc<"turns">;
 
+/** What the turn answers: its continuation's anchor, else its prompt. */
+const promptOf = (turn: Pick<Turn, "promptMessageId" | "anchorMessageId">) =>
+  turn.anchorMessageId ?? turn.promptMessageId;
 const handleOf = (turnId: Id<"turns">, attempt: number) =>
   `${turnId}#${attempt}`;
 const stepKey = (turnId: Id<"turns">, step: number) => `${turnId}:${step}`;
@@ -65,43 +69,109 @@ async function turnOf(
   return turn?.attempt === Number(attempt) ? turn : null;
 }
 
-/** The live turns at an order. */
-export function openTurnsAt(
+/**
+ * The turn of a caller holding its handle, while the caller's generation is
+ * the turn's and the turn hasn't ended; anything else such a caller does is
+ * refused. A plain caller, with no handle, has none.
+ */
+export async function runnerOf(
+  ctx: MutationCtx,
+  args: { threadId: Id<"threads">; turn?: string; generation?: number },
+): Promise<Turn | null> {
+  if (args.turn === undefined) return null;
+  const runner = await turnOf(ctx, args.turn, args.threadId);
+  if (
+    !runner ||
+    runner.status === "ended" ||
+    args.generation === undefined ||
+    runner.job.generation !== args.generation
+  ) {
+    throw new Error(REFUSED);
+  }
+  return runner;
+}
+
+/**
+ * Refuses any caller but the turn's own generation at a step of a turn that
+ * hasn't ended: a plain caller, or another turn's generation. An ended turn's
+ * step is continued as a plain one's.
+ */
+export async function fenceAt(
+  ctx: MutationCtx,
+  runner: Turn | null,
+  key: { turnId: Id<"turns"> } | undefined,
+) {
+  if (!key || key.turnId === runner?._id) return;
+  const turn = await ctx.db.get("turns", key.turnId);
+  if (turn && turn.status !== "ended") throw new Error(REFUSED);
+}
+
+/** The live and waiting turns at an order. */
+export async function openTurnsAt(
   ctx: MutationCtx,
   threadId: Id<"threads">,
   order: number,
 ) {
-  return ctx.db
-    .query("turns")
-    .withIndex("threadId_status_order", (q) =>
-      q.eq("threadId", threadId).eq("status", "live").eq("order", order),
-    )
-    .collect();
+  const turns: Turn[] = [];
+  for (const status of ["live", "waiting"] as const) {
+    turns.push(
+      ...(await ctx.db
+        .query("turns")
+        .withIndex("threadId_status_order", (q) =>
+          q.eq("threadId", threadId).eq("status", status).eq("order", order),
+        )
+        .collect()),
+    );
+  }
+  return turns;
 }
 
 /** The rows at a turn's or a message's order, in order. */
 function rowsAt(
   ctx: MutationCtx,
   at: Pick<Doc<"messages">, "threadId" | "order">,
+  afterStepOrder?: number,
 ) {
   return orderedMessagesStream(ctx, {
     threadId: at.threadId,
     sortOrder: "asc",
     startOrder: at.order,
     startOrderBound: "eq",
+    afterStepOrder,
   }).collect();
+}
+
+/**
+ * The step that asked for the approvals a decision answers: its approved
+ * calls are that step's, whichever generation runs them. A plain
+ * generation's request has no step, so its approved calls go unrecorded and
+ * their claims alone keep them to one run.
+ */
+export async function requestStepOf(
+  ctx: QueryCtx,
+  decision: Doc<"messages"> | null | undefined,
+) {
+  if (decision?.message?.role !== "tool" || !decision.parentMessageId) {
+    return undefined;
+  }
+  const request = await ctx.db.get("messages", decision.parentMessageId);
+  return request?.turnId && request.step !== undefined
+    ? { turnId: request.turnId, step: request.step }
+    : undefined;
 }
 
 function schedule(
   ctx: MutationCtx,
-  turn: Pick<Turn, "threadId" | "action" | "promptMessageId" | "userId">,
+  turn: Pick<Turn, "threadId" | "action" | "promptMessageId" | "userId"> & {
+    anchorMessageId?: Id<"messages">;
+  },
   turnId: Id<"turns">,
   attempt: number,
 ): Promise<Id<"_scheduled_functions">> {
   // The app's generateAction: it records its own return (returned).
   return ctx.scheduler.runAfter(0, turn.action as FunctionHandle<"action">, {
     threadId: turn.threadId,
-    promptMessageId: turn.promptMessageId,
+    promptMessageId: promptOf(turn),
     turn: handleOf(turnId, attempt),
     userId: turn.userId,
   });
@@ -186,8 +256,8 @@ export const returned = mutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     const turn = await turnOf(ctx, args.turn, args.threadId);
-    if (!turn || turn.status === "ended") {
-      if (turn) await writerEnded(ctx, turn);
+    if (!turn || turn.status === "ended" || turn.status === "waiting") {
+      if (turn?.status === "ended") await writerEnded(ctx, turn);
       return null;
     }
     await endReturned(ctx, turn, args.error);
@@ -302,6 +372,36 @@ export async function generationFailed(
 }
 
 /**
+ * The saved message that asks for a tool approval, which its turn waits on.
+ * A client tool's call asks for nothing: its step ends the turn. A
+ * provider-executed call's approval is the provider's.
+ */
+type Part = {
+  type: string;
+  approvalId?: string;
+  toolCallId?: string;
+  providerExecuted?: boolean;
+};
+const partsOf = (m: { message?: { content: unknown } }) =>
+  Array.isArray(m.message?.content) ? (m.message.content as Part[]) : [];
+
+export function approvalRequestOf(
+  saved: { _id: string; message?: { content: unknown } }[],
+) {
+  return saved.find((m) => {
+    const parts = partsOf(m);
+    const provider = new Set(
+      parts
+        .filter((p) => p.type === "tool-call" && p.providerExecuted)
+        .map((p) => p.toolCallId),
+    );
+    return parts.some(
+      (p) => p.type === "tool-approval-request" && !provider.has(p.toolCallId),
+    );
+  })?._id as Id<"messages"> | undefined;
+}
+
+/**
  * A step's save by the turn's generation `k`: only while `k` is the turn's
  * generation and the step is open. A saved step closes; one saved failed
  * stays open, and leaves the turn as it was. A save that adds a pending row
@@ -334,15 +434,20 @@ async function saveStep(
   const next = continues ? turn.nextStep : undefined;
   const saved = await addMessagesHandler(
     ctx,
-    atPrompt(args, turn.promptMessageId),
+    atPrompt(args, promptOf(turn)),
     undefined,
     { turnId: turn._id, step, next },
     pending,
   );
   if (failed) return saved;
+  // A step that asks for approvals ends the generation: the turn waits.
+  const requestMessageId = continues
+    ? undefined
+    : approvalRequestOf(saved.messages);
   await ctx.db.patch("turns", turn._id, {
     openStep: next,
     nextStep: next !== undefined ? next + 1 : turn.nextStep,
+    ...(requestMessageId && { status: "waiting", requestMessageId }),
   });
   return next !== undefined ? { ...saved, resume: { step: next } } : saved;
 }
@@ -402,7 +507,12 @@ async function begin(
   const handle = args.turn!;
   const generation = turn.generations + 1;
   const atOrder = await rowsAt(ctx, turn);
-  const rows = atOrder.filter((row) => row.turnId === turn._id);
+  // The current segment's rows: after an approval, its continuation's.
+  const rows = atOrder.filter(
+    (row) =>
+      row.turnId === turn._id &&
+      (row.step === undefined || row.step >= turn.firstStep),
+  );
   const open = turn.openStep;
   await ctx.db.patch("turns", turn._id, {
     generations: generation,
@@ -532,15 +642,27 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
     await replaceAnswer(ctx, doc, rest.onSaveMessages);
     prompt = doc;
   }
-  // A live turn at the prompt's order is replaced, its ending reported to the
-  // sending call's hook. No live turn at another order is read.
-  for (const turn of await openTurnsAt(ctx, rest.threadId, prompt.order)) {
+  // Turns at the prompt's order, and waiting turns before it, end. Both use
+  // the sending call's hook. No live turn at another order is read.
+  const waiting = await ctx.db
+    .query("turns")
+    .withIndex("threadId_status_order", (q) =>
+      q
+        .eq("threadId", rest.threadId)
+        .eq("status", "waiting")
+        .lt("order", prompt.order),
+    )
+    .collect();
+  for (const turn of [
+    ...(await openTurnsAt(ctx, rest.threadId, prompt.order)),
+    ...waiting,
+  ]) {
     await endTurn(ctx, turn, "replaced", RESTARTING, {
       hook: rest.onSaveMessages,
     });
   }
-  // A retry reaches only a prompt's newest turn. The prompt's live turns
-  // ended above.
+  // A retry reaches only a prompt's newest turn. A continuation's prompt is
+  // its anchor. The prompt's open turns ended above.
   for (const old of await turnsAt(ctx, prompt._id)) {
     if (old.outcome?.kind === "failed") {
       await ctx.db.patch("turns", old._id, {
@@ -565,6 +687,7 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
     generations: 0,
     nextStep: 1,
     openStep: 0,
+    firstStep: 0,
   });
   const id = await schedule(ctx, turn, turnId, 1);
   await ctx.db.patch("turns", turnId, { job: { id } });
@@ -593,7 +716,7 @@ export async function save(
   if (pending?.turnId) return writeTurnRow(ctx, pending, args);
   const turn = await turnOf(ctx, args.turn, args.threadId);
   if (!turn || turn.status === "ended") throw new Error(REFUSED);
-  const at = turn.promptMessageId;
+  const at = promptOf(turn);
   return begin(ctx, atPrompt(args, at), turn, at, pending);
 }
 
@@ -639,7 +762,7 @@ export async function retry(
 ): Promise<boolean> {
   let turn = await newestTurn(ctx, args.threadId, args.promptMessageId);
   if (!turn) return false;
-  if (turn.status !== "ended") {
+  if (turn.status === "live") {
     // A job that never recorded its return and has no row crashed: a job
     // that returned recorded so before its row could expire. One that
     // succeeded without recording (not a generateAction) returned.
@@ -652,8 +775,11 @@ export async function retry(
       turn = (await ctx.db.get("turns", turn._id))!;
     }
   }
-  // A turn that ended other than failed has no job to retry.
-  if (turn.status === "ended" && turn.outcome?.kind !== "failed") {
+  // A waiting turn, or one that ended other than failed, has no job to retry.
+  if (
+    turn.status === "waiting" ||
+    (turn.status === "ended" && turn.outcome?.kind !== "failed")
+  ) {
     return false;
   }
   if (turn.retries >= MAX_RETRIES) {
@@ -703,10 +829,10 @@ export async function stop(
 }
 
 /**
- * A delete ends a turn when it took the turn's prompt (`prompted`) or a
- * pending row of its reply, and a failed turn when it took its prompt. Older
- * complete rows leave it alone. Each turn is read again, so one the delete
- * ended already is left.
+ * A delete ends a turn when it took the turn's prompt or anchor (`prompted`),
+ * a pending row of its reply, or the request row it waits on, and a failed
+ * turn when it took its prompt or anchor. Older complete rows leave it alone.
+ * Each turn is read again, so one the delete ended already is left.
  */
 export async function endTurnsDeleted(
   ctx: MutationCtx,
@@ -738,7 +864,9 @@ export async function endTurnsDeleted(
       }
       continue;
     }
-    if (!row || row.status === "pending") {
+    // The request a waiting turn waits on, by its own row: a decision's
+    // delete leaves its call undecided, and the turn waiting.
+    if (!row || row.status === "pending" || row._id === turn.requestMessageId) {
       await endTurn(ctx, turn, "deleted", "Message deleted", {
         stop: true,
         hook: onSaveMessages,
@@ -748,9 +876,36 @@ export async function endTurnsDeleted(
 }
 
 /**
- * Thread deletion, before its messages: the thread's turns end and go, so no
- * queued job starts and a running job's handle finds no turn, which reads as
- * ended.
+ * Thread deletion, first: the thread's turns end, so no queued job starts and
+ * a running job's handle is refused, not run again at a deleted key.
+ */
+export async function endTurnsOf(
+  ctx: MutationCtx,
+  threadId: Id<"threads">,
+  budget: DeleteBudget,
+) {
+  for (const status of ["live", "waiting"] as const) {
+    const open = await readWithin(
+      budget,
+      ctx.db
+        .query("turns")
+        .withIndex("threadId_status_order", (q) =>
+          q.eq("threadId", threadId).eq("status", status),
+        ),
+    );
+    for (const turn of open.page) {
+      await cancelQueued(ctx, turn.job.id);
+      await ctx.db.patch("turns", turn._id, ended("deleted", "Thread deleted"));
+    }
+    if (!open.isDone) return false;
+  }
+  return true;
+}
+
+/**
+ * Thread deletion, after its messages and approval claims: the ended turns
+ * go with their records. An approved call's run needs its claim and a new
+ * claim its decision, so none runs again at a key whose record went.
  */
 export async function deleteTurnsOf(
   ctx: MutationCtx,
@@ -761,12 +916,6 @@ export async function deleteTurnsOf(
     .query("turns")
     .withIndex("threadId", (q) => q.eq("threadId", threadId))) {
     const left = spend(budget, turn);
-    await cancelQueued(ctx, turn.job.id);
-    // Ended before its records go: a handle running between this deletion's
-    // transactions is refused, not run again at a deleted key.
-    if (turn.status !== "ended") {
-      await ctx.db.patch("turns", turn._id, ended("deleted", "Thread deleted"));
-    }
     // A turn goes after the last of its records, so none outlives it. Each
     // step deletes at least one of them, or the turn, even past the budget's
     // rows, as readWithin reads at least one row.
@@ -787,35 +936,177 @@ export async function deleteTurnsOf(
 }
 
 /**
+ * A decision. Nothing generates before the request's step has every call
+ * decided or answered. On the request a waiting turn asked in, it is the
+ * turn's: the step's last decision continues the turn if any of its decisions
+ * carried `generate`, and ends it otherwise. On any other request it is plain,
+ * and the last decision with `generate` is a send at it.
+ */
+export async function respond(
+  ctx: MutationCtx,
+  args: {
+    threadId: Id<"threads">;
+    agentName?: string;
+    request: Doc<"messages">;
+    message: Args["messages"][number]["message"];
+    onSaveMessages?: string;
+    generate?: string;
+  },
+): Promise<{ messageId: Id<"messages"> }> {
+  const { request } = args;
+  const turn = await turnOfRow(ctx, request);
+  if (args.generate && turn?.outcome?.kind === "stopped") {
+    throw new Error("The turn was stopped");
+  }
+  const awaited =
+    turn?.status === "waiting" && turn.requestMessageId === request._id;
+  const saved = await addMessagesHandler(
+    ctx,
+    {
+      threadId: args.threadId,
+      agentName: args.agentName,
+      promptMessageId: request._id,
+      failPendingSteps: false,
+      // The turn's decision may become its continuation's anchor, which
+      // the turn answers.
+      messages: [
+        (awaited
+          ? { message: args.message, turnPrompt: true, answer: turn._id }
+          : { message: args.message }) as Args["messages"][number],
+      ],
+      onSaveMessages: args.onSaveMessages,
+    },
+    undefined,
+    awaited ? { turnId: turn._id, step: request.step! } : undefined,
+  );
+  const messageId = saved.messages[0]._id as Id<"messages">;
+  // The request's step: its row and what was saved after it at its order,
+  // less failed rows, which no prompt holds. The awaited request's are those
+  // stamped with its step, as each of its decisions is; a plain generation
+  // can save at the same order.
+  const stepRows = [
+    request,
+    ...(await rowsAt(ctx, request, request.stepOrder)),
+  ].filter(
+    (r) =>
+      r.status !== "failed" &&
+      (!awaited || (r.turnId === request.turnId && r.step === request.step)),
+  );
+  const parts = stepRows.flatMap(partsOf);
+  const decided = new Set(
+    parts
+      .filter((p) => p.type === "tool-approval-response")
+      .map((p) => p.approvalId),
+  );
+  const settled = new Set([
+    ...parts.filter((p) => p.type === "tool-result").map((p) => p.toolCallId),
+    ...parts
+      .filter(
+        (p) => p.type === "tool-approval-request" && decided.has(p.approvalId),
+      )
+      .map((p) => p.toolCallId),
+  ]);
+  // Every call the step left open has its decision or its output, and every
+  // approval it asked for has its decision, a provider-executed call's too.
+  const allAnswered = parts.every((p) =>
+    p.type === "tool-call" && !p.providerExecuted
+      ? settled.has(p.toolCallId)
+      : p.type !== "tool-approval-request" || decided.has(p.approvalId),
+  );
+  const continuation = args.generate
+    ? { action: args.generate, onSaveMessages: args.onSaveMessages }
+    : turn?.continuation;
+  if (!allAnswered) {
+    if (awaited && args.generate) {
+      await ctx.db.patch("turns", turn._id, { continuation });
+    }
+    return { messageId };
+  }
+  if (!awaited) {
+    if (args.generate) {
+      await send(ctx, {
+        threadId: args.threadId,
+        promptMessageId: messageId,
+        messages: [],
+        userId: turn?.userId,
+        generate: args.generate,
+        onSaveMessages: args.onSaveMessages,
+      } as Args);
+    }
+    return { messageId };
+  }
+  if (!continuation) {
+    await endTurn(ctx, turn, "answered", UNANSWERED, {
+      hook: args.onSaveMessages,
+    });
+    return { messageId };
+  }
+  // A new segment: its own attempts, retries and first step, open.
+  await nextAttempt(ctx, turn, {
+    action: continuation.action,
+    // The continuation's endings go to the hook of the call that named it.
+    onSaveMessages: continuation.onSaveMessages,
+    anchorMessageId: messageId,
+    status: "live",
+    retries: 0,
+    firstStep: turn.nextStep,
+    openStep: turn.nextStep,
+    nextStep: turn.nextStep + 1,
+    requestMessageId: undefined,
+    continuation: undefined,
+  });
+  return { messageId };
+}
+
+/**
  * Durable mutation tools: each call's mutation runs once per key, its result
- * recorded in the same transaction. The key is the turn's step and the call's;
- * only the turn's generation `k`, in an open step, runs one. Anything else is
- * refused, never run unrecorded.
+ * recorded in the same transaction. The key is a turn's step and the call's:
+ * the step the runner's generation `k` has open, or an approved call's, the
+ * step that asked for it, which its claim holds. Only the claimer runs an
+ * approved call, and only while its own turn's generation is `k`. Anything
+ * else is refused, never run unrecorded.
  */
 export const runMutation = mutation({
   args: {
     threadId: v.id("threads"),
     handle: v.string(),
     args: v.any(),
-    // The turn's handle, and its generation running the tool.
-    turn: v.string(),
-    generation: v.number(),
-    step: v.number(),
+    // The runner's turn's handle and generation, and the open step it runs.
+    turn: v.optional(v.string()),
+    generation: v.optional(v.number()),
+    step: v.optional(v.number()),
+    // An approved call's: its approval, and the generation that claimed it.
+    approvalId: v.optional(v.string()),
+    generationId: v.optional(v.string()),
     toolCallId: v.string(),
     content: v.optional(v.any()),
   },
   returns: v.any(),
   handler: async (ctx, args) => {
-    const turn = await turnOf(ctx, args.turn, args.threadId);
-    if (
-      !turn ||
-      turn.status === "ended" ||
-      turn.job.generation !== args.generation ||
-      turn.openStep !== args.step
-    ) {
+    const runner = await runnerOf(ctx, args);
+    let at: { turnId: Id<"turns">; step: number } | undefined;
+    if (args.approvalId !== undefined) {
+      const claim = await approvalClaim(ctx, args.threadId, args.approvalId);
+      if (!claim || claim.generationId !== args.generationId) {
+        throw new Error(REFUSED);
+      }
+      at = claim.key;
+      // A plain request's: its claim alone keeps it to one run.
+      if (!at) {
+        return await ctx.runMutation(
+          args.handle as FunctionHandle<"mutation">,
+          args.args,
+        );
+      }
+      // A claim whose turn is gone has lost its records.
+      if (!(await ctx.db.get("turns", at.turnId))) throw new Error(REFUSED);
+    } else if (args.step !== undefined && runner?.openStep === args.step) {
+      at = { turnId: runner._id, step: args.step };
+    }
+    if (!at) {
       throw new Error(REFUSED);
     }
-    const key = `${stepKey(turn._id, args.step)}:${args.toolCallId}`;
+    const key = `${stepKey(at.turnId, at.step)}:${args.toolCallId}`;
     const record = await ctx.db
       .query("records")
       .withIndex("key", (q) => q.eq("key", key))
@@ -827,10 +1118,12 @@ export const runMutation = mutation({
       args.handle as FunctionHandle<"mutation">,
       args.args,
     );
+    // Recorded whatever the turn's status, for the turn's life: a plain
+    // continuation that reaches the key after the turn ended finds it.
     await ctx.db.insert("records", {
       key,
-      turnId: turn._id,
-      step: args.step,
+      turnId: at.turnId,
+      step: at.step,
       output: output ?? null,
       content: args.content,
       contentParts: Array.isArray(args.content) ? args.content.length : 0,

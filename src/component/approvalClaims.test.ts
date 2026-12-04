@@ -1,3 +1,4 @@
+import { createFunctionHandle } from "convex/server";
 import { expect, test } from "vitest";
 import { api, internal } from "./_generated/api.js";
 import type { Id } from "./_generated/dataModel.js";
@@ -41,6 +42,7 @@ async function approvedRequest() {
   const decision = messageId as Id<"messages">;
   const claim = (generationId: string) =>
     t.mutation(api.messages.claimApproval, {
+      tool: "execute",
       threadId,
       approvalId: "a0",
       toolCallId: "c0",
@@ -77,7 +79,7 @@ async function approvedRequest() {
 
 test("the claimant's result replaces a stand-in, and no other generation's result replaces a result", async () => {
   const { claim, answer, results } = await approvedRequest();
-  expect(await claim("first")).toEqual({ kind: "run" });
+  expect(await claim("first")).toEqual({ kind: "run", keyed: false });
   expect(await claim("second")).toEqual({ kind: "refused" });
   await answer("second", "not run again");
   expect(await results()).toEqual(["not run again"]);
@@ -166,4 +168,53 @@ test("a thread deletion aborts a live stream only in the step that deletes the t
     next = step.next;
   }
   expect(new Set(whileThreadLives)).toEqual(new Set(["streaming"]));
+});
+
+test("an approved call whose claim's turn a thread deletion took is refused, not run again", async () => {
+  const { t, threadId, claim } = await approvedRequest();
+  await claim("first");
+  await t.run(async (ctx) => {
+    const promptMessageId = (await ctx.db.query("messages").first())!._id;
+    const turnId = await ctx.db.insert("turns", {
+      threadId,
+      order: 0,
+      promptMessageId,
+      action: "generate",
+      retries: 0,
+      status: "ended",
+      attempt: 1,
+      job: {},
+      generations: 0,
+      nextStep: 0,
+      firstStep: 0,
+    });
+    const doc = (await ctx.db.query("approvalClaims").first())!;
+    await ctx.db.patch("approvalClaims", doc._id, {
+      key: { turnId, step: 0 },
+    });
+    await ctx.db.delete("turns", turnId);
+  });
+  const handle = await t.run(() =>
+    createFunctionHandle(api.threads.createThread),
+  );
+  const threads = () =>
+    t.run(async (ctx) => (await ctx.db.query("threads").collect()).length);
+  const before = await threads();
+  const ran = await t
+    .mutation(api.generations.runMutation, {
+      threadId,
+      handle,
+      args: {},
+      approvalId: "a0",
+      generationId: "first",
+      toolCallId: "c0",
+    })
+    .then(
+      () => "ran",
+      (e: Error) => e.message,
+    );
+  expect({ ran, created: (await threads()) - before }).toEqual({
+    ran: expect.stringContaining("The turn ended or was retried"),
+    created: 0,
+  });
 });

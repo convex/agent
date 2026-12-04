@@ -19,6 +19,7 @@ import {
 } from "../../streaming/toolJson.js";
 import { isAsyncIterable, yieldsOutputs } from "./createTool.js";
 import type { ApprovalDecision } from "./search.js";
+import { APPROVED, MUTATION, type Approved } from "./durable.js";
 import type { ActionCtx, AgentComponent } from "./types.js";
 
 export const STARTED_ELSEWHERE =
@@ -40,6 +41,7 @@ export function approvalClaims(
     threadId,
     generationId,
     initialMessages,
+    turn,
     decisions,
     savedCalls,
     onSaveMessages,
@@ -51,6 +53,8 @@ export function approvalClaims(
      * itself, and each step's calls on an array of their own.
      */
     initialMessages: ModelMessage[];
+    /** A turn's generation's handle and generation: none for a plain one. */
+    turn: { handle: string; generation: number } | undefined;
     /** By the call's id: the decided calls with no result yet. */
     decisions: Map<string, ApprovalDecision>;
     savedCalls: Map<string, ToolDetails> | undefined;
@@ -68,13 +72,14 @@ export function approvalClaims(
   // call instead of being saved as the call's result.
   const failed = new Map<string, unknown>();
 
-  // Resolves to the result to reuse, or to undefined when this generation is
-  // to run the call.
+  // Resolves to the result to reuse, or to the claim this generation runs the
+  // call under.
   const claimCall = async (
     decision: ApprovalDecision,
     toolCallId: string,
+    kind: "execute" | "mutation",
   ): Promise<
-    { output: unknown; modelOutput: ToolResultOutput } | undefined
+    { output: unknown; modelOutput: ToolResultOutput } | { keyed: boolean }
   > => {
     // The SDK keeps a thrown string as the result's text as it is, where an
     // Error's would gain an "Error: " prefix.
@@ -82,17 +87,20 @@ export function approvalClaims(
     begun.add(toolCallId);
     const claim = await ctx
       .runMutation(component.messages.claimApproval, {
+        tool: kind,
         threadId,
         approvalId: decision.approvalId,
         toolCallId,
         messageId: decision.messageId,
         generationId,
+        turn: turn?.handle,
+        generation: turn?.generation,
       })
       .catch((error: unknown) => {
         failed.set(toolCallId, error);
         throw error;
       });
-    if (claim.kind === "run") return undefined;
+    if (claim.kind === "run") return { keyed: claim.keyed };
     if (claim.kind === "refused") throw STARTED_ELSEWHERE;
     const [part] = toModelMessage({
       role: "tool",
@@ -142,6 +150,19 @@ export function approvalClaims(
       }
     };
     const toModelOutput = tool.toModelOutput;
+    const kind = MUTATION in tool ? "mutation" : "execute";
+    const approvedOptions = (
+      decision: ApprovalDecision,
+      options: ToolExecutionOptions<any>,
+      keyed: boolean,
+    ) => ({
+      ...options,
+      [APPROVED]: {
+        approvalId: decision.approvalId,
+        generationId,
+        keyed,
+      } satisfies Approved,
+    });
     // A reused result's stored model output, for its one execution.
     const replayed = new Map<string, ToolResultOutput>();
     const reuse = (
@@ -170,15 +191,15 @@ export function approvalClaims(
             }
             let last: unknown;
             try {
-              const claim = await claimCall(decision, options.toolCallId);
-              if (claim) {
+              const claim = await claimCall(decision, options.toolCallId, kind);
+              if ("output" in claim) {
                 yield reuse(options.toolCallId, claim);
                 return;
               }
               for await (const output of execute.call(
                 this,
                 input,
-                options,
+                approvedOptions(decision, options, claim.keyed),
               ) as AsyncIterable<unknown>) {
                 last = output;
                 yield output;
@@ -196,10 +217,14 @@ export function approvalClaims(
           ) {
             const decision = decisionOf(options);
             if (!decision) return execute.call(this, input, options);
-            return claimCall(decision, options.toolCallId)
+            return claimCall(decision, options.toolCallId, kind)
               .then(async (claim) => {
-                if (claim) return reuse(options.toolCallId, claim);
-                const result = execute.call(this, input, options);
+                if ("output" in claim) return reuse(options.toolCallId, claim);
+                const result = execute.call(
+                  this,
+                  input,
+                  approvedOptions(decision, options, claim.keyed),
+                );
                 let output: unknown;
                 if (isAsyncIterable(result)) {
                   // Read here, as the SDK would have, since what it gets is
@@ -281,6 +306,8 @@ export function approvalClaims(
       ctx.runMutation(component.messages.answerApprovals, {
         threadId,
         generationId,
+        turn: turn?.handle,
+        generation: turn?.generation,
         onSaveMessages,
         results: encoded.map(({ message, ...result }) => ({
           ...result,

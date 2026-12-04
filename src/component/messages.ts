@@ -1489,9 +1489,10 @@ export const respondToToolCallApprovals = mutation({
       ),
     ),
     onSaveMessages: vOnSaveMessages,
+    generate: v.optional(v.string()),
   },
   returns: v.object({ messageId: v.id("messages") }),
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<{ messageId: Id<"messages"> }> => {
     const read: Doc<"messages">[] = [];
     const plan = await planToolCallResponses(
       recentMessages(ctx, args.threadId, read),
@@ -1499,6 +1500,16 @@ export const respondToToolCallApprovals = mutation({
       args.threadId,
     );
     const request = read.find((doc) => doc._id === plan.requestMessageId)!;
+    if (request.turnId || args.generate !== undefined) {
+      return await generations.respond(ctx, {
+        threadId: args.threadId,
+        agentName: args.agentName,
+        request,
+        message: plan.message,
+        onSaveMessages: args.onSaveMessages,
+        generate: args.generate,
+      });
+    }
     // Read newest first through the request, so the first message read at
     // the request's order is that order's last step.
     const last = read.find((doc) => doc.order === request.order)!;
@@ -1518,7 +1529,7 @@ export const respondToToolCallApprovals = mutation({
   },
 });
 
-async function approvalClaim(
+export async function approvalClaim(
   ctx: QueryCtx,
   threadId: Id<"threads">,
   approvalId: string,
@@ -1554,24 +1565,55 @@ async function decisionRow(
 }
 
 /**
+ * The request a tool message answers: the row it was saved for. One saved
+ * without a prompt, by hand or as a fork's copy, names none.
+ */
+export const getRequestMessageId = query({
+  args: { threadId: v.id("threads"), messageId: v.id("messages") },
+  returns: v.union(v.id("messages"), v.null()),
+  handler: async (ctx, args) => {
+    const doc = await getInScope(ctx, "messages", args.messageId, {
+      threadId: args.threadId,
+    });
+    return doc?.message?.role === "tool" ? (doc.parentMessageId ?? null) : null;
+  },
+});
+
+const vClaimArgs = {
+  threadId: v.id("threads"),
+  approvalId: v.string(),
+  toolCallId: v.string(),
+  messageId: v.id("messages"),
+  generationId: v.string(),
+  // A turn's generation's handle and generation, fenced as its mutations
+  // are.
+  turn: v.optional(v.string()),
+  generation: v.optional(v.number()),
+};
+const vClaim = v.union(
+  // keyed: its run is recorded under its claim's key, the request's step.
+  v.object({ kind: v.literal("run"), keyed: v.boolean() }),
+  v.object({ kind: v.literal("result"), part: vToolResultPart }),
+  v.object({ kind: v.literal("refused") }),
+);
+
+/**
  * Claims an approved call before its tool runs. A result its decision row
  * already holds is reused, and a call another generation claimed is not run
- * again, even if that generation never saved a result.
+ * again, even if that generation never saved a result. A mutation tool's call
+ * claimed under its request's step passes to this generation instead: its run
+ * is recorded under that key, so a run the earlier claimant committed is read,
+ * not repeated. A turn's generation claims only while it is its turn's, as it
+ * runs its mutations.
  */
 export const claimApproval = mutation({
   args: {
-    threadId: v.id("threads"),
-    approvalId: v.string(),
-    toolCallId: v.string(),
-    messageId: v.id("messages"),
-    generationId: v.string(),
+    ...vClaimArgs,
+    tool: v.union(v.literal("execute"), v.literal("mutation")),
   },
-  returns: v.union(
-    v.object({ kind: v.literal("run") }),
-    v.object({ kind: v.literal("result"), part: vToolResultPart }),
-    v.object({ kind: v.literal("refused") }),
-  ),
-  handler: async (ctx, args) => {
+  returns: vClaim,
+  handler: async (ctx, { tool, ...args }) => {
+    const runner = await generations.runnerOf(ctx, args);
     const decision = await decisionRow(
       ctx,
       args.threadId,
@@ -1579,6 +1621,11 @@ export const claimApproval = mutation({
       args.approvalId,
     );
     assert(decision, `No decision for approval ${args.approvalId}`);
+    const claim = await approvalClaim(ctx, args.threadId, args.approvalId);
+    const key = claim
+      ? claim.key
+      : await generations.requestStepOf(ctx, decision.doc);
+    await generations.fenceAt(ctx, runner, key);
     const result = decision.content.find(
       (part) =>
         part.type === "tool-result" && part.toolCallId === args.toolCallId,
@@ -1586,29 +1633,44 @@ export const claimApproval = mutation({
     if (result?.type === "tool-result") {
       return { kind: "result" as const, part: result };
     }
-    const claim = await approvalClaim(ctx, args.threadId, args.approvalId);
+    // Claimed, with no result: a mutation tool's call recorded under its
+    // claim's key passes to this generation. Its earlier claimer's run is
+    // refused from now on, and a run it committed is read from its record.
     if (claim) {
-      return { kind: "refused" as const };
+      if (tool !== "mutation" || !claim.key) {
+        return { kind: "refused" as const };
+      }
+      await ctx.db.patch("approvalClaims", claim._id, {
+        generationId: args.generationId,
+      });
+      return { kind: "run" as const, keyed: true };
     }
     await ctx.db.insert("approvalClaims", {
       threadId: args.threadId,
       approvalId: args.approvalId,
       messageId: args.messageId,
       generationId: args.generationId,
+      key,
     });
-    return { kind: "run" as const };
+    return { kind: "run" as const, keyed: key !== undefined };
   },
 });
 
 /**
  * Puts the results a generation got before its first step in the rows holding
  * their decisions. A row keeps the first result for a call, but the result of
- * the generation that claimed the call replaces a stand-in another wrote.
+ * the generation that claimed the call replaces a stand-in another wrote. A
+ * call whose claim passes to a retry takes only its claimant's result, so an
+ * earlier claimant's refused run never stands in for the recorded one.
  */
 export const answerApprovals = mutation({
   args: {
     threadId: v.id("threads"),
     generationId: v.string(),
+    // A turn's generation's handle and generation, fenced as its mutations
+    // are.
+    turn: v.optional(v.string()),
+    generation: v.optional(v.number()),
     results: v.array(
       v.object({
         approvalId: v.string(),
@@ -1621,6 +1683,7 @@ export const answerApprovals = mutation({
   },
   returns: v.null(),
   handler: async (ctx, args) => {
+    const runner = await generations.runnerOf(ctx, args);
     const rows = new Map<
       Id<"messages">,
       {
@@ -1638,6 +1701,12 @@ export const answerApprovals = mutation({
         approvalId,
       );
       if (!decision) continue;
+      const claim = await approvalClaim(ctx, args.threadId, approvalId);
+      await generations.fenceAt(
+        ctx,
+        runner,
+        claim ? claim.key : await generations.requestStepOf(ctx, decision.doc),
+      );
       let row = rows.get(messageId);
       if (!row) {
         row = {
@@ -1651,9 +1720,8 @@ export const answerApprovals = mutation({
       const at = row.content.findIndex(
         (p) => p.type === "tool-result" && p.toolCallId === part.toolCallId,
       );
-      const claim = await approvalClaim(ctx, args.threadId, approvalId);
       const byClaimant = claim?.generationId === args.generationId;
-      if (at !== -1 && !byClaimant) continue;
+      if ((at !== -1 || claim?.key) && !byClaimant) continue;
       row.content =
         at === -1
           ? [...row.content, part]

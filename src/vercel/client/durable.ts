@@ -92,6 +92,19 @@ export async function runTurnJob(
 
 /** On a tool ctx: the generation its calls belong to. */
 export const GENERATION = Symbol("generation");
+/** On a tool: it is a mutation tool, whose calls' mutations are recorded. */
+export const MUTATION = Symbol("mutation");
+/**
+ * On an approved call's options: the claim it runs under, whose request step
+ * records its mutations.
+ */
+export const APPROVED = Symbol("approved");
+export type Approved = {
+  approvalId: string;
+  generationId: string;
+  /** Its claim holds its request's step: a plain request's holds none. */
+  keyed: boolean;
+};
 
 export type GenerationState = {
   component: AgentComponent;
