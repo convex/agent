@@ -2,6 +2,6 @@
 "@convex-dev/agent": patch
 ---
 
-A stop keeps what the reply streamed, even if its stream is deleted right after,
-an ended stream stops showing as streaming, `useSmoothText` shows a replaced
-text, and stream sources show once.
+A stop shows what the reply streamed right away and a late save by its writer
+replaces it, an ended stream stops showing as streaming, `useSmoothText` shows a
+replaced text, and stream sources show once.
