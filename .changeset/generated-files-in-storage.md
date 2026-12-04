@@ -2,4 +2,4 @@
 "@convex-dev/agent": patch
 ---
 
-A model's generated file over 64 KiB is saved in file storage, as an uploaded file's bytes are, so a reply or a durable step with a picture past 1 MiB saves, runs its tools and replays.
+File and reasoning-file data over 64 KiB saved from an action, base64 included, now goes to file storage, as a model's generated files do, so a reply or durable step with files past 1 MiB saves, runs its tools and replays.

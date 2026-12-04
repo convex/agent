@@ -51,6 +51,7 @@ import type { ActionCtx, AgentComponent } from "./client/types.js";
 import type { MutationCtx } from "./client/types.js";
 import { MAX_FILE_SIZE, storeFile } from "./client/files.js";
 import {
+  inlineBudget,
   materializeCanonicalToolResultContentFiles,
   materializeInlineFile,
 } from "./fileMaterialization.js";
@@ -594,23 +595,6 @@ function getMimeOrMediaType(part: { mediaType?: string; mimeType?: string }) {
   return undefined;
 }
 
-/**
- * A file's inline data past what a message keeps inline, in file storage: its
- * bytes, or its base64 as a generated file's comes. A mutation can't store
- * one, so there base64 stays inline as it always has.
- */
-function storedFile(
-  ctx: ActionCtx | MutationCtx,
-  component: AgentComponent,
-  data: unknown,
-  mediaType: string | undefined,
-) {
-  if (typeof data === "string" && !("runAction" in ctx && "storage" in ctx)) {
-    return undefined;
-  }
-  return materializeInlineFile(ctx, component, data, mediaType ?? "");
-}
-
 export async function serializeContent(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
@@ -620,6 +604,7 @@ export async function serializeContent(
     return { content };
   }
   const fileIds: string[] = [];
+  const budget = inlineBudget();
   const serialized = await Promise.all(
     content.map(async (part) => {
       const metadata: {
@@ -672,11 +657,12 @@ export async function serializeContent(
           let data =
             toStoredProviderReference(part.data) ??
             serializeDataOrUrl(part.data);
-          const file = await storedFile(
+          const file = await materializeInlineFile(
             ctx,
             component,
             data,
-            getMimeOrMediaType(part),
+            getMimeOrMediaType(part) ?? "",
+            budget,
           );
           if (file) {
             data = file.url;
@@ -716,6 +702,7 @@ export async function serializeContent(
             ctx,
             component,
             output,
+            budget,
           );
           fileIds.push(...materialized.fileRefs.map((ref) => ref.fileId));
           return serializeToolResult(
@@ -738,7 +725,13 @@ export async function serializeContent(
           const { url, data } = serializeReasoningFile(part);
           const file =
             data !== undefined &&
-            (await storedFile(ctx, component, data, part.mediaType));
+            (await materializeInlineFile(
+              ctx,
+              component,
+              data,
+              part.mediaType,
+              budget,
+            ));
           if (file) fileIds.push(file.fileId);
           return {
             type: part.type,

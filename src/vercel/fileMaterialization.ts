@@ -4,6 +4,14 @@ import type { ActionCtx, AgentComponent, MutationCtx } from "./client/types.js";
 
 export type MaterializedFileRef = { url: string; fileId: string };
 
+/** What a document still keeps inline of its files' data. */
+export type InlineBudget = { bytes: number };
+/**
+ * A document's files keep at most this inline in all, so with the rest of it
+ * the document stays well under Convex's 1 MiB.
+ */
+export const inlineBudget = (): InlineBudget => ({ bytes: 512 * 1024 });
+
 /**
  * Replaces oversized inline files in persisted UI chunks with storage URLs.
  * Recovery uses the accompanying URL-to-file ownership references to attach
@@ -15,6 +23,7 @@ export async function materializeUIMessageChunkFiles(
   parts: readonly UIMessageChunk[],
 ): Promise<{ parts: UIMessageChunk[]; fileRefs: MaterializedFileRef[] }> {
   const fileRefs: MaterializedFileRef[] = [];
+  const budget = inlineBudget();
   const materialized = await Promise.all(
     parts.map(async (part): Promise<UIMessageChunk> => {
       if (part.type === "tool-output-available") {
@@ -22,6 +31,7 @@ export async function materializeUIMessageChunkFiles(
           ctx,
           component,
           part.output,
+          budget,
         );
         fileRefs.push(...result.fileRefs);
         return { ...part, output: result.output };
@@ -34,6 +44,7 @@ export async function materializeUIMessageChunkFiles(
         component,
         part.url,
         part.mediaType,
+        budget,
       );
       if (!file) {
         return { ...part };
@@ -53,6 +64,7 @@ export async function materializeCanonicalToolResultContentFiles(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   output: unknown,
+  budget: InlineBudget,
 ): Promise<{ output: unknown; fileRefs: MaterializedFileRef[] }> {
   if (!isCanonicalToolResultContent(output)) {
     return { output, fileRefs: [] };
@@ -70,6 +82,7 @@ export async function materializeCanonicalToolResultContentFiles(
             ? part.data.data
             : new TextEncoder().encode(part.data.text),
         part.mediaType,
+        budget,
         part.filename,
       );
       if (!file) return part;
@@ -83,16 +96,53 @@ export async function materializeCanonicalToolResultContentFiles(
   return { output: { ...output, value }, fileRefs };
 }
 
+/**
+ * A file's inline data in file storage, if its document can't keep it: past
+ * 64 KiB, or past what the document has left inline. A mutation can't store
+ * a file, so it keeps inline any that fits.
+ */
 export async function materializeInlineFile(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   data: unknown,
   mediaType: string,
+  budget: InlineBudget,
   filename?: string,
+) {
+  const bytes = bytesToStore(ctx, data, budget);
+  return bytes && storeBytes(ctx, component, bytes, mediaType, filename);
+}
+
+/**
+ * The bytes of a file's inline data its document can't keep, as
+ * materializeInlineFile decides, or undefined after counting what it keeps.
+ */
+export function bytesToStore(
+  ctx: ActionCtx | MutationCtx,
+  data: unknown,
+  budget: InlineBudget,
 ) {
   const bytes = decodeInlineFileData(data);
   if (!bytes) return undefined;
-  if (bytes.byteLength <= MAX_FILE_SIZE) return undefined;
+  const size = typeof data === "string" ? data.length : bytes.byteLength;
+  const canStore = "runAction" in ctx && "storage" in ctx;
+  if (
+    (!canStore || bytes.byteLength <= MAX_FILE_SIZE) &&
+    size <= budget.bytes
+  ) {
+    budget.bytes -= size;
+    return undefined;
+  }
+  return bytes;
+}
+
+export async function storeBytes(
+  ctx: ActionCtx | MutationCtx,
+  component: AgentComponent,
+  bytes: Uint8Array,
+  mediaType: string,
+  filename?: string,
+) {
   const blobBytes = bytes.buffer.slice(
     bytes.byteOffset,
     bytes.byteOffset + bytes.byteLength,

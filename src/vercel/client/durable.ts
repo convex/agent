@@ -29,7 +29,9 @@ import type { MessageDoc, Usage } from "../../validators.js";
 import { loadInputSchemaInput } from "../../streaming/toolJson.js";
 import { docsToModelMessages } from "../mapping.js";
 import {
-  materializeInlineFile,
+  bytesToStore,
+  inlineBudget,
+  storeBytes,
   type MaterializedFileRef,
 } from "../fileMaterialization.js";
 import type { ActionCtx, AgentComponent } from "./types.js";
@@ -370,10 +372,7 @@ export function recordedStep(
 }
 
 // A step's calls each record its content: each of its files is stored once.
-const storedFiles = new WeakMap<
-  object,
-  Promise<MaterializedFileRef | undefined>
->();
+const storedFiles = new WeakMap<object, Promise<MaterializedFileRef>>();
 
 /**
  * A step's content as a record's args carry it: a generated file's URL as a
@@ -386,6 +385,9 @@ export function recordable(
   component: AgentComponent,
   content: LanguageModelV4Content[],
 ) {
+  // Each part decides before the first await, in order: a step's content only
+  // grows, so a part's call decides it as its earlier calls did.
+  const budget = inlineBudget();
   return Promise.all(
     content.map(async (part) => {
       if (part.type !== "file" && part.type !== "reasoning-file") return part;
@@ -394,13 +396,9 @@ export function recordable(
         return { ...part, data: { type: "url", url: data.url.href } };
       }
       let stored = storedFiles.get(part);
-      if (!stored) {
-        stored = materializeInlineFile(
-          ctx,
-          component,
-          data.data,
-          part.mediaType,
-        );
+      const bytes = stored ? undefined : bytesToStore(ctx, data.data, budget);
+      if (bytes) {
+        stored = storeBytes(ctx, component, bytes, part.mediaType);
         storedFiles.set(part, stored);
         stored.catch(() => storedFiles.delete(part));
       }

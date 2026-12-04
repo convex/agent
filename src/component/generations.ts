@@ -1080,19 +1080,16 @@ export async function deleteTurnsOf(
     const left = spend(budget, turn);
     // A turn goes after the last of its records, so none outlives it. Each
     // step deletes at least one of them, or the turn, even past the budget's
-    // rows, as readWithin reads at least one row.
-    const records = await readWithin(
-      budget,
-      ctx.db
-        .query("records")
-        .withIndex("turnId_step_contentParts", (q) => q.eq("turnId", turn._id)),
-    );
+    // rows. A record's files are read and written with it, under the budget.
     // One at a time: a step's records share its files' refcounts.
-    for (const record of records.page) {
-      await changeRefcount(ctx, record.fileIds ?? [], []);
+    for await (const record of ctx.db
+      .query("records")
+      .withIndex("turnId_step_contentParts", (q) => q.eq("turnId", turn._id))) {
+      const files = await changeRefcount(ctx, record.fileIds ?? [], []);
       await ctx.db.delete("records", record._id);
+      const spent = [record, ...files].map((doc) => spend(budget, doc));
+      if (spent.includes(false)) return false;
     }
-    if (!records.isDone) return false;
     await ctx.db.delete("turns", turn._id);
     if (!left) return false;
   }
