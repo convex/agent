@@ -1,0 +1,352 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { ConvexError, v } from "convex/values";
+import {
+  defineSchema,
+  defineTable,
+  makeFunctionReference,
+  type FunctionReference,
+} from "convex/server";
+import { defineTestApp } from "convex-test";
+import type { LanguageModelV4StreamPart } from "@ai-sdk/provider";
+import { stepCountIs } from "ai";
+import { z } from "zod/v4";
+import componentTest from "../../test.js";
+import {
+  abortStream,
+  Agent,
+  createThread,
+  createTool,
+  mockModel,
+  type GenerateAction,
+} from "../index.js";
+import type { MessageDoc } from "../../validators.js";
+
+const usage = {
+  inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 1, text: 1, reasoning: 0 },
+};
+const answer = (text: string): LanguageModelV4StreamPart[] => [
+  { type: "stream-start", warnings: [] },
+  { type: "text-start", id: "t" },
+  { type: "text-delta", id: "t", delta: text },
+  { type: "text-end", id: "t" },
+  { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage },
+];
+const call = (
+  toolName: string,
+  input: object = {},
+): LanguageModelV4StreamPart[] => [
+  { type: "stream-start", warnings: [] },
+  {
+    type: "tool-call",
+    toolCallId: `${toolName}1`,
+    toolName,
+    input: JSON.stringify(input),
+  },
+  { type: "finish", finishReason: { unified: "tool-calls", raw: "" }, usage },
+];
+// A step's parts, an error the model call throws, or a stream that sends
+// some parts and then errors, as a dropped connection does.
+type Step =
+  | LanguageModelV4StreamPart[]
+  | Error
+  | { parts: LanguageModelV4StreamPart[]; cut: Error };
+let steps: Step[] = [];
+let modelCalls = 0;
+let lookups = 0;
+// Armed, the next lookup's output fails its generation after the tool ran:
+// its step is cut off before its save.
+let cutAfterLookup = false;
+
+const app = defineTestApp({
+  schema: defineSchema({ orders: defineTable({ item: v.string() }) }),
+  components: { agent: componentTest },
+});
+const components = app.components;
+const placeRef = makeFunctionReference<"mutation">(
+  "chat:place",
+) as unknown as FunctionReference<
+  "mutation",
+  "internal",
+  { item: string },
+  string
+>;
+const chat = new Agent(components.agent, {
+  name: "chat",
+  languageModel: mockModel({
+    doStream: async () => {
+      modelCalls++;
+      const step = steps.shift() ?? new Error("no step queued");
+      if (step instanceof Error) throw step;
+      const parts = [...(Array.isArray(step) ? step : step.parts)];
+      return {
+        stream: new ReadableStream<LanguageModelV4StreamPart>({
+          async pull(c) {
+            const part = parts.shift();
+            if (part) c.enqueue(part);
+            else if (Array.isArray(step)) c.close();
+            else c.error(step.cut);
+          },
+        }),
+      };
+    },
+  }),
+  tools: {
+    place: createTool({
+      inputSchema: z.object({ item: z.string() }),
+      mutation: placeRef,
+    }),
+    lookup: createTool({
+      inputSchema: z.object({}),
+      execute: async () => {
+        lookups++;
+        return "found";
+      },
+      toModelOutput: () => {
+        if (cutAfterLookup) {
+          cutAfterLookup = false;
+          throw new Error("cut off");
+        }
+        return { type: "text", value: "found" };
+      },
+    }),
+  },
+  stopWhen: stepCountIs(3),
+});
+const { createTest } = app.defineModules({
+  chat: {
+    respond: chat.generateAction(),
+    manual: chat.generateAction({ retryFailures: false }),
+    repaired: chat.generateAction({
+      repairToolCall: async ({ toolCall }) => ({
+        ...toolCall,
+        toolName: "lookup",
+      }),
+    }),
+    place: app.internalMutation({
+      args: { item: v.string() },
+      handler: async (ctx, order) => {
+        await ctx.db.insert("orders", order);
+        return `placed ${order.item}`;
+      },
+    }),
+  },
+});
+const job = (name: string) =>
+  makeFunctionReference<"action">(`chat:${name}`) as unknown as GenerateAction;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  steps = [];
+  modelCalls = 0;
+  lookups = 0;
+  cutAfterLookup = false;
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+async function sent(name = "respond") {
+  const t = createTest();
+  const threadId = await t.mutation((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  await t.mutation((ctx) =>
+    chat.saveMessage(ctx, { threadId, prompt: "Go.", generate: job(name) }),
+  );
+  return {
+    /** Runs what is due now, and nothing that waits for a delay. */
+    now: () => t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1)),
+    /** Runs everything, however far in the future. */
+    drain: () => t.finishAllScheduledFunctions(vi.runAllTimers),
+    replies: async () =>
+      (
+        (
+          await t.query((ctx) =>
+            ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+              threadId,
+              order: "asc",
+            }),
+          )
+        ).page as MessageDoc[]
+      )
+        .filter((m) => m.message?.role === "assistant")
+        .map((m) => [m.status, m.text]),
+    orders: () => t.run((ctx) => ctx.db.query("orders").collect()),
+    retry: () => t.mutation((ctx) => chat.retryGeneration(ctx, { threadId })),
+    stop: () =>
+      t.mutation((ctx) =>
+        abortStream(ctx, components.agent, {
+          threadId,
+          order: 0,
+          reason: "Stopped by user",
+        }),
+      ),
+  };
+}
+
+test("a model stream that broke partway runs again, its reply failed until then", async () => {
+  const s = await sent();
+  steps.push(
+    {
+      parts: answer("Half an answer").slice(0, 3),
+      cut: new Error("terminated"),
+    },
+    answer("Hello."),
+  );
+  await s.now();
+  const between = await s.replies();
+  await s.drain();
+  expect({ between, after: await s.replies(), modelCalls }).toEqual({
+    between: [["failed", "Half an "]],
+    after: [["success", "Hello."]],
+    modelCalls: 2,
+  });
+});
+
+test("a mutation tool runs once across an automatic retry", async () => {
+  const s = await sent();
+  steps.push(
+    call("place", { item: "book" }),
+    new Error("socket hang up"),
+    answer("Placed."),
+  );
+  await s.drain();
+  expect({
+    modelCalls,
+    orders: (await s.orders()).length,
+    replies: await s.replies(),
+  }).toEqual({
+    modelCalls: 3,
+    orders: 1,
+    replies: [
+      ["success", undefined],
+      ["success", "Placed."],
+    ],
+  });
+});
+
+test("a step cut off after an execute tool ran waits for retryGeneration", async () => {
+  const s = await sent();
+  cutAfterLookup = true;
+  steps.push(call("lookup"), answer("Found."));
+  await s.drain();
+  const before = { modelCalls, lookups, replies: await s.replies() };
+  const retried = await s.retry();
+  await s.drain();
+  expect({ before, retried, replies: await s.replies() }).toEqual({
+    before: { modelCalls: 1, lookups: 1, replies: [["failed", undefined]] },
+    retried: true,
+    replies: [["success", "Found."]],
+  });
+});
+
+test("the reply fails after the last automatic retry, and retryGeneration still runs it", async () => {
+  const s = await sent();
+  steps.push(...[1, 2, 3].map((n) => new Error(`down ${n}`)), answer("Hello."));
+  await s.drain();
+  const failed = { modelCalls, replies: await s.replies() };
+  const retried = await s.retry();
+  await s.drain();
+  expect({ failed, retried, modelCalls, replies: await s.replies() }).toEqual({
+    failed: { modelCalls: 3, replies: [["failed", undefined]] },
+    retried: true,
+    modelCalls: 4,
+    replies: [["success", "Hello."]],
+  });
+});
+
+test("retryGeneration during the delay runs the job at once, and only once", async () => {
+  const s = await sent();
+  steps.push(new Error("socket hang up"), answer("Hello."), answer("Twice."));
+  await s.now();
+  const retried = await s.retry();
+  await s.now();
+  const soon = await s.replies();
+  await s.drain();
+  expect({ retried, soon, modelCalls }).toEqual({
+    retried: true,
+    soon: [["success", "Hello."]],
+    modelCalls: 2,
+  });
+});
+
+test("a stop during the delay keeps the text and the job never runs again", async () => {
+  const s = await sent();
+  steps.push(
+    {
+      parts: answer("Half an answer").slice(0, 3),
+      cut: new Error("terminated"),
+    },
+    answer("Hello."),
+  );
+  await s.now();
+  await s.stop();
+  await s.drain();
+  expect({ modelCalls, replies: await s.replies() }).toEqual({
+    modelCalls: 1,
+    replies: [["failed", "Half an "]],
+  });
+});
+
+test("a ConvexError, like AI Budget's refusal, waits for retryGeneration", async () => {
+  const refused = await sent();
+  steps.push(new ConvexError({ kind: "AIBudgetLimit", reason: "Over" }));
+  steps.push(answer("Hello."));
+  await refused.drain();
+  const before = modelCalls;
+  const retried = await refused.retry();
+  await refused.drain();
+  expect({
+    before,
+    retried,
+    replies: await refused.replies(),
+  }).toEqual({
+    before: 1,
+    retried: true,
+    replies: [["success", "Hello."]],
+  });
+});
+
+test("retryFailures: false leaves a failure to retryGeneration", async () => {
+  const s = await sent("manual");
+  steps.push(new Error("socket hang up"), answer("Hello."));
+  await s.drain();
+  const afterFailure = modelCalls;
+  const retried = await s.retry();
+  await s.drain();
+  expect({ afterFailure, retried, replies: await s.replies() }).toEqual({
+    afterFailure: 1,
+    retried: true,
+    replies: [["success", "Hello."]],
+  });
+});
+
+test("a repaired call of an execute tool waits for retryGeneration", async () => {
+  const s = await sent("repaired");
+  cutAfterLookup = true;
+  steps.push(call("lookUp"), call("lookUp"), answer("Found."));
+  await s.drain();
+  expect({ modelCalls, lookups }).toEqual({ modelCalls: 1, lookups: 1 });
+});
+
+test("a timeout runs again by itself, even after a step that ran an execute tool", async () => {
+  const s = await sent();
+  steps.push(
+    call("lookup"),
+    new DOMException("The operation timed out.", "TimeoutError"),
+    answer("Found."),
+  );
+  await s.drain();
+  expect({ modelCalls, lookups, replies: await s.replies() }).toEqual({
+    modelCalls: 3,
+    lookups: 1,
+    replies: [
+      ["success", undefined],
+      ["success", "Found."],
+    ],
+  });
+});
