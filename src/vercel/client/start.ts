@@ -527,6 +527,7 @@ export async function startTurnGeneration<
           promptMessageId: args.promptMessageId,
           storageOptions: { saveMessages },
           generationId,
+          replyKey,
           reuseReply: regenerate ? undefined : replyKey,
           replaceReply:
             regenerate && reply

@@ -36,6 +36,8 @@ export async function saveInputMessages(
     /** Starts the generation's stream with its pending message. */
     createStream?: Parameters<typeof saveAgentMessages>[2]["createStream"];
     generationId?: string;
+    /** The call's replyKey, kept on the reply's pending row. */
+    replyKey?: string;
     /** The call's replyKey, if it takes a finished reply over a new one. */
     reuseReply?: string;
     /** The reply a call with `regenerate: true` deletes. */
@@ -108,6 +110,7 @@ export async function saveInputMessages(
     onSaveMessages: args.onSaveMessagesHandle,
     createStream: args.createStream,
     generationId: args.generationId,
+    replyKey: args.replyKey,
     reuseReply: args.reuseReply,
     replaceReply: args.replaceReply,
     turn: args.turn,

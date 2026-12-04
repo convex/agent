@@ -679,34 +679,24 @@ async function finishedReply(
       }
     }
   }
-  if (!reply || !endsReply(reply)) return null;
+  if (reply?.message?.role !== "assistant") return null;
+  // A generation still running, or cut off, holds a pending row of the reply:
+  // one that ended doesn't, whether it answered or waits on the app.
+  const open = await pendingAt(ctx, { threadId, order: prompt.order });
+  if (
+    open.some(
+      (row) =>
+        row.replyKey === reuseReply && row.parentMessageId === promptMessageId,
+    )
+  ) {
+    return null;
+  }
   if (finishesAnswer(reply)) return reply;
+  // A reply waiting on the app continues once a decision or output answers it.
   for await (const row of after(true, reply.stepOrder)) {
     if (row.parentMessageId === reply._id) return null;
   }
   return reply;
-}
-
-/**
- * Whether a reply whose newest row is `row` ended its generation: with an
- * answer, or with calls that each wait on an approval decision. A call whose
- * result wasn't saved, like one a crash cut off, ended nothing.
- */
-function endsReply(row: Doc<"messages">) {
-  const message = row.message;
-  if (message?.role !== "assistant") return false;
-  if (typeof message.content === "string" || finishesAnswer(row)) return true;
-  const asked = new Set(
-    message.content.flatMap((part) =>
-      part.type === "tool-approval-request" ? [part.toolCallId] : [],
-    ),
-  );
-  return message.content.every(
-    (part) =>
-      part.type !== "tool-call" ||
-      part.providerExecuted ||
-      asked.has(part.toolCallId),
-  );
 }
 
 export type Saved = {
@@ -1079,7 +1069,7 @@ export async function addMessagesHandler(
 
 /** The pending messages at an order: few, as each generation has one. */
 export async function pendingAt(
-  ctx: MutationCtx,
+  ctx: QueryCtx,
   at: { threadId: Id<"threads">; order: number },
 ) {
   const rows = await Promise.all(

@@ -28,7 +28,9 @@ const all = async <T>(stream: AsyncIterable<T>) => {
 /** An agent whose model gives these outputs in order, at a saved prompt. */
 async function setup(...outputs: (LanguageModelV4Content[] | Error)[]) {
   const t = createTest();
-  const counts = { model: 0, lookup: 0, guarded: 0, usage: 0 };
+  const counts = { model: 0, lookup: 0, guarded: 0, usage: 0, slow: 0 };
+  // The first slow call hangs, as the call of an action that died does.
+  const cut = { started: () => {} };
   const next = () => {
     const output = outputs[counts.model++] ?? new Error("no output queued");
     if (output instanceof Error) throw output;
@@ -79,6 +81,17 @@ async function setup(...outputs: (LanguageModelV4Content[] | Error)[]) {
             return "found";
           },
         }),
+        ask: createTool({ inputSchema: z.object({}) }),
+        slow: createTool({
+          inputSchema: z.object({}),
+          execute: async () => {
+            if (counts.slow++ === 0) {
+              cut.started();
+              await new Promise(() => {});
+            }
+            return "slow";
+          },
+        }),
         guarded: createTool({
           inputSchema: z.object({}),
           needsApproval: true,
@@ -100,6 +113,7 @@ async function setup(...outputs: (LanguageModelV4Content[] | Error)[]) {
   return {
     t,
     counts,
+    cut,
     agent,
     other: make("b"),
     threadId,
@@ -132,7 +146,13 @@ async function setup(...outputs: (LanguageModelV4Content[] | Error)[]) {
 test("a retry after the reply was saved returns it: no model call, no usage, no second reply", async () => {
   const s = await setup(text("First"), text("Second"));
   expect([await s.generate(), await s.generate()]).toEqual(["First", "First"]);
-  expect(s.counts).toEqual({ model: 1, lookup: 0, guarded: 0, usage: 1 });
+  expect(s.counts).toEqual({
+    model: 1,
+    lookup: 0,
+    guarded: 0,
+    usage: 1,
+    slow: 0,
+  });
   expect(await s.rows()).toEqual([
     ["user", "success", "Go"],
     ["assistant", "success", "First"],
@@ -245,35 +265,20 @@ test("regenerate: true keeps another agent's stream", async () => {
   expect((await streams()).sort()).toEqual(["a", "b"]);
 });
 
-test("a retry after a crash mid-tool runs the call again instead of returning it", async () => {
-  const s = await setup(call("lookup"), text("Done"));
-  // What a crash between the call's save and its result's leaves.
-  await s.t.mutation((ctx) =>
-    ctx.runMutation(components.agent.messages.addMessages, {
-      threadId: s.threadId,
-      ...s.at,
-      agentName: "a",
-      replyKey: `text:agent:${JSON.stringify("a")}`,
-      messages: [
-        {
-          message: {
-            role: "assistant",
-            content: [
-              {
-                type: "tool-call",
-                toolCallId: "lookup0",
-                toolName: "lookup",
-                input: {},
-              },
-            ],
-          },
-        },
-      ],
-      failPendingSteps: false,
-    }),
-  );
+test("a retry after its action died mid-tool runs the call again", async () => {
+  const s = await setup(call("slow"), call("slow"), text("Done"));
+  const started = new Promise<void>((resolve) => (s.cut.started = resolve));
+  void s.generate().catch(() => {});
+  await started;
   expect(await s.generate()).toBe("Done");
-  expect(s.counts).toMatchObject({ model: 2, lookup: 1 });
+  expect(s.counts).toMatchObject({ model: 3, slow: 2 });
+});
+
+test("a retry of a reply waiting on a client tool's output returns it", async () => {
+  const s = await setup(call("ask"), text("Again"));
+  await s.generate();
+  await s.generate();
+  expect(s.counts.model).toBe(1);
 });
 
 test("regenerate: true replaces a reply saved before replies had keys, and a follow-up keeps it", async () => {
