@@ -824,12 +824,12 @@ describe("a plain reply ended by something other than its writer", () => {
     ]);
   });
 
-  test("is heard once, without text, when what follows its last save is more than its own row, and a retry's steps follow it", async () => {
+  test("is heard once, with only its own row's text, when what follows its last save is more than its own row, and a retry's steps follow it", async () => {
     const { t, threadId, reply, endings } = await streamedReply(true);
     await t.mutation(api.hook.streamed, { threadId, retryAt: reply.promptId });
     expect(await endings()).toEqual([
       ["pending", undefined],
-      ["failed", undefined],
+      ["failed", "Theirs."],
     ]);
     const { page } = await t.query(component.messages.listMessagesByThreadId, {
       threadId,
@@ -838,7 +838,7 @@ describe("a plain reply ended by something other than its writer", () => {
     });
     expect(page.map((m) => [m.status, m.text])).toEqual([
       ["success", "Go."],
-      ["failed", undefined],
+      ["failed", "Theirs."],
       ["failed", "Theirs."],
     ]);
   });

@@ -1256,15 +1256,22 @@ export const _fillEnded = internalMutation({
     if (filling && (turn === null || turn.generations === begun)) {
       let recovered = null;
       try {
+        // Rows saved since at its order, like a retry's, would come between
+        // it and the rest of its step: then only its own row is filled.
+        const followed = await getMaxMessage(
+          ctx,
+          reply.threadId,
+          reply.order,
+          reply.stepOrder,
+        );
         const transactionLimits = await recoveryLimits(ctx);
-        // Only the reply's own row: rows saved since order after it.
         recovered = await ctx.runMutation(
           internal.messages._recoverReply,
           {
             messageId,
             result: { status: "failed", error },
             streams: [stream],
-            maxMessages: 1,
+            ...(followed ? { maxMessages: 1 } : {}),
           },
           { transactionLimits },
         );
@@ -1275,7 +1282,10 @@ export const _fillEnded = internalMutation({
       await reportSavedMessages(
         ctx,
         onSaveMessages,
-        (recovered ?? [reply]).map((doc) => ({ kind: "update", doc })),
+        (recovered ?? [reply]).map((doc) => ({
+          kind: doc._id === messageId ? "update" : "insert",
+          doc,
+        })),
       );
     }
     await scheduleStreamCleanup(ctx, stream);
@@ -1396,9 +1406,9 @@ const RECOVERY_METRICS = [
 ] as const;
 
 /**
- * Writes what a pending reply's streams carried into it, or throws and
- * writes nothing. Null when its streams carried nothing. More messages than
- * `maxMessages` is a failure too.
+ * Writes what a pending reply's streams carried into it, and the rows after
+ * it, up to `maxMessages`, or throws and writes nothing. Null when its streams
+ * carried nothing.
  */
 export const _recoverReply = internalMutation({
   args: {
@@ -1419,15 +1429,10 @@ export const _recoverReply = internalMutation({
       );
     }
     if (messages.length === 0) return null;
-    if (maxMessages !== undefined && messages.length > maxMessages) {
-      throw new Error(
-        `Recovered ${messages.length} messages, more than ${maxMessages}`,
-      );
-    }
     const saved = await addMessagesHandler(
       ctx,
       {
-        messages,
+        messages: messages.slice(0, maxMessages),
         threadId: message.threadId,
         agentName: message.agentName,
         failPendingSteps: false,
