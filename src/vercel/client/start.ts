@@ -613,6 +613,7 @@ export async function startTurnGeneration<
     turn,
     content: [],
     repairs: new Map(),
+    ran: new Set(),
     known: plan?.known[0] ?? new Map(),
   };
   // The SDK's verdict on each repair: a call it refused is invalid.

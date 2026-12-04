@@ -524,9 +524,11 @@ async function runRecorded(
       : { step }),
     handle: await createFunctionHandle(ref),
     args,
-    // The SDK runs only a call it accepted.
     content: recordable(
-      acceptedContent(generation!, (id) => id === options.toolCallId),
+      acceptedContent(
+        generation!,
+        (id) => id === options.toolCallId || generation!.ran.has(id),
+      ),
     ),
     toolCallId: options.toolCallId,
   });
@@ -571,6 +573,7 @@ export function wrapTools(
               input: unknown,
               options: ToolExecutionOptions<any>,
             ) {
+              generation.ran.add(options.toolCallId);
               const known = replayed(options.toolCallId);
               if (known) {
                 yield known.output;
@@ -584,6 +587,7 @@ export function wrapTools(
               ) as AsyncIterable<unknown>;
             }
           : function (input: unknown, options: ToolExecutionOptions<any>) {
+              generation.ran.add(options.toolCallId);
               try {
                 const known = replayed(options.toolCallId);
                 if (known) return Promise.resolve(known.output);

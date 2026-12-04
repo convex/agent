@@ -1000,6 +1000,80 @@ test("a replayed call its repair left invalid sends the next real step the promp
   await s.drain();
   expect(prompts[1]).toEqual(prompts[0]);
 });
+test("a crashed step's two repaired mutation calls both replay as repaired, without repairing either again", async () => {
+  const crashed = gate();
+  let crashAfter: string | undefined;
+  const repaired: string[] = [];
+  const repairToolCall: ToolCallRepairFunction<ToolSet> = async ({
+    toolCall,
+  }) => {
+    repaired.push(toolCall.toolCallId);
+    const { title } = JSON.parse(toolCall.input) as { title: string };
+    return { ...toolCall, input: JSON.stringify({ item: title }) };
+  };
+  const tools = {
+    hold: around(
+      createTool({
+        inputSchema: z.object({ item: z.string() }),
+        mutation: placeRef,
+      }),
+      async (call, { item }) => {
+        const out = await call();
+        if (item === crashAfter) {
+          crashAfter = undefined;
+          crashed.open();
+          await forever;
+        }
+        return out;
+      },
+    ),
+  };
+  const prompts: unknown[] = [];
+  const run = async (
+    ctx: ActionCtx,
+    ids: Ids,
+    contentSteps: LanguageModelV4Content[][],
+  ) => {
+    const model = mockModel({ contentSteps });
+    const doStream = model.doStream.bind(model);
+    model.doStream = (o) => (prompts.push(o.prompt), doStream(o));
+    const r = await chat.streamText(
+      ctx,
+      { threadId: ids.threadId },
+      { ...turnOf(ids), model, tools, repairToolCall },
+      deltas,
+    );
+    await r.consumeStream();
+  };
+  const step0: LanguageModelV4Content[] = ["h1", "h2"].map((id) => ({
+    type: "tool-call",
+    toolCallId: id,
+    toolName: "hold",
+    input: JSON.stringify({ title: id }),
+  }));
+  const done: LanguageModelV4Content[] = [{ type: "text", text: "Done." }];
+  job.push((ctx, ids) => run(ctx, ids, [step0, done]));
+  const live = await sent(custom);
+  await live.drain();
+  const asLive = prompts.at(-1);
+  crashAfter = "h2";
+  job.push(async (ctx, ids) => {
+    void run(ctx, ids, [step0]).catch(() => {});
+    await crashed.opened;
+    throw new Error("job died mid-tool");
+  });
+  job.push((ctx, ids) => run(ctx, ids, [done]));
+  const s = await sent(custom);
+  await s.drain();
+  repaired.length = 0;
+  await s.retry();
+  await s.drain();
+  expect({
+    orders: (await s.orders()).map((o) => o.item),
+    repaired,
+    prompt: prompts.at(-1),
+  }).toEqual({ orders: ["h1", "h2"], repaired: [], prompt: asLive });
+});
 
 test("a replayed mutation tool's ConvexError reaches the next real step as the live run's model got it", async () => {
   const prompts: unknown[] = [];

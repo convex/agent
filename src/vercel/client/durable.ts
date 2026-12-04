@@ -143,6 +143,8 @@ export type GenerationState = {
   content: LanguageModelV4Content[];
   /** The current step's repaired calls, by the model's call they repair. */
   repairs: Map<string, LanguageModelV4ToolCall>;
+  /** The current step's calls the SDK ran: it runs only a call it accepted. */
+  ran: Set<string>;
   /** The current step started an `execute` tool, which a rerun runs again. */
   executed?: boolean;
   /**
@@ -472,6 +474,7 @@ function recording(
   wrapped.doGenerate = async (options) => {
     state.content = [];
     state.repairs = new Map();
+    state.ran = new Set();
     const result = await model.doGenerate(options);
     state.content = result.content.filter(kept);
     return result;
@@ -479,6 +482,7 @@ function recording(
   wrapped.doStream = async (options) => {
     state.content = [];
     state.repairs = new Map();
+    state.ran = new Set();
     const result = await model.doStream(options);
     const open = new Map<
       string,
