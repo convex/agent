@@ -539,7 +539,8 @@ export async function startTurnGeneration<
             generation: turn?.generation,
             result,
             onSaveMessages,
-            failure: plan && failureOf(ended.cause),
+            failure:
+              plan && failureOf(ended.cause, { executed: generation.executed }),
           });
         } else if (messageId) {
           await ctx.runMutation(component.messages.finalizeMessage, {
@@ -625,6 +626,7 @@ export async function startTurnGeneration<
     : (_: number, chosen: LanguageModel) => chosen;
   const prepareStep = async (step: PrepareStepArgs) => {
     const at = step.stepNumber;
+    generation.executed = false;
     // A refused AI SDK call's approved call results are its refusal: it saves
     // none, and fails here before it can take the generation's one call.
     if (claims && at === 0) {

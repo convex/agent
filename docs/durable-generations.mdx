@@ -71,6 +71,28 @@ export const respond = agent.generateAction({
 its own return, which is how the component tells a job that returned from one
 that crashed.
 
+## Automatic retries
+
+A turn whose generation failed, such as a model stream that broke partway, or
+whose job threw before its generation began, runs again by itself after 2
+seconds, then after 10. A reply it left shows as failed until then. These are
+left to `retryGeneration` instead:
+
+- a `ConvexError`, such as a rate limit's or a spending limit's
+- a step cut off after one of its `execute` tools started, which a retry runs
+  again
+- a job that crashed without recording its return
+
+The delays count every time the turn ran again, `retryGeneration`'s included: a
+first failure waits 2 seconds, one after the turn ran again once waits 10, and
+one after it ran again twice waits for `retryGeneration`.
+
+To leave every failure to `retryGeneration`, pass `retryFailures: false`:
+
+```ts
+export const respond = agent.generateAction({ retryFailures: false });
+```
+
 ## Retrying and stopping
 
 ```ts
@@ -86,11 +108,12 @@ await abortStream(ctx, components.agent, {
 ```
 
 `retryGeneration` runs the thread's newest turn again if its job crashed or
-threw, up to twice, and up to twice again for each continuation after an
-approval. It returns true when the turn's job runs after the call, scheduled
-again or still running, and false when the turn is answered, waiting on an
-approval, stopped or out of retries. Pass `promptMessageId` to retry a specific
-prompt's turn.
+threw. A turn runs again at most four times, counting automatic retries, and
+four more for each continuation after an approval. Called while an automatic
+retry waits, it runs that retry at once. It returns true when the turn's job
+runs after the call, scheduled again or still running, and false when the turn
+is answered, waiting on an approval, stopped or out of retries. Pass
+`promptMessageId` to retry a specific prompt's turn.
 
 On a retry, the steps the generation finished are replayed from what was saved,
 with no model call and no tool run again. A step that was cut off runs again on

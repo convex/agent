@@ -549,6 +549,7 @@ export function wrapTools(
         continue;
       }
       const out: Tool = { ...own };
+      const reruns = !(MUTATION in tool);
       // A replayed step's calls give the model what they gave it, errors
       // included, with toModelOutput applied once; a crashed step's
       // unrecorded calls run again. An error rethrows its recorded text, which
@@ -571,6 +572,7 @@ export function wrapTools(
                 yield known.output;
                 return;
               }
+              if (reruns) generation.executed = true;
               yield* execute.call(
                 out,
                 input,
@@ -584,6 +586,7 @@ export function wrapTools(
               } catch (error) {
                 return Promise.reject(error);
               }
+              if (reruns) generation.executed = true;
               return execute.call(out, input, options);
             }
       ) as typeof execute;
