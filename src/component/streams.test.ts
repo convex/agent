@@ -1247,7 +1247,7 @@ describe("plain streams with their pending message", () => {
   const cutStep = twoSteps.slice(0, 3);
   async function streamedReply(
     t: ReturnType<typeof initConvexTest>,
-    parts = twoSteps,
+    parts: object[] = twoSteps,
   ) {
     const thread = await t.mutation(api.threads.createThread, {});
     const threadId = thread._id as Id<"threads">;
@@ -1335,6 +1335,45 @@ describe("plain streams with their pending message", () => {
       "aborted",
     ]);
   });
+  test.each(["times out", "is stopped and cleaned up"] as const)(
+    "a plain reply whose stream %s after a tool returned keeps its text and the result, as its writer's own save would",
+    async (end) => {
+      vi.useFakeTimers();
+      const t = initConvexTest();
+      const { threadId, reply, streamId } = await streamedReply(t, [
+        ...cutStep,
+        { type: "text-end", id: "t" },
+        ...["a", "b"].map((toolCallId) => ({
+          type: "tool-input-available",
+          toolCallId,
+          toolName: "lookup",
+          input: {},
+        })),
+        { type: "tool-output-available", toolCallId: "a", output: "Found." },
+      ]);
+      if (end === "times out") {
+        await t.mutation(internal.streams.timeoutStream, { streamId });
+      } else {
+        await t.mutation(api.streams.abortByOrder, {
+          threadId,
+          order: reply.order,
+          reason: "Stopped",
+        });
+      }
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      const { page } = await t.query(api.messages.listMessagesByThreadId, {
+        threadId,
+        order: "asc",
+      });
+      const error = end === "times out" ? "Stream timed out" : "Stopped";
+      expect(
+        page.slice(1).map((m) => [m.status, m.error, m.message?.role, m.text]),
+      ).toEqual([
+        ["failed", error, "assistant", "Theirs."],
+        ["failed", error, "tool", undefined],
+      ]);
+    },
+  );
   test("deleting a live plain stream whose reply is pending reads none of its deltas, which its writer may still be adding", async () => {
     const t = initConvexTest();
     const { streamId } = await streamedReply(t);
