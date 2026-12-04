@@ -1789,6 +1789,14 @@ export async function approvalClaim(
     .unique();
 }
 
+/**
+ * A mutation tool's call claimed under its request's step passes to a retry:
+ * its run is recorded under that key. Any other claim stays its claimant's.
+ */
+function passesToRetry(claim: Doc<"approvalClaims">) {
+  return claim.tool === "mutation" && claim.key !== undefined;
+}
+
 /** The row holding an approval's decision, as a tool message. */
 async function decisionRow(
   ctx: QueryCtx,
@@ -1884,9 +1892,7 @@ export const claimApproval = mutation({
     // claim's key passes to this generation. Its earlier claimer's run is
     // refused from now on, and a run it committed is read from its record.
     if (claim) {
-      if (tool !== "mutation" || !claim.key) {
-        return { kind: "refused" as const };
-      }
+      if (!passesToRetry(claim)) return { kind: "refused" as const };
       await ctx.db.patch("approvalClaims", claim._id, {
         generationId: args.generationId,
       });
@@ -1898,6 +1904,7 @@ export const claimApproval = mutation({
       messageId: args.messageId,
       generationId: args.generationId,
       key,
+      tool,
     });
     if (tool === "execute" && runner?.openStep !== undefined) {
       await generations.hold(ctx, runner, runner.openStep);
@@ -1971,7 +1978,9 @@ export const answerApprovals = mutation({
         (p) => p.type === "tool-result" && p.toolCallId === part.toolCallId,
       );
       const byClaimant = claim?.generationId === args.generationId;
-      if ((at !== -1 || claim?.key) && !byClaimant) continue;
+      if ((at !== -1 || (claim && passesToRetry(claim))) && !byClaimant) {
+        continue;
+      }
       row.content =
         at === -1
           ? [...row.content, part]
@@ -2167,7 +2176,7 @@ async function copyApprovalClaims(
     if (claim?.messageId !== source._id) continue;
     if (await approvalClaim(ctx, targetThreadId, part.approvalId)) continue;
     await ctx.db.insert("approvalClaims", {
-      ...pick(claim, ["approvalId", "generationId"]),
+      ...pick(claim, ["approvalId", "generationId", "tool"]),
       threadId: targetThreadId,
       messageId: copyId,
     });

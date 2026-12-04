@@ -319,6 +319,8 @@ export const schema = defineSchema({
     generationId: v.string(),
     // A turn's request's: the step that asked for it, which records its run.
     key: v.optional(v.object({ turnId: v.id("turns"), step: v.number() })),
+    // Unset on claims written before 0.7.12-beta.1.
+    tool: v.optional(v.union(v.literal("execute"), v.literal("mutation"))),
   }).index("threadId_approvalId", ["threadId", "approvalId"]),
   // To authenticate playground usage
   // Delete a key to invalidate it
