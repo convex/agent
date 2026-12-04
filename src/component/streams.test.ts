@@ -1595,6 +1595,86 @@ describe("plain streams with their pending message", () => {
       ],
     ]);
   });
+  test("a stopped reply's row an app edited after the fill keeps the edit when its writer saves the step late", async () => {
+    vi.useFakeTimers();
+    const t = initConvexTest();
+    const { threadId, prompt, reply } = await streamedReply(t, [
+      ...cutStep,
+      { type: "text-end", id: "t" },
+      {
+        type: "tool-input-available",
+        toolCallId: "a",
+        toolName: "lookup",
+        input: {},
+      },
+      { type: "tool-output-available", toolCallId: "a", output: "Found." },
+    ]);
+    await t.mutation(api.streams.abortByOrder, {
+      threadId,
+      order: reply.order,
+      reason: "Stopped",
+    });
+    const result = (value: string) => ({
+      role: "tool" as const,
+      content: [
+        {
+          type: "tool-result" as const,
+          toolCallId: "a",
+          toolName: "lookup",
+          output: { type: "text" as const, value },
+        },
+      ],
+    });
+    const filled = await t.query(api.messages.listMessagesByThreadId, {
+      threadId,
+      order: "asc",
+    });
+    await t.mutation(api.messages.updateMessage, {
+      messageId: filled.page[2]._id as Id<"messages">,
+      patch: { message: result("Edited.") },
+    });
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      promptMessageId: prompt._id as Id<"messages">,
+      pendingMessageId: reply._id as Id<"messages">,
+      messages: [
+        {
+          message: {
+            role: "assistant",
+            content: [
+              { type: "text", text: "Theirs, saved." },
+              {
+                type: "tool-call",
+                toolCallId: "a",
+                toolName: "lookup",
+                input: {},
+              },
+            ],
+          },
+        },
+        { message: result("Found, saved.") },
+      ],
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const { page } = await t.query(api.messages.listMessagesByThreadId, {
+      threadId,
+      order: "asc",
+    });
+    expect(
+      page
+        .slice(1)
+        .map((m) => [
+          m.message?.role,
+          m.text ??
+            (m.message?.content as { output?: { value: string } }[])[0]?.output
+              ?.value,
+        ]),
+    ).toEqual([
+      ["assistant", "Theirs, saved."],
+      ["tool", "Edited."],
+      ["tool", "Found, saved."],
+    ]);
+  });
   test("a turn row's ending whose fill a later generation skips is still reported, failed", async () => {
     vi.useFakeTimers();
     const t = initConvexTest();
