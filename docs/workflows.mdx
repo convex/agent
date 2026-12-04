@@ -175,8 +175,8 @@ export const supportAgentWorkflow = workflow.define({
       internal.example.getSupport,
       { threadId, userId, promptMessageId: messageId },
       // Passing in a promptMessageId allows us to safely retry the step.
-      // If it fails partway, the retry will re-use the same prompt message and
-      // any existing responses.
+      // If it fails partway, the retry continues from the steps it saved. If it
+      // already answered, the retry returns that reply.
       { retry: true },
     );
     const { output } = await step.runAction(

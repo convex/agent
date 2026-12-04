@@ -120,7 +120,9 @@ const generate = app.action({
       .generateText(
         ctx,
         { threadId },
-        promptMessageId ? { promptMessageId } : { prompt: "hello" },
+        promptMessageId
+          ? { promptMessageId, regenerate: true }
+          : { prompt: "hello" },
       )
       .catch((e) => {
         if (!opts.fails) throw e;

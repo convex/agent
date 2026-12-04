@@ -39,9 +39,12 @@ import { errorToString } from "./utils.js";
 export type Resume = {
   generationId: string;
   generation: number;
-  turnId: string;
+  /** None for a plain generation, which replays a finished reply. */
+  turnId?: string;
   promptMessageId: string;
   order: number;
+  /** A plain generation's reply is finished: it replays, and saves nothing. */
+  done?: boolean;
   replay: { step: number; messages: MessageDoc[] }[];
   steps?: { step: number; calls: { content?: LanguageModelV4Content[] }[] }[];
 };

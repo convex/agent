@@ -982,6 +982,9 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           order?: number | "next";
           pendingMessageId?: string;
           promptMessageId?: string;
+          replaceReply?: { key: string; legacyAgentName?: string };
+          replyKey?: string;
+          reuseReply?: string;
           step?: number;
           threadId: string;
           turn?: string;

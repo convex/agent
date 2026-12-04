@@ -1618,7 +1618,7 @@ test("a new turn at a prompt replaces a plain generation's finished answer when 
 });
 
 test.each(["a turn at its reply", "a turn at a client tool's output"] as const)(
-  "a plain generation at a prompt replaces its finished answer with what %s wrote, and their streams",
+  "a plain generation with regenerate: true replaces its finished answer with what %s wrote, and their streams",
   async (at) => {
     const t = createTest();
     const threadId = await t.mutation((ctx) =>
@@ -1628,7 +1628,15 @@ test.each(["a turn at its reply", "a turn at a client tool's output"] as const)(
       chat.saveMessage(ctx, { threadId, prompt: "Go." }),
     );
     const plain = (model: MockModel) =>
-      t.action((ctx) => text(ctx, { threadId, promptMessageId }, model));
+      t.action(async (ctx) => {
+        const result = await chat.streamText(
+          ctx,
+          { threadId },
+          { promptMessageId, model, regenerate: true },
+          { saveStreamDeltas: true },
+        );
+        await result.consumeStream();
+      });
     const docs = async () =>
       (
         await t.query((ctx) =>

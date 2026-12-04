@@ -131,10 +131,11 @@ a few benefits:
   retries, without duplicating the prompt message in the history. If the
   `promptMessageId` is used for multiple generations, a previous response that
   stopped partway, at a tool call or its result, is included as context, so the
-  LLM can continue where it left off. A finished response is replaced by the new
-  one, like the AI SDK's regenerate: its messages are deleted, reported to
-  `onSaveMessages` as deletes. See [workflows](./workflows.mdx) for more
+  LLM can continue where it left off. See [workflows](./workflows.mdx) for more
   details.
+- An action that runs again after it answered returns the reply it saved,
+  without calling the model. See
+  [Retrying a generation](#retrying-a-generation).
 - Thanks to the idempotent guarantees of mutations, the client can safely retry
   mutations for days until they run exactly once. Actions can transiently fail.
 
@@ -177,6 +178,47 @@ export const generateResponseAsync = internalAction({
 Note that the action doesn't need to return anything. All messages are saved by
 default, so any client subscribed to the thread messages will receive the new
 message as it is generated asynchronously.
+
+### Retrying a generation
+
+A call with `promptMessageId` is safe to retry, for example from a Workpool job
+with `retry: true`. If an earlier run failed, the call continues after the steps
+that run saved. If it answered, the call returns the saved reply. It doesn't
+call the model or save a second reply.
+
+To replace the reply with a new one, for example for a "Try again" button, pass
+`regenerate: true`. The old reply's messages are deleted, and reported to
+`onSaveMessages` as deletes:
+
+```ts
+await agent.generateText(
+  ctx,
+  { threadId },
+  { promptMessageId, regenerate: true },
+);
+```
+
+Another agent's reply to the message is separate, and so is a reply to a new
+`prompt` there:
+
+```ts
+await agent.generateText(ctx, { threadId }, { promptMessageId });
+await agent.generateText(
+  ctx,
+  { threadId },
+  { promptMessageId, prompt: "Make it shorter" },
+);
+```
+
+If the same agent replies twice without a new `prompt`, for example with other
+`instructions`, give the second reply a `replyKey`. Without it, the second call
+returns the first reply. Run the calls one after the other: two at once for the
+same message cancel each other.
+
+A tool in a step that was cut off before it was saved runs again. If that isn't
+safe, use a [durable generation](./durable-generations.mdx) with a `mutation`
+tool. A call that stops right after a tool result, at its step limit, hasn't
+answered yet, so running it again continues from there.
 
 ### Generating an object
 

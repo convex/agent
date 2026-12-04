@@ -1,0 +1,525 @@
+import { expect, test } from "vitest";
+import { isStepCount, Output } from "ai";
+import { z } from "zod/v4";
+import type { LanguageModelV4Content } from "@ai-sdk/provider";
+import { Agent, createThread, createTool, listStreams } from "../index.js";
+import { app, components } from "./setup.test.js";
+import { mockModel } from "./mockModel.js";
+import type { ActionCtx } from "./types.js";
+
+const usage = {
+  inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 1, text: 1, reasoning: 0 },
+};
+const { createTest } = app.defineModules({});
+const text = (text: string): LanguageModelV4Content[] => [
+  { type: "text", text },
+];
+const call = (toolName: string): LanguageModelV4Content[] => [
+  { type: "tool-call", toolCallId: `${toolName}1`, toolName, input: "{}" },
+];
+
+const all = async <T>(stream: AsyncIterable<T>) => {
+  const parts: T[] = [];
+  for await (const part of stream) parts.push(part);
+  return parts;
+};
+
+/** An agent whose model gives these outputs in order, at a saved prompt. */
+async function setup(...outputs: (LanguageModelV4Content[] | Error)[]) {
+  const t = createTest();
+  const counts = { model: 0, lookup: 0, guarded: 0, usage: 0, slow: 0 };
+  // The first slow call hangs, as the call of an action that died does.
+  const cut = { started: () => {} };
+  const next = () => {
+    const output = outputs[counts.model++] ?? new Error("no output queued");
+    if (output instanceof Error) throw output;
+    return output;
+  };
+  const finishReason = { unified: "stop" as const, raw: undefined };
+  const languageModel = mockModel({
+    doGenerate: async () => ({
+      content: next(),
+      finishReason,
+      usage,
+      warnings: [],
+    }),
+    doStream: async () => {
+      const content = next();
+      return {
+        stream: new ReadableStream({
+          start(c) {
+            c.enqueue({ type: "stream-start", warnings: [] });
+            for (const part of content) {
+              if (part.type === "tool-call") c.enqueue(part);
+              if (part.type !== "text") continue;
+              c.enqueue({ type: "text-start", id: "t" });
+              c.enqueue({ type: "text-delta", id: "t", delta: part.text });
+              c.enqueue({ type: "text-end", id: "t" });
+            }
+            c.enqueue({ type: "finish", finishReason, usage });
+            c.close();
+          },
+        }),
+      };
+    },
+  });
+  const make = (name: string) =>
+    new Agent(components.agent, {
+      name,
+      languageModel,
+      stopWhen: isStepCount(3),
+      callSettings: { maxRetries: 0 },
+      usageHandler: async () => {
+        counts.usage++;
+      },
+      tools: {
+        lookup: createTool({
+          inputSchema: z.object({}),
+          execute: async () => {
+            counts.lookup++;
+            return "found";
+          },
+        }),
+        ask: createTool({ inputSchema: z.object({}) }),
+        slow: createTool({
+          inputSchema: z.object({}),
+          execute: async () => {
+            if (counts.slow++ === 0) {
+              cut.started();
+              await new Promise(() => {});
+            }
+            return "slow";
+          },
+        }),
+        guarded: createTool({
+          inputSchema: z.object({}),
+          needsApproval: true,
+          execute: async () => {
+            counts.guarded++;
+            return "guarded";
+          },
+        }),
+      },
+    });
+  const agent = make("a");
+  const threadId = await t.mutation((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  const { messageId: promptMessageId } = await t.mutation((ctx) =>
+    agent.saveMessage(ctx, { threadId, prompt: "Go" }),
+  );
+  const at = { promptMessageId };
+  return {
+    t,
+    counts,
+    cut,
+    agent,
+    other: make("b"),
+    threadId,
+    at,
+    run: <T>(body: (ctx: ActionCtx) => Promise<T>) =>
+      t.action((ctx) => body(ctx as unknown as ActionCtx)),
+    generate: (args: object = {}, by = agent) =>
+      t.action(
+        async (ctx) =>
+          (
+            await by.generateText(
+              ctx as unknown as ActionCtx,
+              { threadId },
+              { ...at, ...args },
+            )
+          ).text,
+      ),
+    rows: async () =>
+      (
+        await t.query((ctx) =>
+          ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+            threadId,
+            order: "asc",
+          }),
+        )
+      ).page.map((m) => [m.message?.role, m.status, m.text]),
+  };
+}
+
+test("a retry after the reply was saved returns it: no model call, no usage, no second reply", async () => {
+  const s = await setup(text("First"), text("Second"));
+  expect([await s.generate(), await s.generate()]).toEqual(["First", "First"]);
+  expect(s.counts).toEqual({
+    model: 1,
+    lookup: 0,
+    guarded: 0,
+    usage: 1,
+    slow: 0,
+  });
+  expect(await s.rows()).toEqual([
+    ["user", "success", "Go"],
+    ["assistant", "success", "First"],
+  ]);
+});
+
+test("a retry of a failed reply continues after its saved tool call, and a retry after that returns the reply", async () => {
+  const s = await setup(call("lookup"), new Error("boom"), text("Done"));
+  await expect(s.generate()).rejects.toThrow("boom");
+  expect([await s.generate(), await s.generate()]).toEqual(["Done", "Done"]);
+  expect(s.counts).toMatchObject({ model: 3, lookup: 1 });
+});
+
+test("streamText returns a finished reply too, with saved deltas and generateText's reply", async () => {
+  const s = await setup(text("First"), text("Second"));
+  const stream = () =>
+    s.run(async (ctx) => {
+      const result = await s.agent.streamText(
+        ctx,
+        { threadId: s.threadId },
+        s.at,
+        { saveStreamDeltas: true },
+      );
+      await result.consumeStream();
+      return result.text;
+    });
+  expect([await stream(), await stream(), await s.generate()]).toEqual([
+    "First",
+    "First",
+    "First",
+  ]);
+  expect(s.counts.model).toBe(1);
+  expect(await s.rows()).toHaveLength(2);
+});
+
+test("generateObject returns its finished object, and a text call at the prompt gets its own reply", async () => {
+  const s = await setup(text('{"n":1}'), text("Words"));
+  const object = () =>
+    s.run(
+      async (ctx) =>
+        (
+          await s.agent.generateObject(
+            ctx,
+            { threadId: s.threadId },
+            { ...s.at, schema: z.object({ n: z.number() }) },
+          )
+        ).object,
+    );
+  expect([await object(), await object()]).toEqual([{ n: 1 }, { n: 1 }]);
+  expect(await s.generate()).toBe("Words");
+});
+
+test.each([
+  {
+    output: "array" as const,
+    model: '{"elements":[{"n":1}]}',
+    args: { output: "array" as const, schema: z.object({ n: z.number() }) },
+    object: [{ n: 1 }],
+  },
+  {
+    output: "enum" as const,
+    model: '{"result":"red"}',
+    args: { output: "enum" as const, enum: ["red", "blue"] },
+    object: "red",
+  },
+  {
+    output: "no-schema" as const,
+    model: '{"x":1}',
+    args: { output: "no-schema" as const },
+    object: { x: 1 },
+  },
+])(
+  "generateObject with output: $output returns its finished object again",
+  async ({ model, args, object }) => {
+    const s = await setup(text(model), text("unused"));
+    const run = () =>
+      s.run(
+        async (ctx) =>
+          (
+            await s.agent.generateObject(
+              ctx,
+              { threadId: s.threadId },
+              { ...s.at, ...(args as { output: "no-schema" }) },
+            )
+          ).object,
+      );
+    expect([await run(), await run(), s.counts.model]).toEqual([
+      object,
+      object,
+      1,
+    ]);
+  },
+);
+
+test("an action where two agents and a second pass answer one message is safe to run again", async () => {
+  const s = await setup(...["1", "2", "3", "4"].map(text));
+  const job = async (now: string) => [
+    await s.generate({ instructions: `It is ${now}` }),
+    await s.generate({}, s.other),
+    await s.generate({ prompt: "Shorter" }),
+  ];
+  expect([await job("9:00"), await job("9:01")]).toEqual([
+    ["1", "2", "3"],
+    ["1", "2", "3"],
+  ]);
+  expect([
+    await s.generate({ regenerate: true }),
+    await s.generate(),
+    await s.generate({}, s.other),
+  ]).toEqual(["4", "4", "2"]);
+  expect(s.counts.model).toBe(4);
+});
+
+test("regenerate: true replaces only its own reply: another agent's and a follow-up's stay", async () => {
+  const s = await setup(...["Long", "Other", "Short", "New"].map(text));
+  await s.generate();
+  await s.generate({}, s.other);
+  await s.generate({ prompt: "Make it shorter" });
+  expect(await s.generate({ regenerate: true })).toBe("New");
+  expect((await s.rows()).map((row) => row[2])).toEqual([
+    "Go",
+    "Other",
+    "Short",
+    "New",
+  ]);
+});
+
+test("regenerate: true keeps another agent's stream", async () => {
+  const s = await setup(...["Mine", "Other", "New"].map(text));
+  const stream = (args: object, by: Agent) =>
+    s.run(async (ctx) => {
+      const result = await by.streamText(
+        ctx,
+        { threadId: s.threadId },
+        { ...s.at, ...args },
+        { saveStreamDeltas: true },
+      );
+      await result.consumeStream();
+    });
+  const streams = () =>
+    s.run(async (ctx) =>
+      (
+        await listStreams(ctx, components.agent, {
+          threadId: s.threadId,
+          includeStatuses: ["finished", "aborted"],
+        })
+      ).map((stream) => stream.agentName),
+    );
+  await stream({}, s.agent);
+  await stream({}, s.other);
+  await stream({ regenerate: true }, s.agent);
+  expect((await streams()).sort()).toEqual(["a", "b"]);
+});
+
+test("a retry after its action died mid-tool runs the call again", async () => {
+  const s = await setup(call("slow"), call("slow"), text("Done"));
+  const started = new Promise<void>((resolve) => (s.cut.started = resolve));
+  void s.generate().catch(() => {});
+  await started;
+  expect(await s.generate()).toBe("Done");
+  expect(s.counts).toMatchObject({ model: 3, slow: 2 });
+});
+
+test("a retry of a reply waiting on a client tool's output returns it", async () => {
+  const s = await setup(call("ask"), text("Again"));
+  await s.generate();
+  await s.generate();
+  expect(s.counts.model).toBe(1);
+});
+
+test("regenerate: true replaces a reply saved before replies had keys, and a follow-up keeps it", async () => {
+  const s = await setup(text("Short"), text("New"));
+  await s.t.mutation((ctx) =>
+    ctx.runMutation(components.agent.messages.addMessages, {
+      threadId: s.threadId,
+      ...s.at,
+      agentName: "a",
+      messages: [{ message: { role: "assistant", content: "Old" } }],
+      failPendingSteps: false,
+    }),
+  );
+  await s.generate({ prompt: "Make it shorter", regenerate: true });
+  const followed = (await s.rows()).map((row) => row[2]);
+  await s.generate({ regenerate: true });
+  expect([followed, (await s.rows()).map((row) => row[2])]).toEqual([
+    ["Go", "Old", "Short"],
+    ["Go", "Short", "New"],
+  ]);
+});
+
+test("a retried reply doesn't run its tools again", async () => {
+  const s = await setup(call("lookup"), text("Done"));
+  expect([await s.generate(), await s.generate()]).toEqual(["Done", "Done"]);
+  expect(s.counts).toMatchObject({ model: 2, lookup: 1 });
+});
+
+test("replyKey tells apart two replies whose instructions differ, and images tell apart two prompts", async () => {
+  const s = await setup(...["1", "2", "3", "4"].map(text));
+  const image = (byte: number) => ({
+    prompt: [
+      {
+        role: "user" as const,
+        content: [
+          {
+            type: "file" as const,
+            data: new Uint8Array([byte]).buffer,
+            mediaType: "image/png",
+          },
+        ],
+      },
+    ],
+  });
+  expect([
+    await s.generate(),
+    await s.generate({ instructions: "Rhyme.", replyKey: "rhyme" }),
+    await s.generate(image(1)),
+    await s.generate(image(2)),
+    await s.generate({ instructions: "Rhyme.", replyKey: "rhyme" }),
+    await s.generate(image(1)),
+  ]).toEqual(["1", "2", "3", "4", "2", "3"]);
+});
+
+test("a retry while a tool call waits for approval asks nothing again, and the decision continues it once", async () => {
+  const s = await setup(call("guarded"), text("Approved"), text("Again"));
+  const approvalOf = () =>
+    s.run(async (ctx) => {
+      const result = await s.agent.generateText(
+        ctx,
+        { threadId: s.threadId },
+        s.at,
+      );
+      return result.content.flatMap((part) =>
+        part.type === "tool-approval-request" ? [part.approvalId] : [],
+      );
+    });
+  const [approvalId] = await approvalOf();
+  const retried = await approvalOf();
+  expect({ retried, model: s.counts.model }).toEqual({
+    retried: [approvalId],
+    model: 1,
+  });
+  const { messageId } = await s.t.mutation((ctx) =>
+    s.agent.approveToolCall(ctx, { threadId: s.threadId, approvalId }),
+  );
+  const decided = { promptMessageId: messageId };
+  expect([await s.generate(decided), await s.generate(decided)]).toEqual([
+    "Approved",
+    "Approved",
+  ]);
+  expect(s.counts).toMatchObject({ model: 2, guarded: 1 });
+});
+
+test("a retry waiting for approval returns its request after another agent answers the prompt", async () => {
+  const s = await setup(call("guarded"), text("Other"), text("Again"));
+  const approvalOf = () =>
+    s.run(async (ctx) =>
+      (
+        await s.agent.generateText(ctx, { threadId: s.threadId }, s.at)
+      ).content.flatMap((part) =>
+        part.type === "tool-approval-request" ? [part.approvalId] : [],
+      ),
+    );
+  const [approvalId] = await approvalOf();
+  await s.generate({}, s.other);
+  expect({ retried: await approvalOf(), model: s.counts.model }).toEqual({
+    retried: [approvalId],
+    model: 2,
+  });
+});
+
+test("streamText replaying an approval request streams its saved approval id", async () => {
+  const s = await setup(call("guarded"), text("Again"));
+  const streamed = () =>
+    s.run(async (ctx) => {
+      const result = await s.agent.streamText(
+        ctx,
+        { threadId: s.threadId },
+        s.at,
+      );
+      const [full, ui] = await Promise.all([
+        all(result.fullStream),
+        all(result.toUIMessageStream()),
+      ]);
+      return {
+        full: full.flatMap((part) =>
+          part.type === "tool-approval-request" ? [part.approvalId] : [],
+        ),
+        ui: ui.flatMap((chunk) =>
+          chunk.type === "tool-approval-request" ? [chunk.approvalId] : [],
+        ),
+      };
+    });
+  const first = await streamed();
+  expect(await streamed()).toEqual(first);
+  expect(first.full).toHaveLength(1);
+  expect(s.counts.model).toBe(1);
+});
+
+test("a structured-output call at a prompt a prose call answered gets its own reply", async () => {
+  const s = await setup(text("Words"), text('{"n":1}'));
+  expect(await s.generate()).toBe("Words");
+  const output = await s.run(
+    async (ctx) =>
+      (
+        await s.agent.generateText(
+          ctx,
+          { threadId: s.threadId },
+          {
+            ...s.at,
+            output: Output.object({ schema: z.object({ n: z.number() }) }),
+          },
+        )
+      ).output,
+  );
+  expect({ output, model: s.counts.model }).toEqual({
+    output: { n: 1 },
+    model: 2,
+  });
+});
+
+test.each(["generateText", "streamText"] as const)(
+  "%s: a reply the AI SDK rejects as output isn't returned again",
+  async (method) => {
+    const s = await setup(text("Not JSON"), text('{"n":1}'));
+    const object = () =>
+      s.run(async (ctx) => {
+        const args = {
+          ...s.at,
+          output: Output.object({ schema: z.object({ n: z.number() }) }),
+        };
+        if (method === "generateText") {
+          return (
+            await s.agent.generateText(ctx, { threadId: s.threadId }, args)
+          ).output;
+        }
+        const result = await s.agent.streamText(
+          ctx,
+          { threadId: s.threadId },
+          args,
+        );
+        await result.consumeStream();
+        return await result.output;
+      });
+    await expect(object()).rejects.toThrow("No object generated");
+    expect({ output: await object(), model: s.counts.model }).toEqual({
+      output: { n: 1 },
+      model: 2,
+    });
+  },
+);
+
+test("two agents with one replyKey keep their own replies", async () => {
+  const s = await setup(...["Mine", "Other", "New"].map(text));
+  const key = { replyKey: "summary" };
+  await s.generate(key);
+  await s.generate(key, s.other);
+  expect([
+    await s.generate(key, s.other),
+    await s.generate({ ...key, regenerate: true }),
+    await s.generate(key, s.other),
+  ]).toEqual(["Other", "New", "Other"]);
+});
+
+test("two runs of the call at once save one reply", async () => {
+  const s = await setup(text("One"), text("Two"));
+  await Promise.allSettled([s.generate(), s.generate()]);
+  expect(
+    (await s.rows()).filter((r) => r[0] === "assistant" && r[1] === "success"),
+  ).toHaveLength(1);
+});

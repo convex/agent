@@ -2,4 +2,4 @@
 "@convex-dev/agent": patch
 ---
 
-A plain `generateText` or `streamText` at a prompt whose answer is finished replaces that answer, like the AI SDK's regenerate, instead of sending the old one and keeping both (https://github.com/convex/agent/issues/562, https://github.com/convex/agent/issues/573).
+`regenerate: true` on a plain `generateText` or `streamText` at an answered prompt replaces that call's reply, like the AI SDK's regenerate, and keeps other agents' replies and follow-ups (https://github.com/convex/agent/issues/562, https://github.com/convex/agent/issues/573).
