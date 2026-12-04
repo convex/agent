@@ -257,4 +257,21 @@ test("a repeated keyed fill returns the row it filled", async () => {
   expect(again.messages.map((m) => [m._id, m.status])).toEqual([
     [pendingMessageId, "success"],
   ]);
+  const { messageId: otherPendingId } = await s.t.mutation((ctx) =>
+    saveMessage(ctx, component, {
+      threadId: s.threadId,
+      message: { role: "assistant", content: "" },
+      metadata: { status: "pending" },
+    }),
+  );
+  await expect(
+    s.t.mutation((ctx) =>
+      saveMessages(ctx, component, {
+        threadId: s.threadId,
+        pendingMessageId: otherPendingId,
+        messages: [{ role: "assistant", content: "Hi." }],
+        idempotencyKey: "fill1",
+      }),
+    ),
+  ).rejects.toThrow("This idempotencyKey filled another pending message");
 });
