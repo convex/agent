@@ -40,9 +40,12 @@ async function approvedRequest() {
     { threadId, decisions: [{ approvalId: "a0", approved: true }] },
   );
   const decision = messageId as Id<"messages">;
-  const claim = (generationId: string) =>
+  const claim = (
+    generationId: string,
+    tool: "execute" | "mutation" = "execute",
+  ) =>
     t.mutation(api.messages.claimApproval, {
-      tool: "execute",
+      tool,
       threadId,
       approvalId: "a0",
       toolCallId: "c0",
@@ -87,6 +90,37 @@ test("the claimant's result replaces a stand-in, and no other generation's resul
   expect(await results()).toEqual(["placed"]);
   await answer("third", "not run again");
   expect(await results()).toEqual(["placed"]);
+});
+
+test("a mutation call claimed under its request's step passes to a retry only as a mutation call", async () => {
+  const { t, threadId, claim } = await approvedRequest();
+  await claim("first", "mutation");
+  await t.run(async (ctx) => {
+    const promptMessageId = (await ctx.db.query("messages").first())!._id;
+    const turnId = await ctx.db.insert("turns", {
+      threadId,
+      order: 0,
+      promptMessageId,
+      action: "generate",
+      retries: 0,
+      status: "ended",
+      attempt: 1,
+      job: {},
+      generations: 0,
+      nextStep: 0,
+      firstStep: 0,
+    });
+    const doc = (await ctx.db.query("approvalClaims").first())!;
+    await ctx.db.patch("approvalClaims", doc._id, {
+      key: { turnId, step: 0 },
+    });
+  });
+  // A deploy that made the tool an execute tool would run its effect again.
+  expect(await claim("second", "execute")).toEqual({ kind: "refused" });
+  expect(await claim("third", "mutation")).toEqual({
+    kind: "run",
+    keyed: true,
+  });
 });
 
 test("a claim reuses the result its decision already holds", async () => {

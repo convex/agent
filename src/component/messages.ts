@@ -1790,11 +1790,17 @@ export async function approvalClaim(
 }
 
 /**
- * A mutation tool's call claimed under its request's step passes to a retry:
- * its run is recorded under that key. Any other claim stays its claimant's.
+ * A mutation tool's call claimed under its request's step passes to a retry
+ * that runs it as a mutation tool too: its run is recorded under that key.
+ * Any other claim stays its claimant's.
  */
-function passesToRetry(claim: Doc<"approvalClaims">) {
-  return claim.tool === "mutation" && claim.key !== undefined;
+function passesToRetry(
+  claim: Doc<"approvalClaims">,
+  tool: "execute" | "mutation",
+) {
+  return (
+    claim.tool === "mutation" && tool === "mutation" && claim.key !== undefined
+  );
 }
 
 /** The row holding an approval's decision, as a tool message. */
@@ -1892,7 +1898,7 @@ export const claimApproval = mutation({
     // claim's key passes to this generation. Its earlier claimer's run is
     // refused from now on, and a run it committed is read from its record.
     if (claim) {
-      if (!passesToRetry(claim)) return { kind: "refused" as const };
+      if (!passesToRetry(claim, tool)) return { kind: "refused" as const };
       await ctx.db.patch("approvalClaims", claim._id, {
         generationId: args.generationId,
       });
@@ -1978,7 +1984,9 @@ export const answerApprovals = mutation({
         (p) => p.type === "tool-result" && p.toolCallId === part.toolCallId,
       );
       const byClaimant = claim?.generationId === args.generationId;
-      if ((at !== -1 || (claim && passesToRetry(claim))) && !byClaimant) {
+      // A claim a later retry can take keeps its record as its result.
+      const passes = claim && passesToRetry(claim, "mutation");
+      if ((at !== -1 || passes) && !byClaimant) {
         continue;
       }
       row.content =
