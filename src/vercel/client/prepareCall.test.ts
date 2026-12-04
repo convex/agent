@@ -14,6 +14,8 @@ import type {
 import { stepCountIs, tool, type ToolSet } from "ai";
 import { z } from "zod/v4";
 import componentTest from "../../test.js";
+import { replayOnlyTools, type ToolCtx } from "./createTool.js";
+import type { GenerationState } from "./durable.js";
 import {
   Agent,
   createThread,
@@ -286,31 +288,48 @@ test.each([
   },
 );
 
+// The SDK runs a call's execute without its step's activeTools when an
+// approval of it comes back, so a replay-only tool can see any step's calls.
 test("a later step's call reusing a recorded call's id doesn't get its output", async () => {
-  firstTools = { place };
-  cutAfterPlace = true;
-  const callPlace: LanguageModelV4StreamPart[] = [
-    { type: "stream-start", warnings: [] },
+  const generation = {
+    component,
+    threadId: "thread",
+    turn: { handle: "turn", generation: 1 },
+    step: 3,
+    content: [],
+    repairs: new Map(),
+    ran: new Set<string>(),
+    known: new Map(),
+  } as GenerationState;
+  // The server reads a record only at the turn's open step, 3.
+  const ctx = {
+    runQuery: async (_: unknown, { step }: { step: number }) =>
+      step === 3 ? { output: "placed tea" } : null,
+  } as unknown as ToolCtx;
+  const { tools } = await replayOnlyTools(
+    ctx,
+    generation,
     {
-      type: "tool-call",
-      toolCallId: "order",
-      toolName: "place",
-      input: JSON.stringify({ item: "tea" }),
+      steps: [
+        {
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: "order",
+              toolName: "place",
+              input: "{}",
+            },
+          ],
+        },
+      ],
+      known: [],
     },
-    finish("tool-calls"),
-  ];
-  steps = [
-    callPlace,
-    callPlace,
-    [
-      { type: "stream-start", warnings: [] },
-      { type: "text-start", id: "t" },
-      { type: "text-delta", id: "t", delta: "Done." },
-      { type: "text-end", id: "t" },
-      finish("stop"),
-    ],
-  ];
-  await answer("research");
-  expect(orders).toHaveLength(1);
-  expect(resultsOf(prompts[2]).order).toMatchObject({ type: "error-text" });
+    {},
+    3,
+  );
+  const run = () =>
+    tools.place.execute!({}, { toolCallId: "order", messages: [] } as never);
+  expect(await run()).toBe("placed tea");
+  generation.step = 4;
+  await expect(run()).rejects.toThrow("no longer available");
 });

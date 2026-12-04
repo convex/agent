@@ -758,7 +758,9 @@ export async function replayOnlyTools(
           generation.ran.add(toolCallId);
           const known =
             replayed(generation, toolCallId) ??
-            recorded.get(toolCallId) ??
+            (generation.step === openStep
+              ? recorded.get(toolCallId)
+              : undefined) ??
             (await recordedOutput(ctx, generation, toolCallId));
           if (!known) {
             throw new Error(`The tool ${name} is no longer available`);
