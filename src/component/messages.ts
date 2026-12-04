@@ -516,6 +516,8 @@ const addMessagesArgs = {
   step: v.optional(v.number()),
   // Starts a turn at the saved prompt: the action to schedule.
   generate: v.optional(v.string()),
+  // With generate: a handle to the mutation that runs when the reply ends.
+  onComplete: v.optional(v.string()),
   // if set to true, these messages will not show up in text or vector search
   // results for the userId
   hideFromUserIdSearch: v.optional(v.boolean()),
@@ -624,6 +626,7 @@ export async function addMessagesHandler(
     generation: _generation,
     step: _step,
     generate: _generate,
+    onComplete: _onComplete,
     ...rest
   } = args;
   const promptMessage =

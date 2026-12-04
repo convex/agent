@@ -71,6 +71,40 @@ export const respond = agent.generateAction({
 its own return, which is how the component tells a job that returned from one
 that crashed.
 
+## Running code after the reply
+
+To run code once the reply is finished, pass an internal mutation as
+`onComplete`:
+
+```ts
+await agent.saveMessage(ctx, {
+  threadId,
+  prompt,
+  generate: internal.chat.durable.respond,
+  onComplete: internal.chat.durable.afterReply,
+});
+```
+
+```ts
+import { vOnCompleteArgs } from "@convex-dev/agent";
+
+export const afterReply = internalMutation({
+  args: vOnCompleteArgs,
+  handler: async (ctx, { threadId, result }) => {
+    if (result.kind === "success") {
+      await ctx.scheduler.runAfter(0, internal.email.sendReply, {
+        messageId: result.messageId,
+      });
+    }
+  },
+});
+```
+
+`result` is `success`, `failed` or `canceled` (stopped). The mutation is
+scheduled in the transaction that ends the turn, so a crash can't lose it. It
+runs again if `retryGeneration` runs a failed turn again. It doesn't run for a
+turn that a new answer replaced, or whose messages were deleted.
+
 ## Retrying and stopping
 
 ```ts
@@ -150,8 +184,7 @@ const placeOrder = createTool({
 ```
 
 A durable job runs without the caller's `ctx.auth`, and so do its tools'
-mutations: pass the turn's `userId` to the mutation in `mutationArgs`, as
-above.
+mutations: pass the turn's `userId` to the mutation in `mutationArgs`, as above.
 
 A retry whose deploy changed the tool's mutation gets the result the first one
 recorded: the call's effect already ran.

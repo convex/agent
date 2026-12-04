@@ -30,7 +30,7 @@ import {
   type DeleteBudget,
 } from "./streams.js";
 import { cancelQueued, turnOfRow, turnsAt } from "./stamps.js";
-import type { MessageDoc } from "../validators.js";
+import type { MessageDoc, OnCompleteArgs } from "../validators.js";
 
 // The durable module: a turn is answered by the one generation its job hands
 // the turn's handle. Nothing here infers which generation that is.
@@ -225,6 +225,40 @@ async function endTurn(
   for (const row of await rowsOf(ctx, turn)) {
     await endRow(ctx, row, reason, stopsWriter);
   }
+  // A failed turn that a retry finds out of retries ended before.
+  if (turn.status !== "ended") await reportEnd(ctx, turn, kind, reason);
+}
+
+/**
+ * Schedules the turn's onComplete, in the transaction that ends the turn, so it
+ * runs if and only if the turn ended. A replaced or deleted turn runs none.
+ */
+async function reportEnd(
+  ctx: MutationCtx,
+  turn: Turn,
+  kind: NonNullable<Turn["outcome"]>["kind"],
+  reason: string,
+) {
+  if (!turn.onComplete || kind === "replaced" || kind === "deleted") return;
+  // Its last save closes an answered turn's open step.
+  const reply =
+    kind === "answered" && turn.openStep === undefined
+      ? (await rowsAt(ctx, turn)).filter((r) => r.turnId === turn._id).at(-1)
+      : undefined;
+  const args: OnCompleteArgs = {
+    threadId: turn.threadId,
+    promptMessageId: turn.promptMessageId,
+    result: reply
+      ? { kind: "success", messageId: reply._id }
+      : kind === "stopped"
+        ? { kind: "canceled", reason }
+        : { kind: "failed", error: reason },
+  };
+  await ctx.scheduler.runAfter(
+    0,
+    turn.onComplete as FunctionHandle<"mutation", OnCompleteArgs>,
+    args,
+  );
 }
 
 /** A turn's ending. */
@@ -681,6 +715,7 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
     ...turn,
     retries: 0,
     onSaveMessages: rest.onSaveMessages,
+    onComplete: rest.onComplete,
     status: "live",
     attempt: 1,
     job: {},

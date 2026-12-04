@@ -56,6 +56,20 @@ export const vOnSaveMessagesArgs = v.object({
 });
 export type OnSaveMessagesArgs = Infer<typeof vOnSaveMessagesArgs>;
 
+/** The args of the mutation a durable reply's `onComplete` runs. */
+export const vOnCompleteArgs = v.object({
+  threadId: v.string(),
+  promptMessageId: v.string(),
+  result: v.union(
+    // The reply's last message.
+    v.object({ kind: v.literal("success"), messageId: v.string() }),
+    v.object({ kind: v.literal("failed"), error: v.string() }),
+    // Stopped, with abortStream's reason.
+    v.object({ kind: v.literal("canceled"), reason: v.string() }),
+  ),
+});
+export type OnCompleteArgs = Infer<typeof vOnCompleteArgs>;
+
 export const vRole = v.union(
   v.literal("system"),
   v.literal("user"),

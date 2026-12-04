@@ -146,6 +146,7 @@ export async function addMessages(
     generationId?: string;
     turn?: string;
     generate?: string;
+    onComplete?: string;
   },
 ): Promise<FunctionReturnType<AgentComponent["messages"]["addMessages"]>> {
   let embeddings: MessageEmbeddingsWithDimension | undefined;
@@ -184,6 +185,7 @@ export async function addMessages(
         generationId: args.generationId,
         turn: args.turn,
         generate: args.generate,
+        onComplete: args.onComplete,
       }),
   );
 }

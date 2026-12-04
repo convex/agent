@@ -952,6 +952,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               | { message: string; type: "other" }
             >;
           }>;
+          onComplete?: string;
           onSaveMessages?: string;
           order?: number | "next";
           pendingMessageId?: string;

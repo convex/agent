@@ -80,6 +80,7 @@ import {
   type ProviderMetadata,
   type StreamArgs,
   type ThreadDoc,
+  type OnCompleteArgs,
 } from "../validators.js";
 import {
   listMessages,
@@ -148,6 +149,7 @@ export {
   vContextOptions,
   vMessage,
   vMessageDoc,
+  vOnCompleteArgs,
   vOnSaveMessagesArgs,
   vPaginationResult,
   vProviderMetadata,
@@ -161,6 +163,7 @@ export {
   vUserMessage,
   type Message,
   type MessageDoc,
+  type OnCompleteArgs,
   type OnSaveMessagesArgs,
   type SourcePart,
   type ThreadDoc,
@@ -226,6 +229,12 @@ export type {
   UsageHandler,
 };
 
+/** The mutation a save's `onComplete` names. */
+export type OnComplete = FunctionReference<
+  "mutation",
+  "internal",
+  OnCompleteArgs
+>;
 declare const generateActionBrand: unique symbol;
 // Not exported: only Agent.generateAction makes a job of this return type.
 type GenerateActionReturn = {
@@ -1030,10 +1039,16 @@ export class Agent<
        * save, and a retry replays what its generation did.
        */
       generate?: GenerateAction;
+      /**
+       * With `generate`: an internal mutation that runs once the reply is
+       * finished, failed or stopped. Use `vOnCompleteArgs` as its args.
+       */
+      onComplete?: OnComplete;
     },
   ) {
     const { messages } = await this.saveMessages(ctx, {
       generate: args.generate,
+      onComplete: args.onComplete,
       threadId: args.threadId,
       userId: args.userId,
       embeddings: args.embedding
@@ -1095,10 +1110,18 @@ export class Agent<
        * save, and a retry replays what its generation did.
        */
       generate?: GenerateAction;
+      /**
+       * With `generate`: an internal mutation that runs once the reply is
+       * finished, failed or stopped. Use `vOnCompleteArgs` as its args.
+       */
+      onComplete?: OnComplete;
     },
   ): Promise<{ messages: MessageDoc[] }> {
     let embeddings: { vectors: (number[] | null)[]; model: string } | undefined;
-    const { skipEmbeddings, generate, ...rest } = args;
+    const { skipEmbeddings, generate, onComplete, ...rest } = args;
+    if (onComplete && !generate) {
+      throw new Error("onComplete runs after a durable reply: pass generate");
+    }
     if (args.embeddings) {
       embeddings = args.embeddings;
     } else if (!skipEmbeddings && this.getEmbeddingModel()) {
@@ -1127,6 +1150,7 @@ export class Agent<
     return saveAgentMessages(ctx, this.component, {
       ...rest,
       generate: await jobHandle(generate),
+      onComplete: onComplete && (await createFunctionHandle(onComplete)),
       agentName: this.options.name,
       embeddings,
       onSaveMessages: await this.onSaveMessagesHandle(),

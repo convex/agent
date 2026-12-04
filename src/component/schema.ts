@@ -194,6 +194,8 @@ export const schema = defineSchema({
     userId: v.optional(v.string()),
     retries: v.number(),
     onSaveMessages: v.optional(v.string()),
+    // The app's mutation that runs when the turn is answered, fails or stops.
+    onComplete: v.optional(v.string()),
     // A turn is answered when its job returns: it ends.
     // waiting: its step asked for approvals, which continue it.
     status: v.union(
