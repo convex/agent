@@ -1,0 +1,343 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { defineSchema, makeFunctionReference } from "convex/server";
+import { defineTestApp } from "convex-test";
+import { APICallError, type LanguageModelV4StreamPart } from "@ai-sdk/provider";
+import { z } from "zod/v4";
+import componentTest from "../../test.js";
+import {
+  abortStream,
+  Agent,
+  createThread,
+  createTool,
+  mockModel,
+  vOnSaveMessagesArgs,
+  type GenerateAction,
+  type OnSaveMessagesArgs,
+} from "../index.js";
+
+const usage = {
+  inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
+  outputTokens: { total: 1, text: 1, reasoning: 0 },
+};
+const answer = (text: string): LanguageModelV4StreamPart[] => [
+  { type: "stream-start", warnings: [] },
+  { type: "text-start", id: "t" },
+  { type: "text-delta", id: "t", delta: text },
+  { type: "text-end", id: "t" },
+  { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage },
+];
+const refund: LanguageModelV4StreamPart[] = [
+  { type: "stream-start", warnings: [] },
+  { type: "tool-call", toolCallId: "r1", toolName: "refund", input: "{}" },
+  { type: "finish", finishReason: { unified: "tool-calls", raw: "" }, usage },
+];
+let steps: (LanguageModelV4StreamPart[] | Error)[] = [];
+let reports: OnSaveMessagesArgs[] = [];
+let otherReports: OnSaveMessagesArgs[] = [];
+const endings = (from = reports) =>
+  from.flatMap((r) => ("ended" in r && r.ended ? [r.ended] : []));
+
+const app = defineTestApp({
+  schema: defineSchema({}),
+  components: { agent: componentTest },
+});
+const component = app.components.agent;
+const options = {
+  languageModel: mockModel({
+    doStream: async () => {
+      const step = steps.shift() ?? new Error("no step queued");
+      if (step instanceof Error) throw step;
+      const parts = [...step];
+      return {
+        stream: new ReadableStream<LanguageModelV4StreamPart>({
+          pull(c) {
+            const part = parts.shift();
+            if (part) c.enqueue(part);
+            else c.close();
+          },
+        }),
+      };
+    },
+  }),
+  tools: {
+    refund: createTool({
+      inputSchema: z.object({}),
+      needsApproval: true,
+      execute: async () => "refunded",
+    }),
+  },
+};
+const heard = new Agent(component, {
+  ...options,
+  name: "heard",
+  onSaveMessages: makeFunctionReference<"mutation">("shop:hook") as never,
+});
+const quiet = new Agent(component, { ...options, name: "quiet" });
+const other = new Agent(component, {
+  ...options,
+  name: "other",
+  onSaveMessages: makeFunctionReference<"mutation">("shop:otherHook") as never,
+});
+const { createTest } = app.defineModules({
+  shop: {
+    heard: heard.generateAction(),
+    quiet: quiet.generateAction(),
+    hook: app.internalMutation({
+      args: vOnSaveMessagesArgs,
+      handler: async (_ctx, args) => {
+        reports.push(args);
+      },
+    }),
+    otherHook: app.internalMutation({
+      args: vOnSaveMessagesArgs,
+      handler: async (_ctx, args) => {
+        otherReports.push(args);
+      },
+    }),
+    // A job that returns without recording its return.
+    noop: app.internalAction({ handler: async () => null }),
+  },
+});
+const job = (name: string) =>
+  makeFunctionReference<"action">(`shop:${name}`) as unknown as GenerateAction;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  steps = [];
+  reports = [];
+  otherReports = [];
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+async function sent(agent = heard, name = agent.options.name!) {
+  const t = createTest();
+  const generate = job(name);
+  const threadId = await t.mutation((ctx) => createThread(ctx, component, {}));
+  const send = (prompt: string) =>
+    t.mutation(
+      async (ctx) =>
+        (await agent.saveMessage(ctx, { threadId, prompt, generate }))
+          .messageId,
+    );
+  const promptMessageId = await send("Refund me.");
+  return {
+    t,
+    threadId,
+    promptMessageId,
+    send,
+    drain: () => t.finishAllScheduledFunctions(vi.runAllTimers),
+    retry: () => t.mutation((ctx) => agent.retryGeneration(ctx, { threadId })),
+    regenerate: () =>
+      t.mutation((ctx) =>
+        agent.saveMessages(ctx, {
+          threadId,
+          promptMessageId,
+          messages: [],
+          generate,
+        }),
+      ),
+    decide: (withGenerate: boolean) =>
+      t.mutation(async (ctx) => {
+        const { page } = await ctx.runQuery(
+          component.messages.listMessagesByThreadId,
+          { threadId, order: "desc" },
+        );
+        const { approvalId } = page
+          .flatMap((m) =>
+            Array.isArray(m.message?.content)
+              ? (m.message.content as { type: string; approvalId: string }[])
+              : [],
+          )
+          .find((part) => part.type === "tool-approval-request")!;
+        return agent.approveToolCall(ctx, {
+          threadId,
+          approvalId,
+          generate: withGenerate ? generate : undefined,
+        });
+      }),
+  };
+}
+
+test("an answered turn reports it once", async () => {
+  const s = await sent();
+  steps.push(answer("Hello."));
+  await s.drain();
+  expect(endings()).toEqual([
+    {
+      promptMessageId: s.promptMessageId,
+      outcome: "answered",
+      reason: "Answered",
+    },
+  ]);
+});
+
+test("a turn that failed after its automatic runs reports failed once", async () => {
+  const s = await sent();
+  steps.push(...[1, 2, 3].map((n) => new Error(`down ${n}`)));
+  await s.drain();
+  expect(endings()).toEqual([
+    { promptMessageId: s.promptMessageId, outcome: "failed", reason: "down 3" },
+  ]);
+});
+
+test("a turn that fails at the retry cap reports exhausted", async () => {
+  const s = await sent();
+  steps.push(...[1, 2, 3, 4, 5].map((n) => new Error(`down ${n}`)));
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  const retried = await s.retry();
+  await s.drain();
+  expect({ retried, outcomes: endings().map((e) => e.outcome) }).toEqual({
+    retried: false,
+    outcomes: ["failed", "failed", "exhausted"],
+  });
+});
+
+test("a model error no retry may answer reports exhausted", async () => {
+  const s = await sent();
+  steps.push(
+    new APICallError({
+      message: "Bad request",
+      url: "https://example.com",
+      requestBodyValues: {},
+      statusCode: 400,
+    }),
+  );
+  await s.drain();
+  const retried = await s.retry();
+  expect({ retried, endings: endings() }).toEqual({
+    retried: false,
+    endings: [
+      {
+        promptMessageId: s.promptMessageId,
+        outcome: "exhausted",
+        reason: "Bad request",
+      },
+    ],
+  });
+});
+
+test("a stopped turn reports stopped with the stop's reason", async () => {
+  const s = await sent();
+  await s.t.mutation((ctx) =>
+    abortStream(ctx, component, {
+      threadId: s.threadId,
+      order: 0,
+      reason: "Stopped by user",
+    }),
+  );
+  await s.drain();
+  expect(endings()).toEqual([
+    {
+      promptMessageId: s.promptMessageId,
+      outcome: "stopped",
+      reason: "Stopped by user",
+    },
+  ]);
+});
+
+test("a waiting turn replaced by a regenerate or a new message reports replaced", async () => {
+  const s = await sent();
+  steps.push(refund);
+  await s.drain();
+  steps.push(refund);
+  await s.regenerate();
+  await s.drain();
+  steps.push(answer("Hello."));
+  const next = await s.send("Never mind.");
+  await s.drain();
+  expect(endings().map((e) => [e.promptMessageId, e.outcome])).toEqual([
+    [s.promptMessageId, "replaced"],
+    [s.promptMessageId, "replaced"],
+    [next, "answered"],
+  ]);
+});
+
+test("a thread delete reports its open turn deleted", async () => {
+  const s = await sent();
+  await s.t.mutation((ctx) =>
+    heard.deleteThreadAsync(ctx, { threadId: s.threadId }),
+  );
+  await s.drain();
+  expect(endings()).toEqual([
+    {
+      promptMessageId: s.promptMessageId,
+      outcome: "deleted",
+      reason: "Thread deleted",
+    },
+  ]);
+});
+
+test("a turn waiting on an approval reports only when its continuation ends", async () => {
+  const s = await sent();
+  steps.push(refund);
+  await s.drain();
+  const waiting = endings();
+  steps.push(answer("Refunded."));
+  await s.decide(true);
+  await s.drain();
+  expect({ waiting, after: endings() }).toEqual({
+    waiting: [],
+    after: [
+      {
+        promptMessageId: s.promptMessageId,
+        outcome: "answered",
+        reason: "Answered",
+      },
+    ],
+  });
+});
+
+test("a decision without generate ends the turn stopped, not answered", async () => {
+  const s = await sent();
+  steps.push(refund);
+  await s.drain();
+  await s.decide(false);
+  await s.drain();
+  expect(endings().map((e) => e.outcome)).toEqual(["stopped"]);
+});
+
+test("a turn with no hook reports nothing", async () => {
+  const silent = await sent(quiet);
+  const witness = await sent();
+  steps.push(answer("One."), answer("Two."));
+  await silent.drain();
+  await witness.drain();
+  expect(endings().map((e) => e.promptMessageId)).toEqual([
+    witness.promptMessageId,
+  ]);
+});
+
+test("a thread deleted through another Agent reports to the deleter's hook only", async () => {
+  const s = await sent();
+  await s.t.mutation((ctx) =>
+    other.deleteThreadAsync(ctx, { threadId: s.threadId }),
+  );
+  await s.drain();
+  expect({
+    turns: endings(),
+    deleter: endings(otherReports).map((e) => e.outcome),
+  }).toEqual({ turns: [], deleter: ["deleted"] });
+});
+
+test("a retry that finds the job succeeded reports to the retrying Agent's hook", async () => {
+  const s = await sent(heard, "noop");
+  await s.drain();
+  const retried = await s.t.mutation((ctx) =>
+    other.retryGeneration(ctx, { threadId: s.threadId }),
+  );
+  await s.drain();
+  expect({
+    retried,
+    turns: endings(),
+    retrier: endings(otherReports).map((e) => e.outcome),
+  }).toEqual({ retried: false, turns: [], retrier: ["answered"] });
+});
