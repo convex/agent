@@ -1372,6 +1372,17 @@ describe("plain streams with their pending message", () => {
         ["failed", error, "assistant", "Theirs."],
         ["failed", error, "tool", undefined],
       ]);
+      expect(page[2].message).toEqual({
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "a",
+            toolName: "lookup",
+            output: { type: "text", value: "Found." },
+          },
+        ],
+      });
     },
   );
   test("deleting a live plain stream whose reply is pending reads none of its deltas, which its writer may still be adding", async () => {
