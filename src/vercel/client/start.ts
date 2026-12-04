@@ -35,6 +35,7 @@ import { wrapTools, type ToolCtx } from "./createTool.js";
 import type { Agent } from "../index.js";
 import { assert, omit } from "convex-helpers";
 import { saveInputMessages } from "./saveInputMessages.js";
+import { approvalClaims } from "./approvalClaims.js";
 import { errorToString } from "./utils.js";
 import {
   encodeToolJsonInMessages,
@@ -244,14 +245,18 @@ export async function startGeneration<
   const onSaveMessages =
     opts.onSaveMessages && (await createFunctionHandle(opts.onSaveMessages));
 
-  const { savedCalls, ...context } = await fetchPromptContext(ctx, component, {
-    ...opts,
-    userId,
-    threadId,
-    messages: args.messages,
-    prompt: args.prompt,
-    promptMessageId: args.promptMessageId,
-  });
+  const { savedCalls, decisions, ...context } = await fetchPromptContext(
+    ctx,
+    component,
+    {
+      ...opts,
+      userId,
+      threadId,
+      messages: args.messages,
+      prompt: args.prompt,
+      promptMessageId: args.promptMessageId,
+    },
+  );
   const allowSystemInMessages = args.allowSystemInMessages ?? true;
   if (
     !allowSystemInMessages &&
@@ -423,16 +428,41 @@ export async function startGeneration<
     promptMessageId,
     agent: opts.agentForToolCtx,
   } satisfies ToolCtx;
-  const tools = wrapTools(toolCtx, args.tools) as Tools;
-  const agentPrepareStep = opts.agentForToolCtx?.options.prepareStep;
-  const prepareStep =
-    agentPrepareStep &&
-    !(args as { prepareStep?: unknown }).prepareStep &&
-    _operation !== "generateObject" &&
-    _operation !== "streamObject"
-      ? (step: Parameters<PrepareStepFunction<Tools, RUNTIME_CONTEXT>>[0]) =>
-          agentPrepareStep(toolCtx, step)
+  const forText =
+    _operation !== "generateObject" && _operation !== "streamObject";
+  const claims =
+    threadId && decisions?.size && forText
+      ? approvalClaims(ctx, component, {
+          threadId,
+          generationId,
+          initialMessages: context.messages,
+          decisions,
+          savedCalls,
+          onSaveMessages,
+        })
       : undefined;
+  const wrapped = wrapTools(toolCtx, args.tools);
+  const tools = (claims ? claims.tools(wrapped) : wrapped) as Tools;
+  type PrepareStepArgs = Parameters<
+    PrepareStepFunction<Tools, RUNTIME_CONTEXT>
+  >[0];
+  const agentPrepareStep = opts.agentForToolCtx?.options.prepareStep;
+  const ownPrepareStep = (
+    args as { prepareStep?: PrepareStepFunction<Tools, RUNTIME_CONTEXT> }
+  ).prepareStep;
+  const chosenPrepareStep =
+    ownPrepareStep ??
+    (agentPrepareStep && forText
+      ? (step: PrepareStepArgs) => agentPrepareStep(toolCtx, step)
+      : undefined);
+  // A caller running the AI SDK itself (agent.start) answers the approved
+  // calls through prepareStep too, before its first model call.
+  const prepareStep = claims
+    ? async (step: PrepareStepArgs) => {
+        if (step.stepNumber === 0) await claims.answer(step);
+        return await chosenPrepareStep?.(step as never);
+      }
+    : chosenPrepareStep;
   const argsWithoutSystem = omit(
     args as typeof args & { system?: Instructions },
     ["system"],
@@ -635,9 +665,12 @@ export async function startGeneration<
       initialResponseMessages = [];
       await report({ step });
     },
-    beforeStep: async ({ stepNumber, responseMessages }) => {
+    beforeStep: async (step) => {
+      const { stepNumber, responseMessages } = step;
       if (stepNumber === 0) {
-        initialResponseMessages = [...responseMessages];
+        initialResponseMessages = claims
+          ? await claims.answer(step)
+          : [...responseMessages];
         return;
       }
       if (ending) {
@@ -659,6 +692,7 @@ export async function startGeneration<
        */
       finishStreamId?: string,
     ) => {
+      if (claims && "step" in toSave) await claims.answerRan();
       saving = persist(toSave, createPendingMessage, { finishStreamId });
       await saving;
       await report(toSave);

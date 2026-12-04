@@ -24,10 +24,12 @@ import {
 } from "./messages.js";
 import { schema, v } from "./schema.js";
 import {
-  convexValueSize,
+  deleteBudget,
   deleteStreamsPageForThreadId,
-  MAX_BYTES_READ_PER_DELETE,
+  MAX_DELTAS_PER_REQUEST,
+  readWithin,
   repeatWhileHeadroom,
+  type DeleteBudget,
 } from "./streams.js";
 
 function publicThreadOrNull(thread: Doc<"threads"> | null): ThreadDoc | null {
@@ -250,23 +252,34 @@ export async function deleteThreadStep(
   ctx: MutationCtx,
   args: DeleteThreadArgs,
 ): Promise<DeleteThreadStep> {
-  // Streams come after messages, since a live one is aborted only in the
-  // transaction that deletes the thread row: no later step reads its deltas,
-  // and a stream started during the deletion is still found.
-  const messages = await deletePageForThreadIdHandler(ctx, args);
-  const streams = messages.isDone
-    ? await deleteStreamsPageForThreadId(ctx, args)
+  // Streams come last, since a live one is aborted only in the transaction
+  // that deletes the thread row: no later step reads its deltas, and a stream
+  // started during the deletion is still found. Each table is read only once
+  // the ones before it were read to their end in this step, under one budget,
+  // so a step that is done read all of them. Streams share only its bytes:
+  // their deltas page as a stream's own deletion does.
+  const budget = deleteBudget(args.limit ?? 100);
+  const messages = await deletePageForThreadIdHandler(ctx, args, budget);
+  const claimsDone =
+    messages.isDone && (await deleteClaimsOfThread(ctx, args, budget));
+  const streams = claimsDone
+    ? await deleteStreamsPageForThreadId(
+        ctx,
+        args,
+        deleteBudget(MAX_DELTAS_PER_REQUEST, budget.bytes),
+      )
     : {
         isDone: false,
         streamOrder: args.streamOrder,
         deltaCursor: args.deltaCursor,
       };
-  if (streams.isDone && (await ctx.db.get("threads", args.threadId))) {
+  const isDone = streams.isDone;
+  if (isDone && (await ctx.db.get("threads", args.threadId))) {
     await ctx.db.delete("threads", args.threadId);
     await deleteThreadOrder(ctx, args.threadId);
   }
   return {
-    isDone: streams.isDone,
+    isDone,
     next: {
       threadId: args.threadId,
       limit: args.limit,
@@ -278,34 +291,38 @@ export async function deleteThreadStep(
   };
 }
 
+async function deleteClaimsOfThread(
+  ctx: MutationCtx,
+  args: DeleteThreadArgs,
+  budget: DeleteBudget,
+): Promise<boolean> {
+  const claims = await readWithin(
+    budget,
+    ctx.db
+      .query("approvalClaims")
+      .withIndex("threadId_approvalId", (q) => q.eq("threadId", args.threadId)),
+  );
+  await Promise.all(
+    claims.page.map((claim) => ctx.db.delete("approvalClaims", claim._id)),
+  );
+  return claims.isDone;
+}
+
 async function deletePageForThreadIdHandler(
   ctx: MutationCtx,
   args: DeleteThreadArgs,
+  budget: DeleteBudget,
 ): Promise<DeleteThreadReturns> {
-  // Iterated, not paginated: repeatWhileHeadroom runs this under a
-  // transactionLimits cap, and on Convex cloud a .paginate() whose first
-  // document crosses the cap fails the whole transaction instead of throwing a
-  // limit error the caller can catch. Rows go as they are read, so each page
-  // starts at the thread's first remaining message, and no cursor is needed. A
-  // page that reaches the end has read the whole thread, so a save racing this
-  // delete conflicts with it.
-  const messages = { page: [] as Doc<"messages">[], isDone: true };
-  let bytesRead = 0;
-  for await (const message of ctx.db
-    .query("messages")
-    .withIndex("threadId_status_tool_order_stepOrder", (q) =>
-      q.eq("threadId", args.threadId),
-    )) {
-    messages.page.push(message);
-    bytesRead += convexValueSize(message);
-    if (
-      messages.page.length >= (args.limit ?? 100) ||
-      bytesRead >= MAX_BYTES_READ_PER_DELETE
-    ) {
-      messages.isDone = false;
-      break;
-    }
-  }
+  // A page that reaches the end has read the whole thread, so a save racing
+  // this delete conflicts with it.
+  const messages = await readWithin(
+    budget,
+    ctx.db
+      .query("messages")
+      .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+        q.eq("threadId", args.threadId),
+      ),
+  );
   await Promise.all(messages.page.map((m) => deleteMessage(ctx, m)));
   await reportSavedMessages(
     ctx,

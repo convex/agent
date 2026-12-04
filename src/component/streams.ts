@@ -34,7 +34,7 @@ import { changeRefcount } from "./files.js";
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
 
-const MAX_DELTAS_PER_REQUEST = 1000;
+export const MAX_DELTAS_PER_REQUEST = 1000;
 const MAX_DELTAS_PER_STREAM = 100;
 // A backstop shared across a step's streams. finalizeMessage recovers under
 // transactionLimits of half of each limit's remaining room less one document,
@@ -128,6 +128,43 @@ function isTransactionLimitError(error: unknown) {
 // Half the 16 MiB read limit across a request's cursors.
 const MAX_DELTA_BYTES_PER_REQUEST = 8 * 1024 * 1024;
 export const MAX_BYTES_READ_PER_DELETE = 1024 * 1024;
+
+/**
+ * What a deletion step may still read. Its bytes are shared by every table it
+ * deletes from, so the step reads at most MAX_BYTES_READ_PER_DELETE in all.
+ */
+export type DeleteBudget = { rows: number; bytes: number };
+export const deleteBudget = (
+  rows: number,
+  bytes = MAX_BYTES_READ_PER_DELETE,
+): DeleteBudget => ({ rows, bytes });
+
+/** Counts a document read against the budget: false once it is spent. */
+export function spend(budget: DeleteBudget, doc: unknown) {
+  budget.rows -= 1;
+  budget.bytes -= convexValueSize(doc);
+  return budget.rows > 0 && budget.bytes > 0;
+}
+
+/**
+ * A range's documents, iterated, not paginated: repeatWhileHeadroom runs a
+ * deletion under a transactionLimits cap, and on Convex cloud a .paginate()
+ * whose first document crosses the cap fails the whole transaction instead of
+ * throwing a limit error the caller can catch. Rows go as they are read, so
+ * each page starts at the range's first remaining row, and no cursor is
+ * needed. The range is done only if it was read to its end.
+ */
+export async function readWithin<T>(
+  budget: DeleteBudget,
+  docs: AsyncIterable<T>,
+) {
+  const page: T[] = [];
+  for await (const doc of docs) {
+    page.push(doc);
+    if (!spend(budget, doc)) return { page, isDone: false };
+  }
+  return { page, isDone: true };
+}
 // Pages are read twice (paginate, then delete), so this is ~8 MiB per transaction.
 const MAX_SYNC_DELETE_PAGES = 4;
 const TIMEOUT_INTERVAL = 10 * MINUTE;
@@ -647,31 +684,19 @@ export async function timeoutStreamHandler(
 async function deletePageForStreamId(
   ctx: MutationCtx,
   args: { streamId: Id<"streamingMessages">; cursor?: string },
+  budget = deleteBudget(MAX_DELTAS_PER_REQUEST),
 ) {
-  // Iterated, not paginated: repeatWhileHeadroom runs this under a
-  // transactionLimits cap, and on Convex cloud a .paginate() whose first
-  // document crosses the cap fails the whole transaction instead of throwing a
-  // limit error the caller can catch. Rows go as they are read, so each page
-  // starts at the stream's first remaining delta, and no cursor is needed.
   const deltas = {
-    page: [] as Doc<"streamDeltas">[],
-    isDone: true,
+    ...(await readWithin(
+      budget,
+      ctx.db
+        .query("streamDeltas")
+        .withIndex("streamId_start_end", (q) =>
+          q.eq("streamId", args.streamId),
+        ),
+    )),
     continueCursor: "",
   };
-  let bytesRead = 0;
-  for await (const delta of ctx.db
-    .query("streamDeltas")
-    .withIndex("streamId_start_end", (q) => q.eq("streamId", args.streamId))) {
-    deltas.page.push(delta);
-    bytesRead += convexValueSize(delta);
-    if (
-      deltas.page.length >= MAX_DELTAS_PER_REQUEST ||
-      bytesRead >= MAX_BYTES_READ_PER_DELETE
-    ) {
-      deltas.isDone = false;
-      break;
-    }
-  }
   await Promise.all(
     deltas.page.map((d) => ctx.db.delete("streamDeltas", d._id)),
   );
@@ -713,6 +738,7 @@ export async function releaseStreamFileOwnershipByIds(
 export async function deleteStreamsPageForThreadId(
   ctx: MutationCtx,
   args: { threadId: Id<"threads">; streamOrder?: number; deltaCursor?: string },
+  budget?: DeleteBudget,
 ) {
   const allStreamMessages =
     schema.tables.streamingMessages.validator.fields.state.members
@@ -753,10 +779,11 @@ export async function deleteStreamsPageForThreadId(
     return { isDone: true, streamOrder: undefined, deltaCursor: undefined };
   }
   await endDeletedStreamReply(ctx, streamMessage._id);
-  const result = await deletePageForStreamId(ctx, {
-    streamId: streamMessage._id,
-    cursor: deltaCursor,
-  });
+  const result = await deletePageForStreamId(
+    ctx,
+    { streamId: streamMessage._id, cursor: deltaCursor },
+    budget,
+  );
   if (result.isDone) {
     deltaCursor = undefined;
   }
