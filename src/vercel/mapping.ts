@@ -50,7 +50,10 @@ import {
 import type { ActionCtx, AgentComponent } from "./client/types.js";
 import type { MutationCtx } from "./client/types.js";
 import { MAX_FILE_SIZE, storeFile } from "./client/files.js";
-import { materializeCanonicalToolResultContentFiles } from "./fileMaterialization.js";
+import {
+  materializeCanonicalToolResultContentFiles,
+  materializeInlineFile,
+} from "./fileMaterialization.js";
 import type { Infer } from "convex/values";
 import {
   decodeToolJsonFields,
@@ -591,6 +594,23 @@ function getMimeOrMediaType(part: { mediaType?: string; mimeType?: string }) {
   return undefined;
 }
 
+/**
+ * A file's inline data past what a message keeps inline, in file storage: its
+ * bytes, or its base64 as a generated file's comes. A mutation can't store
+ * one, so there base64 stays inline as it always has.
+ */
+function storedFile(
+  ctx: ActionCtx | MutationCtx,
+  component: AgentComponent,
+  data: unknown,
+  mediaType: string | undefined,
+) {
+  if (typeof data === "string" && !("runAction" in ctx && "storage" in ctx)) {
+    return undefined;
+  }
+  return materializeInlineFile(ctx, component, data, mediaType ?? "");
+}
+
 export async function serializeContent(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
@@ -652,12 +672,13 @@ export async function serializeContent(
           let data =
             toStoredProviderReference(part.data) ??
             serializeDataOrUrl(part.data);
-          if (data instanceof ArrayBuffer && data.byteLength > MAX_FILE_SIZE) {
-            const { file } = await storeFile(
-              ctx,
-              component,
-              new Blob([data], { type: getMimeOrMediaType(part) }),
-            );
+          const file = await storedFile(
+            ctx,
+            component,
+            data,
+            getMimeOrMediaType(part),
+          );
+          if (file) {
             data = file.url;
             fileIds.push(file.fileId);
           }
@@ -714,9 +735,14 @@ export async function serializeContent(
           } satisfies Infer<typeof vReasoningPart>;
         }
         case "reasoning-file": {
+          const { url, data } = serializeReasoningFile(part);
+          const file =
+            data !== undefined &&
+            (await storedFile(ctx, component, data, part.mediaType));
+          if (file) fileIds.push(file.fileId);
           return {
             type: part.type,
-            ...serializeReasoningFile(part),
+            ...(file ? { url: file.url } : { url, data }),
             mediaType: part.mediaType,
             ...metadata,
           } satisfies Infer<typeof vReasoningFilePart>;

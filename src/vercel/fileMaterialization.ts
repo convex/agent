@@ -83,7 +83,7 @@ export async function materializeCanonicalToolResultContentFiles(
   return { output: { ...output, value }, fileRefs };
 }
 
-async function materializeInlineFile(
+export async function materializeInlineFile(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   data: unknown,
