@@ -1888,6 +1888,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               toolName: string;
               type: "tool-result";
             };
+            tool?: "execute" | "mutation";
           }>;
           threadId: string;
           turn?: string;

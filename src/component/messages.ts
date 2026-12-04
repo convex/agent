@@ -1796,7 +1796,7 @@ export async function approvalClaim(
  */
 function passesToRetry(
   claim: Doc<"approvalClaims">,
-  tool: "execute" | "mutation",
+  tool: "execute" | "mutation" | undefined,
 ) {
   return (
     claim.tool === "mutation" && tool === "mutation" && claim.key !== undefined
@@ -1851,6 +1851,7 @@ const vClaimArgs = {
   turn: v.optional(v.string()),
   generation: v.optional(v.number()),
 };
+const vClaimTool = v.union(v.literal("execute"), v.literal("mutation"));
 const vClaim = v.union(
   // keyed: its run is recorded under its claim's key, the request's step.
   v.object({ kind: v.literal("run"), keyed: v.boolean() }),
@@ -1870,7 +1871,7 @@ const vClaim = v.union(
 export const claimApproval = mutation({
   args: {
     ...vClaimArgs,
-    tool: v.union(v.literal("execute"), v.literal("mutation")),
+    tool: vClaimTool,
   },
   returns: vClaim,
   handler: async (ctx, { tool, ...args }) => {
@@ -1940,6 +1941,8 @@ export const answerApprovals = mutation({
         messageId: v.id("messages"),
         part: vToolResultPart,
         fileIds: v.optional(v.array(v.id("files"))),
+        // The kind of tool the generation claimed the call as.
+        tool: v.optional(vClaimTool),
       }),
     ),
     onSaveMessages: vOnSaveMessages,
@@ -1956,7 +1959,7 @@ export const answerApprovals = mutation({
         changed: boolean;
       }
     >();
-    for (const { approvalId, messageId, part, fileIds } of args.results) {
+    for (const { approvalId, messageId, part, fileIds, tool } of args.results) {
       const decision = await decisionRow(
         ctx,
         args.threadId,
@@ -1984,11 +1987,8 @@ export const answerApprovals = mutation({
         (p) => p.type === "tool-result" && p.toolCallId === part.toolCallId,
       );
       const byClaimant = claim?.generationId === args.generationId;
-      // A claim a later retry can take keeps its record as its result.
-      const passes = claim && passesToRetry(claim, "mutation");
-      if ((at !== -1 || passes) && !byClaimant) {
-        continue;
-      }
+      const passes = claim && passesToRetry(claim, tool);
+      if ((at !== -1 || passes) && !byClaimant) continue;
       row.content =
         at === -1
           ? [...row.content, part]
