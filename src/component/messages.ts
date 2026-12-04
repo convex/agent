@@ -210,6 +210,10 @@ export async function replaceAnswer(
     }
   }
   if (deleted.length === 0 && ended.size === 0) return [];
+  // A plain stream starts at its reply's first row.
+  const plainSteps = new Set(
+    deleted.filter((row) => !row.turnId).map((row) => row.stepOrder),
+  );
   for (const kind of ["streaming", "finished", "aborted"] as const) {
     const streams = await ctx.db
       .query("streamingMessages")
@@ -226,7 +230,7 @@ export async function replaceAnswer(
       if (
         stream.turnId
           ? ended.has(stream.turnId)
-          : plainGoes && kind !== "streaming"
+          : kind !== "streaming" && plainSteps.has(stream.stepOrder)
       ) {
         await removeStream(ctx, stream);
       }
@@ -2021,6 +2025,7 @@ export const cloneMessageBatch = internalMutation({
               "step",
               "turnPrompt",
               "answer",
+              "replyKey",
             ]),
             // Nothing will finish the copy of a reply still in progress.
             ...(m.status === "pending"

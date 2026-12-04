@@ -2,7 +2,7 @@ import { expect, test } from "vitest";
 import { isStepCount } from "ai";
 import { z } from "zod/v4";
 import type { LanguageModelV4Content } from "@ai-sdk/provider";
-import { Agent, createThread, createTool } from "../index.js";
+import { Agent, createThread, createTool, listStreams } from "../index.js";
 import { app, components } from "./setup.test.js";
 import { mockModel } from "./mockModel.js";
 import type { ActionCtx } from "./types.js";
@@ -209,6 +209,33 @@ test("regenerate: true replaces only its own reply: another agent's and a follow
     "Short",
     "New",
   ]);
+});
+
+test("regenerate: true keeps another agent's stream", async () => {
+  const s = await setup(...["Mine", "Other", "New"].map(text));
+  const stream = (args: object, by: Agent) =>
+    s.run(async (ctx) => {
+      const result = await by.streamText(
+        ctx,
+        { threadId: s.threadId },
+        { ...s.at, ...args },
+        { saveStreamDeltas: true },
+      );
+      await result.consumeStream();
+    });
+  const streams = () =>
+    s.run(async (ctx) =>
+      (
+        await listStreams(ctx, components.agent, {
+          threadId: s.threadId,
+          includeStatuses: ["finished", "aborted"],
+        })
+      ).map((stream) => stream.agentName),
+    );
+  await stream({}, s.agent);
+  await stream({}, s.other);
+  await stream({ regenerate: true }, s.agent);
+  expect((await streams()).sort()).toEqual(["a", "b"]);
 });
 
 test("regenerate: true replaces a reply saved before replies had keys, and a follow-up keeps it", async () => {
