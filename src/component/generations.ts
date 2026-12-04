@@ -730,7 +730,11 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
       threadId: rest.threadId,
     });
     if (!doc) throw new Error(`Prompt ${rest.promptMessageId} not found`);
-    await replaceAnswer(ctx, doc, rest.onSaveMessages);
+    await reportSavedMessages(
+      ctx,
+      rest.onSaveMessages,
+      await replaceAnswer(ctx, doc, doc.answer, rest.onSaveMessages),
+    );
     prompt = doc;
   }
   // Turns at the prompt's order, and waiting turns before it, end. Both use

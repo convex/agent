@@ -113,10 +113,15 @@ const generate = app.action({
   args: {
     threadId: v.string(),
     fails: v.optional(v.boolean()),
+    promptMessageId: v.optional(v.string()),
   },
-  handler: async (ctx, { threadId, ...opts }) => {
+  handler: async (ctx, { threadId, promptMessageId, ...opts }) => {
     await agentWith(opts)
-      .generateText(ctx, { threadId }, { prompt: "hello" })
+      .generateText(
+        ctx,
+        { threadId },
+        promptMessageId ? { promptMessageId } : { prompt: "hello" },
+      )
       .catch((e) => {
         if (!opts.fails) throw e;
       });
@@ -543,6 +548,22 @@ const recoverable = [
   { type: "text-start", id: "t" },
   { type: "text-delta", id: "t", delta: "partial" },
 ];
+
+test("a generation at an answered prompt reports the answer it replaces as deleted", async () => {
+  const { t, threadId, state } = await setup();
+  await t.action(api.hook.generate, { threadId });
+  const first = await state();
+  const [prompt, ...answer] = first.messages;
+  await t.action(api.hook.generate, {
+    threadId,
+    promptMessageId: prompt.messageId,
+  });
+  const { messages, reports } = await state();
+  expect(reports[first.reports.length]).toEqual([
+    ...answer.map((m) => as("delete", m)),
+    as("insert", { ...messages[1], status: "pending" }),
+  ]);
+});
 
 test("a failed reply is reported at its final status", async () => {
   const error = vi.spyOn(console, "error").mockImplementation(() => {});

@@ -1367,6 +1367,107 @@ test("a later turn reads only the answer a regenerated prompt kept", async () =>
   });
 });
 
+test("a new turn at a prompt replaces the finished answer a plain generation saved there", async () => {
+  const s = await sent();
+  steps.push(answer("Mars."));
+  await s.drain();
+  await s.t.action(async (ctx) => {
+    await chat.generateText(
+      ctx,
+      { threadId: s.ids.threadId },
+      {
+        promptMessageId: s.ids.promptMessageId,
+        model: mockModel({ content: [{ type: "text", text: "Plain." }] }),
+      },
+    );
+  });
+  await s.regenerate();
+  steps.push(answer("Venus."));
+  await s.drain();
+  expect(await s.rows()).toEqual([
+    ["user", "success", "Go."],
+    ["assistant", "success", "Venus."],
+  ]);
+});
+
+test("a new turn at a prompt replaces a plain generation's finished answer when it is sent: stopped before its job runs, it leaves the prompt alone", async () => {
+  const s = await sent();
+  steps.push(answer("Mars."));
+  await s.drain();
+  await s.t.action((ctx) => text(ctx, s.ids, scripted("Plain.")));
+  await s.regenerate();
+  await s.stop();
+  await s.drain();
+  expect(await s.rows()).toEqual([["user", "success", "Go."]]);
+});
+
+test.each(["a turn at its reply", "a turn at a client tool's output"] as const)(
+  "a plain generation at a prompt replaces its finished answer with what %s wrote, and their streams",
+  async (at) => {
+    const t = createTest();
+    const threadId = await t.mutation((ctx) =>
+      createThread(ctx, components.agent, {}),
+    );
+    const { messageId: promptMessageId } = await t.mutation((ctx) =>
+      chat.saveMessage(ctx, { threadId, prompt: "Go." }),
+    );
+    const plain = (model: MockModel) =>
+      t.action((ctx) => text(ctx, { threadId, promptMessageId }, model));
+    const docs = async () =>
+      (
+        await t.query((ctx) =>
+          ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+            threadId,
+            order: "asc",
+          }),
+        )
+      ).page as MessageDoc[];
+    if (at === "a turn at a client tool's output") {
+      await plain(scripted(toolStep([{ id: "c1", tool: "ask" }])));
+      await t.mutation((ctx) =>
+        chat.addToolOutput(ctx, {
+          threadId,
+          tool: "ask",
+          toolCallId: "c1",
+          output: "yes",
+          generate: respond,
+        }),
+      );
+    } else {
+      await plain(scripted("Mars."));
+      const reply = (await docs()).at(-1)!;
+      await t.mutation((ctx) =>
+        chat.saveMessages(ctx, {
+          threadId,
+          promptMessageId: reply._id,
+          messages: [],
+          generate: respond,
+        }),
+      );
+    }
+    steps.push(answer("Venus."));
+    await t.finishAllScheduledFunctions(() => {});
+    await plain(scripted("Jupiter."));
+    await t.finishAllScheduledFunctions(() => {});
+    const streams = await t.query((ctx) =>
+      ctx.runQuery(components.agent.streams.list, {
+        threadId,
+        statuses: ["streaming", "finished", "aborted"],
+      }),
+    );
+    expect({
+      rows: (await docs()).map((m) => [m.message?.role, m.status, m.text]),
+      streams: streams.length,
+    }).toEqual({
+      rows: [
+        ["user", "success", "Go."],
+        ["assistant", "success", "Jupiter."],
+      ],
+      streams: 1,
+    });
+  },
+);
+
 test("regenerating while the old turn streams: its reply and stream leave at once, and its later save adds nothing", async () => {
   const s = await sent();
   const held = gate();

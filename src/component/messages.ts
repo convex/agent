@@ -151,31 +151,21 @@ export function publicMessage(message: Doc<"messages">): MessageDoc {
 export const REPLACED = "Replaced by a new answer to its prompt";
 
 /**
- * The prompt's answer leaves the thread: the turn its pointer names ends, and
- * the rows that turn wrote answering the prompt, the rows answering those,
- * and their turns' streams at the order are deleted and reported. A row
- * answering the prompt that no turn wrote stays.
+ * A new answer at the prompt replaces the old one, as the AI SDK's regenerate
+ * does: a new turn's send replaces the answer of `turn`, the turn the prompt's
+ * pointer names, and every new answer replaces a finished one no turn wrote.
+ * An unfinished one, ending in a tool result or an open tool call, is what a
+ * plain generation continues, so it stays. The rows answering those go too,
+ * whoever wrote them, except another plain generation's pending reply, which
+ * the restart fails. Each turn that wrote a row that goes, or began at one,
+ * ends, and its streams at the order go.
  */
 export async function replaceAnswer(
   ctx: MutationCtx,
   prompt: Doc<"messages">,
+  turn: Id<"turns"> | undefined,
   onSaveMessages: string | undefined,
-) {
-  const answer = prompt.answer;
-  if (answer === undefined) return;
-  const turn = await getInScope(ctx, "turns", answer, {
-    threadId: prompt.threadId,
-  });
-  if (turn && turn.status !== "ended") {
-    await generations.markEnded(
-      ctx,
-      turn,
-      "replaced",
-      REPLACED,
-      onSaveMessages,
-    );
-    await cancelQueued(ctx, turn.job.id);
-  }
+): Promise<SavedMessage[]> {
   const rows = await orderedMessagesStream(ctx, {
     threadId: prompt.threadId,
     sortOrder: "asc",
@@ -183,22 +173,40 @@ export async function replaceAnswer(
     startOrderBound: "eq",
     afterStepOrder: prompt.stepOrder,
   }).collect();
-  const gone = new Set<Id<"messages"> | undefined>();
-  const owners = new Set<string | undefined>([answer]);
-  const deleted: Doc<"messages">[] = [];
-  // A row comes after the row it answers.
-  for (const row of rows) {
-    const parent = row.parentMessageId;
-    if (
-      !(gone.has(parent) || (parent === prompt._id && row.turnId === answer))
-    ) {
-      continue;
+  const plain = answering(prompt, rows, (row) => !row.turnId);
+  const last = plain.filter((row) => row.status === "success").at(-1);
+  const plainGoes = !!last && finishesAnswer(last);
+  const deleted = [
+    ...(turn ? answering(prompt, rows, (row) => row.turnId === turn) : []),
+    ...(plainGoes
+      ? plain.filter((row) => row.turnId || row.status !== "pending")
+      : []),
+  ];
+  const ended = new Set(turn ? [turn] : []);
+  for (const row of deleted) {
+    if (row.turnId) ended.add(row.turnId);
+    if (row.turnPrompt) {
+      for (const at of await turnsAt(ctx, row._id)) ended.add(at._id);
     }
-    gone.add(row._id);
-    if (row.turnId) owners.add(row.turnId);
-    deleted.push(row);
     await deleteMessage(ctx, row);
   }
+  for (const id of ended) {
+    const doc = await getInScope(ctx, "turns", id, {
+      threadId: prompt.threadId,
+    });
+    // A failed one too, so no retry runs it again.
+    if (doc && (doc.status !== "ended" || doc.outcome?.kind === "failed")) {
+      await generations.markEnded(
+        ctx,
+        doc,
+        "replaced",
+        REPLACED,
+        onSaveMessages,
+      );
+      await cancelQueued(ctx, doc.job.id);
+    }
+  }
+  if (deleted.length === 0 && ended.size === 0) return [];
   for (const kind of ["streaming", "finished", "aborted"] as const) {
     const streams = await ctx.db
       .query("streamingMessages")
@@ -206,19 +214,52 @@ export async function replaceAnswer(
         q
           .eq("threadId", prompt.threadId)
           .eq("state.kind", kind)
-          .eq("order", prompt.order),
+          .eq("order", prompt.order)
+          .gt("stepOrder", prompt.stepOrder),
       )
       .collect();
     for (const stream of streams) {
-      if (owners.has(stream.turnId)) {
+      // A plain generation's open stream ends with its pending reply.
+      if (
+        stream.turnId
+          ? ended.has(stream.turnId)
+          : plainGoes && kind !== "streaming"
+      ) {
         await removeStream(ctx, stream);
       }
     }
   }
-  await reportSavedMessages(
-    ctx,
-    onSaveMessages,
-    deleted.map((doc) => ({ kind: "delete" as const, doc })),
+  return deleted.map((doc) => ({ kind: "delete" as const, doc }));
+}
+
+/** The prompt's answers `direct` takes, and every row answering those. */
+function answering(
+  prompt: Doc<"messages">,
+  rows: Doc<"messages">[],
+  direct: (row: Doc<"messages">) => boolean,
+) {
+  const answers = new Set<Id<"messages"> | undefined>([prompt._id]);
+  const answer: Doc<"messages">[] = [];
+  // A row comes after the row it answers.
+  for (const row of rows) {
+    if (!answers.has(row.parentMessageId)) continue;
+    if (row.parentMessageId === prompt._id && !direct(row)) continue;
+    answers.add(row._id);
+    answer.push(row);
+  }
+  return answer;
+}
+
+function finishesAnswer(row: Doc<"messages">) {
+  const message = row.message;
+  if (message?.role !== "assistant") return false;
+  return (
+    typeof message.content === "string" ||
+    !message.content.some(
+      (part) =>
+        (part.type === "tool-call" && !part.providerExecuted) ||
+        part.type === "tool-approval-request",
+    )
   );
 }
 
@@ -657,6 +698,13 @@ export async function addMessagesHandler(
   const saved: SavedMessage[] = [];
   if (failPendingSteps) {
     assert(args.threadId, "threadId is required to fail pending steps");
+    // A generation starting at the prompt, not an app's save at it. The
+    // restart reads the pending rows after it, as it may delete a turn's.
+    if (promptMessage && !pendingMessageId && generationId !== undefined) {
+      saved.push(
+        ...(await replaceAnswer(ctx, promptMessage, undefined, onSaveMessages)),
+      );
+    }
     // Only the prompt's turn: a read of the thread's pending messages would
     // conflict with every other turn's pending save. A missing prompt has no
     // turn to fail.
