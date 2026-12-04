@@ -121,6 +121,11 @@ const chat = new Agent(components.agent, {
         return "found";
       },
     }),
+    approvedPlace: createTool({
+      inputSchema: z.object({ item: z.string() }),
+      needsApproval: true,
+      mutation: placeRef,
+    }),
     charge: createTool({
       inputSchema: z.object({ amount: z.number() }),
       execute: async (_ctx, { amount }, { idempotencyKey }) => {
@@ -808,6 +813,50 @@ test("a plain continuation of a durable turn's request, after an earlier one die
     lookups: 1,
     saved: [startedElsewhere],
   });
+});
+
+test("a continuation after a deploy made an approved mutation tool an execute tool saves the stand-in result, not running it again", async () => {
+  const s = await sent();
+  steps.push(call("approvedPlace", { item: "book" }));
+  await s.drain();
+  const approvalId = await s.approvalId();
+  const { messageId } = await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, { threadId: s.threadId, approvalId }),
+  );
+  let executed = 0;
+  const redeployed = new Agent(components.agent, {
+    name: "chat",
+    languageModel: chat.options.languageModel,
+    tools: {
+      approvedPlace: createTool({
+        inputSchema: z.object({ item: z.string() }),
+        needsApproval: true,
+        execute: async () => {
+          executed++;
+          return "placed";
+        },
+      }),
+    },
+  });
+  const continueWith = (agent: Agent) =>
+    s.t.action(async (ctx) => {
+      const result = await agent.streamText(
+        ctx as unknown as ActionCtx,
+        { threadId: s.threadId },
+        { promptMessageId: messageId },
+      );
+      await result.consumeStream();
+    });
+  const restore = crashing({ messages: ["answerApprovals"] });
+  await continueWith(chat).catch(() => {});
+  restore();
+  steps.push(answer("Done."));
+  await continueWith(redeployed);
+  expect({
+    orders: (await s.orders()).length,
+    executed,
+    saved: await savedResults(s),
+  }).toEqual({ orders: 1, executed: 0, saved: [startedElsewhere] });
 });
 
 test("a retry runs the charge its crashed step started with the same key and input", async () => {
