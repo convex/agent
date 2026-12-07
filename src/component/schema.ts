@@ -179,6 +179,20 @@ export const schema = defineSchema({
     // A durable turn's row: its turn, and its step in that turn.
     turnId: v.optional(v.id("turns")),
     step: v.optional(v.number()),
+    // PROTOTYPE: on the first row of a turn's step, what the step's tool calls
+    // recorded before the step was saved. `content` is the model's output as
+    // far as the latest recording call had read it, which a retry of the step
+    // gives the AI SDK again. `outputs` holds each mutation tool call's result,
+    // so the call's mutation runs once. A save that fills the row drops the
+    // record unless the save failed the step.
+    stepRecord: v.optional(
+      v.object({
+        content: v.optional(v.any()),
+        outputs: v.array(v.object({ toolCallId: v.string(), output: v.any() })),
+        // The files `content` keeps in file storage, which the record owns.
+        fileIds: v.optional(v.array(v.id("files"))),
+      }),
+    ),
     // A turn's prompt or anchor: a delete of it reads its turns.
     turnPrompt: v.optional(v.literal(true)),
     // The prompt's answer: the turn that began at it last. A new one replaces
@@ -305,24 +319,6 @@ export const schema = defineSchema({
     .index("threadId_status_order", ["threadId", "status", "order"])
     .index("promptMessageId_status", ["promptMessageId", "status"])
     .index("anchorMessageId_status", ["anchorMessageId", "status"]),
-
-  // A turn's records last as long as the turn: no ending reads them, and its
-  // thread's deletion takes them a page at a time.
-  records: defineTable({
-    key: v.string(),
-    turnId: v.id("turns"),
-    step: v.number(),
-    output: v.any(),
-    // The step's model content as far as the client had read it.
-    content: v.optional(v.any()),
-    // Its parts: a step's content only grows, so the step's record with the
-    // most holds all its calls read.
-    contentParts: v.number(),
-    // The files its content keeps in file storage, which it owns.
-    fileIds: v.optional(v.array(v.id("files"))),
-  })
-    .index("key", ["key"])
-    .index("turnId_step_contentParts", ["turnId", "step", "contentParts"]),
 
   files: defineTable({
     storageId: v.string(),

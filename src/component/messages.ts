@@ -144,6 +144,7 @@ export function publicMessage(message: Doc<"messages">): MessageDoc {
     turnPrompt: _turnPrompt,
     answer: _answer,
     replyKey: _replyKey,
+    stepRecord: _stepRecord,
     ...doc
   } = withText(message);
   return withDerivedReasoning(doc);
@@ -282,6 +283,25 @@ export async function deleteMessage(
   if (messageDoc.fileIds) {
     await changeRefcount(ctx, messageDoc.fileIds, []);
   }
+  if (messageDoc.stepRecord?.fileIds) {
+    await changeRefcount(ctx, messageDoc.stepRecord.fileIds, []);
+  }
+}
+
+/**
+ * PROTOTYPE: a row's step record as a save that replaces the row leaves it. A
+ * save that fails the step keeps the record, so the step's retry still finds
+ * what its mutation tools committed. Any other save drops it and releases the
+ * files its content stored.
+ */
+async function stepRecordAfter(
+  ctx: MutationCtx,
+  row: Doc<"messages">,
+  status: Doc<"messages">["status"],
+) {
+  if (status === "failed" || !row.stepRecord) return row.stepRecord;
+  await changeRefcount(ctx, row.stepRecord.fileIds ?? [], []);
+  return undefined;
 }
 
 /**
@@ -1032,6 +1052,11 @@ export async function addMessagesHandler(
           // Only the turn's own generation fills its row as the turn's.
           turnId: stamp?.turnId,
           step: stamp?.step,
+          stepRecord: await stepRecordAfter(
+            ctx,
+            pendingMessage,
+            messageDoc.status,
+          ),
         },
         "replace",
       );
@@ -1054,6 +1079,7 @@ export async function addMessagesHandler(
           stepOrder: standIn.stepOrder,
           turnId: stamp?.turnId,
           step: stamp?.step,
+          stepRecord: await stepRecordAfter(ctx, standIn, messageDoc.status),
         },
         "replace",
       );

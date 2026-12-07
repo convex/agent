@@ -654,19 +654,62 @@ function replayOf(rows: Doc<"messages">[], open?: number): Replay {
 }
 
 /**
- * The step's content as far as its calls read it: its one record with the
- * most. Each record holds its call's result too, so reading them all can read
- * more than a transaction may.
+ * PROTOTYPE: the row that holds a step's record. For the step in progress it
+ * is the step's row that is not yet saved, which `begin` reopens. For an
+ * approved call it is the saved row whose message made the call. A row that
+ * was deleted takes its record with it, and no other row of the step stands
+ * in for it: the caller refuses the call.
  */
-async function callsAt(ctx: QueryCtx, turnId: Id<"turns">, step: number) {
-  const record = await ctx.db
-    .query("records")
-    .withIndex("turnId_step_contentParts", (q) =>
-      q.eq("turnId", turnId).eq("step", step),
-    )
-    .order("desc")
-    .first();
-  return record ? [{ content: record.content }] : [];
+async function stepRow(
+  ctx: MutationCtx,
+  turn: Turn,
+  step: number,
+  approvedCallId?: string,
+) {
+  const rows = (await rowsAt(ctx, turn)).filter(
+    (row) => row.turnId === turn._id && row.step === step,
+  );
+  if (approvedCallId === undefined) {
+    return rows.find((row) => row.status !== "success");
+  }
+  return rows.find((row) =>
+    partsOf(row).some(
+      (p) => p.type === "tool-call" && p.toolCallId === approvedCallId,
+    ),
+  );
+}
+
+/**
+ * PROTOTYPE: adds to a step's record on its row. The step's content only
+ * grows, so the content with more parts replaces the one the row holds, and
+ * the row's record owns the files that content stores.
+ */
+async function recordOnRow(
+  ctx: MutationCtx,
+  row: Doc<"messages">,
+  added: {
+    content?: unknown;
+    output?: { toolCallId: string; output: unknown };
+  },
+) {
+  const record = row.stepRecord ?? { outputs: [] };
+  const partsOf = (content: unknown): { fileId?: Id<"files"> }[] =>
+    Array.isArray(content) ? content : [];
+  const longer = partsOf(added.content).length > partsOf(record.content).length;
+  const content = longer ? added.content : record.content;
+  const fileIds = [
+    ...new Set(partsOf(content).flatMap((p) => (p.fileId ? [p.fileId] : []))),
+  ];
+  if (longer) await changeRefcount(ctx, record.fileIds ?? [], fileIds);
+  await writeMessage(ctx, row, {
+    stepRecord: {
+      content,
+      outputs: added.output
+        ? [...record.outputs, added.output]
+        : record.outputs,
+      ...(fileIds.length ? { fileIds } : {}),
+    },
+  });
 }
 
 /**
@@ -708,14 +751,20 @@ async function beginGeneration(
     replay: replayOf(rows, open),
   };
   if (open === undefined) return { messages: [], resume };
-  // An earlier attempt's open step is retaken with what its mutation tools
-  // recorded.
-  const steps = [{ step: open, calls: await callsAt(ctx, turn._id, open) }];
   // The open step's row: the first its writer left, else a new one. A failed
   // step saved a row per message: the rest leave with the failure.
   const [row, ...rest] = rows.filter(
     (r) => r.status !== "success" && (r.step === undefined || r.step === open),
   );
+  // An earlier attempt's open step is retaken with what its tool calls
+  // recorded on its row. Reopening the row below leaves the record on it.
+  const recorded = row?.stepRecord?.content;
+  const steps = [
+    {
+      step: open,
+      calls: recorded === undefined ? [] : [{ content: recorded }],
+    },
+  ];
   if (!row) {
     const saved = await addMessagesHandler(
       ctx,
@@ -1183,18 +1232,6 @@ export async function deleteTurnsOf(
     .query("turns")
     .withIndex("threadId", (q) => q.eq("threadId", threadId))) {
     const left = spend(budget, turn);
-    // A turn goes after the last of its records, so none outlives it. Each
-    // step deletes at least one of them, or the turn, even past the budget's
-    // rows. A record's files are read and written with it, under the budget.
-    // One at a time: a step's records share its files' refcounts.
-    for await (const record of ctx.db
-      .query("records")
-      .withIndex("turnId_step_contentParts", (q) => q.eq("turnId", turn._id))) {
-      const files = await changeRefcount(ctx, record.fileIds ?? [], []);
-      await ctx.db.delete("records", record._id);
-      const spent = [record, ...files].map((doc) => spend(budget, doc));
-      if (spent.includes(false)) return false;
-    }
     await ctx.db.delete("turns", turn._id);
     if (!left) return false;
   }
@@ -1328,25 +1365,6 @@ export async function respond(
   return { messageId };
 }
 
-/** A call's record, which owns the files its step's content stores. */
-async function insertRecord(
-  ctx: MutationCtx,
-  record: Omit<Doc<"records">, "_id" | "_creationTime" | "contentParts">,
-) {
-  const parts: { fileId?: Id<"files"> }[] = Array.isArray(record.content)
-    ? record.content
-    : [];
-  const fileIds = [
-    ...new Set(parts.flatMap((p) => (p.fileId ? [p.fileId] : []))),
-  ];
-  await changeRefcount(ctx, [], fileIds);
-  await ctx.db.insert("records", {
-    ...record,
-    contentParts: parts.length,
-    ...(fileIds.length ? { fileIds } : {}),
-  });
-}
-
 /**
  * A tool call's idempotency key, for an effect outside Convex. The model's calls
  * are recorded first: a retry of the step runs these calls again, with these
@@ -1366,22 +1384,9 @@ export const callKey = mutation({
     const turn = await runnerOf(ctx, args);
     if (turn?.openStep !== args.step) throw new Error(REFUSED);
     const callKey = `${stepKey(turn._id, args.step)}:${args.toolCallId}`;
-    // runMutation's records are at keys that start with a turn's id, which has
-    // no ":", so no call id can make one of them equal this.
-    const key = `key:${callKey}`;
-    const record = await ctx.db
-      .query("records")
-      .withIndex("key", (q) => q.eq("key", key))
-      .first();
-    if (!record) {
-      await insertRecord(ctx, {
-        key,
-        turnId: turn._id,
-        step: args.step,
-        output: null,
-        content: args.content,
-      });
-    }
+    const row = await stepRow(ctx, turn, args.step);
+    if (!row) throw new Error(REFUSED);
+    await recordOnRow(ctx, row, { content: args.content });
     return callKey;
   },
 });
@@ -1427,34 +1432,41 @@ export const runMutation = mutation({
           args.args,
         );
       }
-      // A claim whose turn is gone has lost its records.
-      if (!(await ctx.db.get("turns", at.turnId))) throw new Error(REFUSED);
     } else if (args.step !== undefined && runner?.openStep === args.step) {
       at = { turnId: runner._id, step: args.step };
     }
     if (!at) {
       throw new Error(REFUSED);
     }
-    const key = `${stepKey(at.turnId, at.step)}:${args.toolCallId}`;
-    const record = await ctx.db
-      .query("records")
-      .withIndex("key", (q) => q.eq("key", key))
-      .first();
-    // A deploy between attempts may change the call's mutation: the key's
-    // effect already ran, so its record answers.
-    if (record) return record.output;
+    // The step's record is on its first row. A claim whose turn or request
+    // row is gone has lost it.
+    const turn =
+      at.turnId === runner?._id ? runner : await ctx.db.get("turns", at.turnId);
+    const row =
+      turn &&
+      (await stepRow(
+        ctx,
+        turn,
+        at.step,
+        args.approvalId === undefined ? undefined : args.toolCallId,
+      ));
+    if (!row) throw new Error(REFUSED);
+    // A deploy between attempts may change the call's mutation: the call's
+    // effect already ran, so its recorded output answers.
+    const recorded = row.stepRecord?.outputs.find(
+      (o) => o.toolCallId === args.toolCallId,
+    );
+    if (recorded) return recorded.output;
     const output = await ctx.runMutation(
       args.mutation as FunctionHandle<"mutation">,
       args.args,
     );
-    // Recorded whatever the turn's status, for the turn's life: a plain
-    // continuation that reaches the key after the turn ended finds it.
-    await insertRecord(ctx, {
-      key,
-      turnId: at.turnId,
-      step: at.step,
-      output: output ?? null,
-      content: args.content,
+    // Recorded whatever the turn's status, for as long as the row lasts: a
+    // plain continuation that reaches the call after the turn ended finds
+    // it. Only the open step's row keeps content: a request's row is saved.
+    await recordOnRow(ctx, row, {
+      content: row.status === "success" ? undefined : args.content,
+      output: { toolCallId: args.toolCallId, output: output ?? null },
     });
     return output;
   },

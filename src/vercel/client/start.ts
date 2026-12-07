@@ -1,4 +1,8 @@
-import type { ReasoningPart, TextPart, ToolCallPart } from "@ai-sdk/provider-utils";
+import type {
+  ReasoningPart,
+  TextPart,
+  ToolCallPart,
+} from "@ai-sdk/provider-utils";
 import { docsToModelMessages } from "../mapping.js";
 import {
   asSchema,
