@@ -1,3 +1,4 @@
+import type { ReasoningPart, TextPart, ToolCallPart } from "@ai-sdk/provider-utils";
 import { docsToModelMessages } from "../mapping.js";
 import {
   asSchema,
@@ -174,6 +175,38 @@ function savedStepOf(messages: MessageDoc[]) {
       .map((part) => part.text ?? "")
       .join(""),
   };
+}
+/**
+ * PROTOTYPE: an open step's recorded model output as the assistant message
+ * the thread would hold for it. Only text, reasoning and the model's own tool
+ * calls convert: anything else (a file, a provider-executed call) returns
+ * undefined, and the step replays through the stand-in model as before.
+ */
+function recordedOutputOf(content: LanguageModelV4Content[] | undefined) {
+  if (!content?.some((part) => part.type === "tool-call")) return undefined;
+  const parts: (TextPart | ReasoningPart | ToolCallPart)[] = [];
+  for (const part of content) {
+    if (part.type === "text") {
+      parts.push({ type: "text", text: part.text });
+    } else if (part.type === "reasoning") {
+      parts.push({
+        type: "reasoning",
+        text: part.text,
+        providerOptions: part.providerMetadata,
+      });
+    } else if (part.type === "tool-call" && !part.providerExecuted) {
+      parts.push({
+        type: "tool-call",
+        toolCallId: part.toolCallId,
+        toolName: part.toolName,
+        input: JSON.parse(part.input || "{}"),
+        providerOptions: part.providerMetadata,
+      });
+    } else {
+      return undefined;
+    }
+  }
+  return { role: "assistant" as const, content: parts };
 }
 export async function startGeneration<
   T,
@@ -656,6 +689,53 @@ export async function startTurnGeneration<
     },
   );
   const { savedCalls, decisions, ...context } = fetched;
+  // PROTOTYPE (resume from messages): the open step's recorded model output
+  // goes to the AI SDK as history, each of its calls marked approved. The SDK
+  // runs approved calls before its first model call, so it runs these as it
+  // runs an approval continuation's, and no stand-in model replays the step.
+  // `resumedOutput` is saved with the step: the thread has no row for it yet.
+  let resumedOutput: ModelMessage[] = [];
+  const recorded = resumesFromMessages
+    ? recordedOutputOf(plan!.steps[0]?.content)
+    : undefined;
+  if (recorded) {
+    plan!.steps = [];
+    const approvalIdOf = (toolCallId: string) => `resume:${toolCallId}`;
+    const calls = recorded.content.filter((part) => part.type === "tool-call");
+    context.messages = [
+      ...context.messages,
+      {
+        role: "assistant",
+        content: [
+          ...recorded.content,
+          ...calls.map((call) => ({
+            type: "tool-approval-request" as const,
+            approvalId: approvalIdOf(call.toolCallId),
+            toolCallId: call.toolCallId,
+          })),
+        ],
+      },
+      {
+        role: "tool",
+        content: calls.map((call) => ({
+          type: "tool-approval-response" as const,
+          approvalId: approvalIdOf(call.toolCallId),
+          approved: true,
+        })),
+      },
+    ];
+    resumedOutput = [recorded];
+  }
+  // The results of the resumed step's calls, for a caller that runs the AI
+  // SDK itself (agent.start) and saves through `save`. The SDK's first
+  // prepareStep gets them as responseMessages.
+  let resumedResults: ModelMessage[] = [];
+  /** The resumed step's recorded output, once: its first save carries it. */
+  const takeResumedOutput = () => {
+    const output = resumedOutput;
+    resumedOutput = [];
+    return output;
+  };
   // The turn's step of each step of the generation's one AI SDK call, by its
   // stepNumber: the saved steps begin listed, replaying, then its open step,
   // then each the component opens with the save before it, in order.
@@ -829,6 +909,9 @@ export async function startTurnGeneration<
     repairs: new Map(),
     ran: new Set(),
     known: plan?.known[0] ?? new Map(),
+    // The SDK runs the open step's approved calls before prepareStep names
+    // the step, and runMutation keys each call by it.
+    step: recorded ? resume!.steps![0].step : undefined,
   };
   // The SDK's verdict on each repair: a call it refused is invalid.
   const contentOf = (step: StepResult<ToolSet, RUNTIME_CONTEXT>) =>
@@ -917,6 +1000,10 @@ export async function startTurnGeneration<
       await claims.answer(step);
     }
     if (unsaved) throw unsaved.error;
+    if (at === 0 && recorded) {
+      resumedResults =
+        (step as { responseMessages?: ModelMessage[] }).responseMessages ?? [];
+    }
     if (resume) {
       steps[at] ??=
         queue.shift() ??
@@ -1203,6 +1290,7 @@ export async function startTurnGeneration<
         held = {
           step,
           responseMessages: [
+            ...takeResumedOutput(),
             ...initialResponseMessages,
             ...step.response.messages,
           ],
@@ -1241,6 +1329,16 @@ export async function startTurnGeneration<
       finishStreamId?: string,
     ) => {
       if (resume?.done || entryOf(toSave)?.replayed) return;
+      if ("step" in toSave && resumedOutput.length > 0) {
+        toSave = {
+          ...toSave,
+          responseMessages: [
+            ...takeResumedOutput(),
+            ...resumedResults,
+            ...(toSave.responseMessages ?? toSave.step.response.messages),
+          ],
+        };
+      }
       // The approved calls' results a job's own prepareStep kept from answer
       // are saved with its step. A caller may save a plain step again, but
       // not those results, nor a turn's step.
