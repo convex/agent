@@ -533,7 +533,7 @@ async function runRecorded(
           generationId: approved.generationId,
         }
       : { step }),
-    handle: await createFunctionHandle(ref),
+    mutation: await createFunctionHandle(ref),
     args,
     content: await recordedContent(ctx, generation!, options.toolCallId),
     toolCallId: options.toolCallId,
