@@ -1,3 +1,4 @@
+import { docsToModelMessages } from "../mapping.js";
 import {
   asSchema,
   isStepCount,
@@ -151,6 +152,28 @@ function reemitted(replay: Resume["replay"]) {
       )
       .map((m) => m._id),
   );
+}
+/**
+ * PROTOTYPE: a step an earlier attempt saved, as the app's stopWhen and
+ * prepareStep see it: its content, calls, results and text, rebuilt from its
+ * saved rows. The AI SDK never ran it in this call.
+ */
+function savedStepOf(messages: MessageDoc[]) {
+  type Part = { type: string; text?: string };
+  const content = docsToModelMessages(messages).flatMap((m): Part[] =>
+    typeof m.content === "string"
+      ? [{ type: "text", text: m.content }]
+      : (m.content as Part[]),
+  );
+  return {
+    content,
+    toolCalls: content.filter((part) => part.type === "tool-call"),
+    toolResults: content.filter((part) => part.type === "tool-result"),
+    text: content
+      .filter((part) => part.type === "text")
+      .map((part) => part.text ?? "")
+      .join(""),
+  };
 }
 export async function startGeneration<
   T,
@@ -572,9 +595,20 @@ export async function startTurnGeneration<
   // The generation holding a turn's handle replays what an earlier attempt of
   // it did, and records what its mutation tools commit.
   let plan: ReturnType<typeof replayPlan> | undefined;
+  // PROTOTYPE (resume from messages): a turn's retry with a step open reads
+  // the steps its earlier attempts saved as history, through contextFor, and
+  // starts at the open step. Only the open step's recorded model output still
+  // goes through replayPlan. A plain generation's finished reply, and a turn
+  // with no step open, replay as before.
+  const resumesFromMessages =
+    turnHandle !== undefined && !!resume && resume.steps !== undefined;
+  const earlierSteps = resumesFromMessages
+    ? resume!.replay.map(({ messages }) => savedStepOf(messages))
+    : [];
+  const replay = resumesFromMessages ? [] : (resume?.replay ?? []);
   if (resume) {
     generationId = resume.generationId;
-    plan = replayPlan(resume);
+    plan = replayPlan({ ...resume, replay });
     if (_operation?.endsWith("Object")) {
       plan.steps = plan.steps.map((step) => ({
         ...step,
@@ -591,7 +625,7 @@ export async function startTurnGeneration<
     if (!resume.done) {
       fetched = await contextFor(
         resume.promptMessageId,
-        reemitted(resume.replay),
+        resumesFromMessages ? undefined : reemitted(replay),
       ).catch(async (error: unknown) => {
         // Its begin opened the generation, so it reports this failure as it
         // does a model's.
@@ -631,11 +665,11 @@ export async function startTurnGeneration<
       : undefined;
   const [first] = resume?.steps ?? [];
   const queue = [
-    ...(resume?.replay ?? []).map(({ step }) => ({ step, replayed: true })),
+    ...replay.map(({ step }) => ({ step, replayed: true })),
     ...(first ? [{ step: first.step, replayed: false }] : []),
   ];
   const steps: { step: number; replayed: boolean }[] = [];
-  const approvals = savedApprovals(resume?.replay ?? []);
+  const approvals = savedApprovals(replay);
   const savedApproval = (stepNumber: number, toolCallId: string) =>
     steps[stepNumber]?.replayed ? approvals.get(toolCallId) : undefined;
   // The turn's step a save is for: only streamText answers a turn.
@@ -890,7 +924,12 @@ export async function startTurnGeneration<
       generation.step = steps[at].step;
     }
     generation.known = plan?.known[at] ?? new Map();
-    const chosen = await chosenPrepareStep?.(step as never);
+    // The app's prepareStep counts the steps earlier attempts saved.
+    const chosen = await chosenPrepareStep?.({
+      ...step,
+      stepNumber: at + earlierSteps.length,
+      steps: [...earlierSteps, ...step.steps],
+    } as never);
     // A plain step the app's prepareStep chose no model for keeps the AI SDK
     // call's, which may wrap args.model.
     const stepModel = chosen?.model ?? (plan ? model : undefined);
@@ -949,7 +988,18 @@ export async function startTurnGeneration<
     // A step that streamed an error is not continued past, nor a turn's
     // replay with no step open after it: its last save answered the turn.
     stopWhen: [
-      ...[args.stopWhen ?? isStepCount(opts.maxSteps ?? 1)].flat(),
+      // The app's step limit counts the steps earlier attempts saved.
+      ...[args.stopWhen ?? isStepCount(opts.maxSteps ?? 1)]
+        .flat()
+        .map((stop) =>
+          earlierSteps.length === 0
+            ? stop
+            : (event: { steps: unknown[] }) =>
+                (stop as (event: { steps: unknown[] }) => unknown)({
+                  ...event,
+                  steps: [...earlierSteps, ...event.steps],
+                }),
+        ),
       () => held?.error !== undefined,
       () => !!steps.at(-1)?.replayed && queue.length === 0,
     ],
