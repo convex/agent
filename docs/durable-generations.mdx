@@ -309,5 +309,6 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
 - A UI tool part for such a result has an empty `output` and the URL in
   `resultProviderMetadata.convexAgent.storedValue`, while it streams and after
   it is saved.
-- A step's model output so far is kept on the step's message row while a
-  mutation tool runs, so it must fit Convex's 1 MiB document limit.
+- While a mutation tool runs, the step's model output so far is kept in one
+  document of the component's `stepRecords` table, so it must fit Convex's 1 MiB
+  document limit.
