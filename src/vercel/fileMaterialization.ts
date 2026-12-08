@@ -4,11 +4,14 @@ import type { ActionCtx, AgentComponent, MutationCtx } from "./client/types.js";
 
 export type MaterializedFileRef = { url: string; fileId: string };
 
-/** What a document still keeps inline of its files' data. */
+/**
+ * What a document still keeps inline of its files' data and its tool results'
+ * values, which `storeLargeToolOutput` in mapping.ts counts.
+ */
 export type InlineBudget = { bytes: number };
 /**
- * A document's files keep at most this inline in all, so with the rest of it
- * the document stays well under Convex's 1 MiB.
+ * A document's files and tool result values keep at most this inline in all,
+ * so with the rest of it the document stays well under Convex's 1 MiB.
  */
 export const inlineBudget = (): InlineBudget => ({ bytes: 512 * 1024 });
 
