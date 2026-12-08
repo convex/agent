@@ -368,16 +368,14 @@ export const deleteByIds = mutation({
   },
   returns: v.array(v.id("messages")),
   handler: async (ctx, args) => {
-    const deleted = await Promise.all(
-      args.messageIds.map(async (id) => {
-        const message = await ctx.db.get("messages", id);
-        if (message) {
-          await deleteMessage(ctx, message);
-          return message;
-        }
-        return null;
-      }),
-    );
+    // One at a time: rows that share a file would each read its refcount
+    // before the other's `changeRefcount` wrote it.
+    const deleted: (Doc<"messages"> | null)[] = [];
+    for (const id of args.messageIds) {
+      const message = await ctx.db.get("messages", id);
+      if (message) await deleteMessage(ctx, message);
+      deleted.push(message);
+    }
     const { failed, prompted } = await stopGenerationsAtDeleted(ctx, deleted);
     const found = deleted.filter((m) => m !== null);
     await generations.endTurnsDeleted(
@@ -541,7 +539,9 @@ export const deleteByOrder = mutation({
         upperBoundInclusive: false,
       })
       .take(64);
-    await Promise.all(messages.map((m) => deleteMessage(ctx, m)));
+    // One at a time: rows that share a file would each read its refcount
+    // before the other's `changeRefcount` wrote it.
+    for (const m of messages) await deleteMessage(ctx, m);
     const { failed, prompted } = await stopGenerationsAtDeleted(ctx, messages);
     await generations.endTurnsDeleted(
       ctx,
@@ -1177,6 +1177,13 @@ export function pendingAt(
   at: { threadId: Id<"threads">; order: number },
 ) {
   return rowsAt(ctx, at, "pending");
+}
+
+export function failedAt(
+  ctx: QueryCtx,
+  at: { threadId: Id<"threads">; order: number },
+) {
+  return rowsAt(ctx, at, "failed");
 }
 
 export async function rowsAt(
@@ -2061,9 +2068,6 @@ export const answerApprovals = mutation({
           : row.content.map((p, i) => (i === at ? part : p));
       row.fileIds = [...new Set([...row.fileIds, ...(fileIds ?? [])])];
       row.changed = true;
-      if (claim?.key) {
-        await generations.dropRecordedOutput(ctx, claim.key, part.toolCallId);
-      }
     }
     const updated: SavedMessage[] = [];
     for (const { doc, content, fileIds, changed } of rows.values()) {
@@ -2166,69 +2170,66 @@ export const cloneMessageBatch = internalMutation({
             ["order", "stepOrder"],
           ).collect();
 
-    await Promise.all(
-      result.page
-        .filter(
-          (m) =>
-            !existing.some(
-              (e) => e.order === m.order && e.stepOrder === m.stepOrder,
-            ),
-        )
-        .map(async (m) => {
-          // update file refs
-          if (m.fileIds) {
-            await changeRefcount(ctx, [], m.fileIds);
-          }
-          let embeddingId: VectorTableId | undefined = undefined;
-          // A reply still in progress is copied failed, and a failed row keeps
-          // no vector.
-          if (m.embeddingId && m.status !== "pending") {
-            const { tableName } = getVectorIdInfo(ctx, m.embeddingId);
-            const vector = await ctx.db.get(tableName, m.embeddingId);
-            assert(vector, `Vector ${m.embeddingId} not found`);
-            const dimension = vector.vector.length;
-            validateVectorDimension(dimension);
-            embeddingId = await insertVector(ctx, dimension, {
-              ...pick(vector, ["model", "table", "vector"]),
-              userId: args.copyUserIdForVectorSearch
-                ? vector.userId
-                : undefined,
-              threadId: args.targetThreadId,
-            });
-          }
-          // parentMessageId would point into the source thread, and
-          // remapping needs the parent copied first, which descending batches
-          // do not guarantee, so the copy carries none, nor a prompt's
-          // answer: a turn at a copied prompt replaces nothing.
-          const copyId = await ctx.db.insert("messages", {
-            ...omit(m, [
-              "_id",
-              "_creationTime",
-              "threadId",
-              "order",
-              "embeddingId",
-              "parentMessageId",
-              "streamId",
-              "generationId",
-              "fillFrom",
-              "filledFrom",
-              "turnId",
-              "step",
-              "turnPrompt",
-              "answer",
-              "replyKey",
-            ]),
-            // Nothing will finish the copy of a reply still in progress.
-            ...(m.status === "pending"
-              ? { status: "failed" as const, error: COPIED_IN_PROGRESS }
-              : {}),
-            embeddingId,
-            threadId: args.targetThreadId,
-            order: orderOffset + m.order,
-          });
-          await copyApprovalClaims(ctx, m, copyId, args.targetThreadId);
-        }),
+    // One at a time: copies that share a file would each read its refcount
+    // before the other's `changeRefcount` wrote it.
+    const copied = result.page.filter(
+      (m) =>
+        !existing.some(
+          (e) => e.order === m.order && e.stepOrder === m.stepOrder,
+        ),
     );
+    for (const m of copied) {
+      // update file refs
+      if (m.fileIds) {
+        await changeRefcount(ctx, [], m.fileIds);
+      }
+      let embeddingId: VectorTableId | undefined = undefined;
+      // A reply still in progress is copied failed, and a failed row keeps
+      // no vector.
+      if (m.embeddingId && m.status !== "pending") {
+        const { tableName } = getVectorIdInfo(ctx, m.embeddingId);
+        const vector = await ctx.db.get(tableName, m.embeddingId);
+        assert(vector, `Vector ${m.embeddingId} not found`);
+        const dimension = vector.vector.length;
+        validateVectorDimension(dimension);
+        embeddingId = await insertVector(ctx, dimension, {
+          ...pick(vector, ["model", "table", "vector"]),
+          userId: args.copyUserIdForVectorSearch ? vector.userId : undefined,
+          threadId: args.targetThreadId,
+        });
+      }
+      // parentMessageId would point into the source thread, and
+      // remapping needs the parent copied first, which descending batches
+      // do not guarantee, so the copy carries none, nor a prompt's
+      // answer: a turn at a copied prompt replaces nothing.
+      const copyId = await ctx.db.insert("messages", {
+        ...omit(m, [
+          "_id",
+          "_creationTime",
+          "threadId",
+          "order",
+          "embeddingId",
+          "parentMessageId",
+          "streamId",
+          "generationId",
+          "fillFrom",
+          "filledFrom",
+          "turnId",
+          "step",
+          "turnPrompt",
+          "answer",
+          "replyKey",
+        ]),
+        // Nothing will finish the copy of a reply still in progress.
+        ...(m.status === "pending"
+          ? { status: "failed" as const, error: COPIED_IN_PROGRESS }
+          : {}),
+        embeddingId,
+        threadId: args.targetThreadId,
+        order: orderOffset + m.order,
+      });
+      await copyApprovalClaims(ctx, m, copyId, args.targetThreadId);
+    }
     return {
       numCopied: result.page.length,
       continueCursor: result.continueCursor,

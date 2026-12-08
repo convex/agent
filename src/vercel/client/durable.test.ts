@@ -2605,10 +2605,6 @@ test("a send at a replaced turn's request's decision, after the decision's turn 
 });
 
 /**
- * A turn's generation whose `hold` mutation tool places its item, and for
- * `item`'s first call, then hangs, as in a job that died mid-tool.
- */
-/**
  * A turn's generation with a `hold` mutation tool. Its call for `item` commits
  * its mutation and then never returns, so the job dies with the step unsaved.
  * `args` and `options` add to the streamText call's.

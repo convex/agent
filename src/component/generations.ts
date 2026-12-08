@@ -19,6 +19,7 @@ import {
   deleteMessage,
   endOrphanedReply,
   orderedMessagesStream,
+  failedAt,
   pendingAt,
   publicMessage,
   replaceAnswer,
@@ -621,7 +622,9 @@ async function saveTurnStep(
   if (saved.messages.some((m) => m.status === "failed")) return saved;
   // The saved step holds its content and its tool results in its own
   // messages, so its records go. An approved call's record is its request's
-  // step's, written after that step saved: `answerApprovals` drops it.
+  // step's, written after that step saved. It stays as long as its turn: a
+  // decision row that held its result can be deleted and the call approved
+  // again, and `runMutation` must still find that the mutation ran.
   await dropStepRecords(ctx, { turnId: turn._id, step });
   // A step that asks for approvals ends the generation: the turn waits.
   const requestMessageId = continues
@@ -662,6 +665,11 @@ function replayOf(rows: Doc<"messages">[], open?: number): Replay {
  * `begin` reopens. For an approved call it is the saved row whose message
  * made the call. A caller that finds no row refuses the call: the step's
  * messages were deleted.
+ *
+ * It runs in the transaction of the app's tool mutation, so it reads as few
+ * rows as it can: only the unsaved rows at the turn's order for the open
+ * step, and the saved rows that call or answer tools, from the newest back
+ * to the request, for an approved call.
  */
 async function stepRow(
   ctx: MutationCtx,
@@ -669,17 +677,33 @@ async function stepRow(
   step: number,
   approvedCallId?: string,
 ) {
-  const rows = (await rowsAt(ctx, turn)).filter(
-    (row) => row.turnId === turn._id && row.step === step,
-  );
+  const ofStep = (row: Doc<"messages">) =>
+    row.turnId === turn._id && row.step === step;
   if (approvedCallId === undefined) {
-    return rows.find((row) => row.status !== "success");
+    const unsaved = [
+      ...(await pendingAt(ctx, turn)),
+      ...(await failedAt(ctx, turn)),
+    ];
+    return unsaved.sort((a, b) => a.stepOrder - b.stepOrder).find(ofStep);
   }
-  return rows.find((row) =>
-    partsOf(row).some(
+  const saved = ctx.db
+    .query("messages")
+    .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+      q
+        .eq("threadId", turn.threadId)
+        .eq("status", "success")
+        // `isTool` in shared.ts: an assistant message with a tool call.
+        .eq("tool", true)
+        .eq("order", turn.order),
+    )
+    .order("desc");
+  for await (const row of saved) {
+    const made = partsOf(row).some(
       (p) => p.type === "tool-call" && p.toolCallId === approvedCallId,
-    ),
-  );
+    );
+    if (ofStep(row) && made) return row;
+  }
+  return undefined;
 }
 
 type StepAt = { turnId: Id<"turns">; step: number };
@@ -804,19 +828,6 @@ async function dropStepRecords(ctx: MutationCtx, at: StepAt) {
   for await (const record of stepRecordsOf(ctx, at, "output")) {
     await deleteStepRecord(ctx, record);
   }
-}
-
-/**
- * Deletes an approved call's output record once the row holding its
- * decision has the result. `answerApprovals` in messages.ts calls it.
- */
-export async function dropRecordedOutput(
-  ctx: MutationCtx,
-  at: StepAt,
-  toolCallId: string,
-) {
-  const record = await recordedOutput(ctx, at, toolCallId);
-  if (record) await deleteStepRecord(ctx, record);
 }
 
 /**

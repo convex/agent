@@ -4,14 +4,18 @@ import { internal } from "./_generated/api.js";
 import type { Id } from "./_generated/dataModel.js";
 import { internalMutation, mutation } from "./_generated/server.js";
 import { changeRefcount } from "./files.js";
+import { convexValueSize } from "./streams.js";
 
-const BATCH = 50;
+// What one batch reads: beta rows held a mutation's output and its step's
+// content, up to 1 MiB each, and a transaction reads at most 16 MiB.
+const BATCH_BYTES = 4 * 1024 * 1024;
 
 /**
  * Deletes the rows 0.7.12-beta.0 left in its `records` table, a batch per
- * transaction, releasing the files each row owned. The table is no longer in
- * the schema, so nothing else reads or deletes these rows, and a file a row
- * owned would keep its refcount and never be vacuumed. Run it once after
+ * transaction. The table is no longer in the schema, so nothing else reads
+ * or deletes these rows. Rows from the published beta.0 own no files. Rows
+ * from builds of main after it can, and their files are released here: the
+ * component vacuums a file only when no row owns it. Run it once after
  * upgrading: see MIGRATION.md.
  */
 export const dropBetaRecords = mutation({
@@ -29,15 +33,15 @@ export const dropBetaRecordsBatch = internalMutation({
   handler: async (ctx) => {
     // `records` is not in schema.ts, so the typed `ctx.db` has no such table.
     const db = ctx.db as unknown as GenericDatabaseWriter<GenericDataModel>;
-    const rows = await db.query("records").take(BATCH);
+    let bytes = 0;
     // One at a time: rows of one step share their files' refcounts.
-    for (const row of rows) {
-      const fileIds = (row.fileIds ?? []) as Id<"files">[];
-      await changeRefcount(ctx, fileIds, []);
+    for await (const row of db.query("records")) {
+      await changeRefcount(ctx, (row.fileIds ?? []) as Id<"files">[], []);
       await db.delete("records", row._id as never);
-    }
-    if (rows.length === BATCH) {
+      bytes += convexValueSize(row);
+      if (bytes < BATCH_BYTES) continue;
       await ctx.scheduler.runAfter(0, internal.migrations.dropBetaRecordsBatch);
+      break;
     }
     return null;
   },

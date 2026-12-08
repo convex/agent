@@ -73,10 +73,9 @@ signatures.
 ## 4. Delete the old `records` rows
 
 beta.0 saved each mutation tool call's result in a `records` table. beta.1
-doesn't have the table, and the old rows are never read. Some rows own stored
-files, and the component frees a file only when nothing owns it. After the
-deploy, run the component's cleanup in every deployment that ran beta.0. It
-deletes the rows in batches and releases their files:
+doesn't have the table, and the old rows are never read. After the deploy, run
+the component's cleanup in every deployment that ran beta.0. It deletes the
+rows in batches:
 
 ```bash
 npx convex run --component agent migrations:dropBetaRecords
@@ -84,9 +83,6 @@ npx convex run --component agent migrations:dropBetaRecords
 npx convex run --component agent --prod migrations:dropBetaRecords
 rm empty.jsonl
 ```
-
-Don't empty `records` with `npx convex import --replace`: that deletes the
-rows without releasing their files.
 
 ## 5. Verify
 

@@ -127,7 +127,8 @@ test("a mutation call claimed under its request's step passes to a retry only as
 });
 
 test("a claim 0.7.12-beta.0 wrote, with no tool, passes to a mutation retry, which reads the recorded run", async () => {
-  const { t, threadId, decision, claim, results } = await approvedRequest();
+  const { t, threadId, decision, claim, answer, results } =
+    await approvedRequest();
   await t.run(async (ctx) => {
     const promptMessageId = (await ctx.db.query("messages").first())!._id;
     const turnId = await ctx.db.insert("turns", {
@@ -185,6 +186,13 @@ test("a claim 0.7.12-beta.0 wrote, with no tool, passes to a mutation retry, whi
     created: (await threads()) - before,
     saved: await results(),
   }).toEqual({ again: ran, created: 0, saved: [] });
+  // The record outlives the answer: if the decision row holding the result
+  // is deleted and the call approved again, the mutation still doesn't run.
+  await answer("upgraded", "placed");
+  expect({
+    afterAnswer: await run("upgraded"),
+    created: (await threads()) - before,
+  }).toEqual({ afterAnswer: ran, created: 0 });
 });
 
 test("an answer with no tool, from a claimant a mutation retry took over, saves nothing", async () => {
