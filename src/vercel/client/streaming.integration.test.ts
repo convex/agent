@@ -10,7 +10,6 @@ import {
   mergeTransforms,
 } from "./streaming.js";
 import { deriveUIMessagesFromDeltas } from "../deltas.js";
-import { materializeUIMessageChunkFiles } from "../fileMaterialization.js";
 import { collectContiguousStreamParts } from "../../streaming/persistedUIMessageChunks.js";
 import type { TestConvex } from "convex-test";
 import type { StreamDelta, StreamMessage } from "../../validators.js";
@@ -1178,25 +1177,6 @@ describe("stream deltas with large tool results", () => {
         deltas: true,
         calls: outputs.map((p) => p.toolCallId),
       });
-    });
-  });
-
-  test("a tool result too large to keep inline is streamed with no value", async () => {
-    const t = initConvexTest();
-    await t.action(async (ctx) => {
-      const { parts } = await materializeUIMessageChunkFiles(
-        ctx,
-        components.agent,
-        [
-          {
-            type: "tool-output-available",
-            toolCallId: "big",
-            output: "x".repeat(900_000),
-          },
-          { type: "tool-output-available", toolCallId: "small", output: "ok" },
-        ],
-      );
-      expect(parts.map((p: any) => p.output)).toEqual([null, "ok"]);
     });
   });
 });

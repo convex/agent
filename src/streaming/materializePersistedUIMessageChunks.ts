@@ -1,3 +1,4 @@
+import { storedChunkOutput, storedValueUrl } from "./storedToolValue.js";
 import {
   vToolResultOutput,
   type Message,
@@ -344,6 +345,8 @@ function referencedFileIds(
       if ("url" in part && part.url) urls.add(part.url);
     } else if (part.type === "tool-result" && part.output?.type === "content") {
       for (const outputPart of part.output.value) {
+        const stored = storedValueUrl(outputPart);
+        if (stored !== undefined) urls.add(stored);
         if (
           outputPart.type === "file" &&
           outputPart.data.type === "url" &&
@@ -352,6 +355,9 @@ function referencedFileIds(
           urls.add(outputPart.data.url);
         }
       }
+    } else if (part.type === "tool-result") {
+      const stored = storedValueUrl(part.output);
+      if (stored !== undefined) urls.add(stored);
     }
   }
   return [
@@ -390,15 +396,24 @@ function toolResult(
             : typeof raw === "string"
               ? { type: "text" as const, value: raw }
               : { type: "json" as const, value: raw ?? null };
-  const providerOptions =
-    part.resultProviderMetadata ?? part.callProviderMetadata;
+  // A result too large for a delta was streamed with no value and a reference
+  // to its file, which `storeLargeStreamOutputs` in vercel/mapping.ts wrote.
+  // The saved output is the one a step's own save makes for a stored value.
+  const stored =
+    mode === "execution-denied" || part.state === "output-error"
+      ? undefined
+      : storedChunkOutput(part.resultProviderMetadata);
+  const providerOptions = stored
+    ? (stored.metadata ?? part.callProviderMetadata)
+    : (part.resultProviderMetadata ?? part.callProviderMetadata);
   return withToolDetails(
     {
       type: "tool-result" as const,
       toolCallId: part.toolCallId,
       toolName: getToolName(part),
-      output:
-        output?.type === "json" || output?.type === "error-json"
+      output: stored
+        ? (stored.output as typeof output)
+        : output?.type === "json" || output?.type === "error-json"
           ? encodeToolJsonFields(output, ["value"], "providerOptions")
           : output,
       ...(providerOptions ? { providerOptions } : {}),
