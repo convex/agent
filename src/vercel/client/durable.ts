@@ -181,6 +181,11 @@ export type GenerationState = {
    * runs again.
    */
   replaying?: boolean;
+  /**
+   * The replayed step's calls that its saved rows asked approval for. They
+   * haven't run: the replay asks for their approval again.
+   */
+  asked?: Set<string>;
 };
 
 type Step = {
@@ -444,9 +449,22 @@ function restored(content: LanguageModelV4Content[]) {
 export function replayPlan(resume: Resume) {
   const steps: Step[] = [];
   const known: Map<string, ToolResultOutput>[] = [];
+  const asked: Set<string>[] = [];
   for (const { messages } of resume.replay) {
     steps.push(stepOf(messages));
-    known.push(outputsOf(docsToModelMessages(messages)));
+    const modelMessages = docsToModelMessages(messages);
+    known.push(outputsOf(modelMessages));
+    asked.push(
+      new Set(
+        modelMessages.flatMap((message) =>
+          typeof message.content === "string"
+            ? []
+            : message.content.flatMap((part) =>
+                part.type === "tool-approval-request" ? [part.toolCallId] : [],
+              ),
+        ),
+      ),
+    );
   }
   const recorded = recordedStep(
     restored(
@@ -456,7 +474,7 @@ export function replayPlan(resume: Resume) {
     ),
   );
   if (recorded) steps.push(recorded);
-  return { steps, known };
+  return { steps, known, asked };
 }
 
 function partsOf(step: Step): LanguageModelV4StreamPart[] {
