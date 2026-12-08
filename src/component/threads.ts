@@ -30,6 +30,7 @@ import {
   MAX_DELTAS_PER_REQUEST,
   readWithin,
   repeatWhileHeadroom,
+  spend,
   type DeleteBudget,
 } from "./streams.js";
 
@@ -347,16 +348,27 @@ async function deletePageForThreadIdHandler(
   budget: DeleteBudget,
 ): Promise<DeleteThreadReturns> {
   // A page that reaches the end has read the whole thread, so a save racing
-  // this delete conflicts with it.
-  const messages = await readWithin(
-    budget,
-    ctx.db
-      .query("messages")
-      .withIndex("threadId_status_tool_order_stepOrder", (q) =>
-        q.eq("threadId", args.threadId),
-      ),
-  );
-  await Promise.all(messages.page.map((m) => deleteMessage(ctx, m)));
+  // this delete conflicts with it. Each row is deleted as it is read, with
+  // the `files` rows `deleteMessage` reads counted against the budget: a row
+  // can own hundreds of files. One at a time, since rows share files and two
+  // concurrent `changeRefcount` calls would each write over the other's count.
+  const messages: { page: Doc<"messages">[]; isDone: boolean } = {
+    page: [],
+    isDone: true,
+  };
+  for await (const message of ctx.db
+    .query("messages")
+    .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+      q.eq("threadId", args.threadId),
+    )) {
+    messages.page.push(message);
+    const files = await deleteMessage(ctx, message);
+    const spent = [message, ...files].map((doc) => spend(budget, doc));
+    if (spent.includes(false)) {
+      messages.isDone = false;
+      break;
+    }
+  }
   await reportSavedMessages(
     ctx,
     args.onSaveMessages,

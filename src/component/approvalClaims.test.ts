@@ -146,6 +146,12 @@ test("a claim 0.7.12-beta.0 wrote, with no tool, passes to a mutation retry, whi
       nextStep: 0,
       firstStep: 0,
     });
+    // A turn's save stamps the row that asks for approval with the turn and
+    // the step, and `runMutation` finds the approved call's step by them.
+    const request = (await ctx.db.query("messages").collect()).find(
+      (m) => m.message?.role === "assistant",
+    )!;
+    await ctx.db.patch("messages", request._id, { turnId, step: 0 });
     await ctx.db.insert("approvalClaims", {
       threadId,
       approvalId: "a0",

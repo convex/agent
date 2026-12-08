@@ -796,7 +796,7 @@ test("a step save that commits and then fails is a retryable failure of the turn
   });
 });
 
-test("a replayed step sends the next real step what the model returned: a reasoning signature and a provider-executed tool's result", async () => {
+test("a retry sends the next step what the model returned in a saved step: a reasoning signature and a provider-executed tool's result", async () => {
   const prompts: unknown[] = [];
   const first: LanguageModelV4StreamPart[] = [
     { type: "stream-start", warnings: [{ type: "other", message: "Slow." }] },
@@ -844,15 +844,16 @@ test("a replayed step sends the next real step what the model returned: a reason
     await text(ctx, ids, model).catch(() => {});
     throw new Error("crashed");
   });
-  let warnings: unknown;
   job.push(async (ctx, ids) => {
-    warnings = (await (await stream(ctx, ids, next("Found."))).steps)[0]
-      .warnings;
+    await (await stream(ctx, ids, next("Found."))).steps;
   });
   const s = await sent(custom);
   await s.drain();
   await s.retry();
   await s.drain();
+  // The retry reads the first step from the thread, so the model's warnings
+  // for that step are on the step's saved message.
+  const warnings = (await s.docs()).find((m) => m.warnings?.length)?.warnings;
   const assistant = (
     prompts[1] as {
       role: string;

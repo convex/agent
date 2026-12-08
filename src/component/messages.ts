@@ -284,15 +284,16 @@ export async function deleteMessage(
     const { tableName } = getVectorIdInfo(ctx, messageDoc.embeddingId);
     await ctx.db.delete(tableName, messageDoc.embeddingId);
   }
-  if (messageDoc.fileIds) {
-    await changeRefcount(ctx, messageDoc.fileIds, []);
-  }
-  if (messageDoc.stepRecord?.fileIds) {
-    await changeRefcount(ctx, messageDoc.stepRecord.fileIds, []);
-  }
+  // The `files` rows read to release them, which `deletePageForThreadIdHandler`
+  // in threads.ts counts against its transaction's budget.
+  const files = [
+    ...(await changeRefcount(ctx, messageDoc.fileIds ?? [], [])),
+    ...(await changeRefcount(ctx, messageDoc.stepRecord?.fileIds ?? [], [])),
+  ];
   if (messageDoc.toolOutput?.storageId) {
     await ctx.storage.delete(messageDoc.toolOutput.storageId);
   }
+  return files;
 }
 
 /**

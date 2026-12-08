@@ -2189,7 +2189,7 @@ test("a turn a call with no hook ended keeps the turn's hook: its writer's late 
   });
 });
 
-test("a thread whose records own many files deletes within a transaction's limits", async () => {
+test("a thread whose tool result rows own many files deletes within a transaction's limits", async () => {
   const t = convexTest({ schema, modules, transactionLimits: true });
   const thread = await t.mutation(api.threads.createThread, {});
   const threadId = thread._id as Id<"threads">;
@@ -2225,13 +2225,19 @@ test("a thread whose records own many files deletes within a transaction's limit
         }),
       );
     }
+    // What `recordOutput` writes for a mutation tool's result, here owning
+    // the files as a step's row owns the files of its content.
     for (let i = 0; i < 100; i++) {
-      await ctx.db.insert("records", {
-        key: `${turnId}:0:call${i}`,
+      await ctx.db.insert("messages", {
+        threadId,
+        order: 0,
+        stepOrder: 1,
+        status: "pending",
+        tool: true,
+        message: { role: "tool", content: [] },
         turnId,
         step: 0,
-        output: null,
-        contentParts: 0,
+        toolOutput: { key: `${turnId}:call${i}`, output: "null" },
         fileIds,
       });
     }
@@ -2242,9 +2248,9 @@ test("a thread whose records own many files deletes within a transaction's limit
   vi.useRealTimers();
   const left = await t.run(async (ctx) => ({
     thread: !!(await ctx.db.get("threads", threadId)),
-    records: (await ctx.db.query("records").collect()).length,
+    results: (await ctx.db.query("messages").collect()).length,
     owned: (await ctx.db.query("files").collect()).filter((f) => f.refcount)
       .length,
   }));
-  expect(left).toEqual({ thread: false, records: 0, owned: 0 });
+  expect(left).toEqual({ thread: false, results: 0, owned: 0 });
 });
