@@ -1,4 +1,11 @@
-import { v, type Infer, type ObjectType } from "convex/values";
+import {
+  convexToJson,
+  jsonToConvex,
+  v,
+  type Infer,
+  type ObjectType,
+  type Value,
+} from "convex/values";
 import type { FunctionHandle } from "convex/server";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
@@ -1086,6 +1093,7 @@ export async function deleteTurnsOf(
       .query("records")
       .withIndex("turnId_step_contentParts", (q) => q.eq("turnId", turn._id))) {
       const files = await changeRefcount(ctx, record.fileIds ?? [], []);
+      if (record.storageId) await ctx.storage.delete(record.storageId);
       await ctx.db.delete("records", record._id);
       const spent = [record, ...files].map((doc) => spend(budget, doc));
       if (spent.includes(false)) return false;
@@ -1220,11 +1228,41 @@ export async function respond(
   return { messageId };
 }
 
-/** A call's record, which owns the files its step's content stores. */
+/**
+ * A recorded mutation return value whose JSON is longer than this many
+ * characters is kept in file storage. A record also holds its step's model
+ * content, and a thread's deletion reads every record of a turn, so the
+ * output's share of each row stays small.
+ */
+const MAX_INLINE_OUTPUT = 32 * 1024;
+
+/** The mutation return value that `insertRecord` saved for a call. */
+async function recordedOutput(ctx: MutationCtx, record: Doc<"records">) {
+  if (!record.storageId) return record.output;
+  const blob = await ctx.storage.get(record.storageId);
+  // The file is deleted only with its record, in `deleteTurnsOf`.
+  if (!blob) throw new Error(REFUSED);
+  return jsonToConvex(JSON.parse(await blob.text()));
+}
+
+/**
+ * A call's record, which owns the files its step's content stores. An output
+ * over MAX_INLINE_OUTPUT goes to file storage with `ctx.storage.store`, which
+ * a mutation has from convex 1.48, so the row stays under Convex's 1 MiB
+ * whatever the call's mutation returned.
+ */
 async function insertRecord(
   ctx: MutationCtx,
-  record: Omit<Doc<"records">, "_id" | "_creationTime" | "contentParts">,
+  record: Omit<
+    Doc<"records">,
+    "_id" | "_creationTime" | "contentParts" | "storageId"
+  >,
 ) {
+  const text = JSON.stringify(convexToJson(record.output as Value));
+  const stored =
+    text.length > MAX_INLINE_OUTPUT
+      ? { output: null, storageId: await ctx.storage.store(new Blob([text])) }
+      : {};
   const parts: { fileId?: Id<"files"> }[] = Array.isArray(record.content)
     ? record.content
     : [];
@@ -1234,6 +1272,7 @@ async function insertRecord(
   await changeRefcount(ctx, [], fileIds);
   await ctx.db.insert("records", {
     ...record,
+    ...stored,
     contentParts: parts.length,
     ...(fileIds.length ? { fileIds } : {}),
   });
@@ -1333,7 +1372,7 @@ export const runMutation = mutation({
       .first();
     // A deploy between attempts may change the call's mutation: the key's
     // effect already ran, so its record answers.
-    if (record) return record.output;
+    if (record) return await recordedOutput(ctx, record);
     const output = await ctx.runMutation(
       args.handle as FunctionHandle<"mutation">,
       args.args,

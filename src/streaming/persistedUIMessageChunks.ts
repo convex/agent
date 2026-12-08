@@ -1,4 +1,5 @@
 import type { Citation, ProviderMetadata, StreamDelta } from "../validators.js";
+import { storedChunkOutput } from "./storedToolValue.js";
 import { decodeToolJsonFields, toolChunkJsonFields } from "./toolJson.js";
 
 export type PersistedUIMessageChunkRecord = Record<string, unknown> & {
@@ -346,9 +347,7 @@ export function reducePersistedUIMessageChunks(
           state: "output-error" as const,
           errorText,
           input: chunk.input,
-          resultProviderMetadata:
-            providerMetadata(chunk.providerMetadata) ??
-            part.resultProviderMetadata,
+          resultProviderMetadata: resultMetadata(chunk, part),
           title: optionalString(chunk.title) ?? part.title,
           toolMetadata: optionalRecord(chunk.toolMetadata) ?? part.toolMetadata,
           providerExecuted:
@@ -371,9 +370,7 @@ export function reducePersistedUIMessageChunks(
           preliminary: optionalBoolean(chunk.preliminary),
           providerExecuted:
             optionalBoolean(chunk.providerExecuted) ?? part.providerExecuted,
-          resultProviderMetadata:
-            providerMetadata(chunk.providerMetadata) ??
-            part.resultProviderMetadata,
+          resultProviderMetadata: resultMetadata(chunk, part),
           toolMetadata: optionalRecord(chunk.toolMetadata) ?? part.toolMetadata,
         });
         break;
@@ -389,9 +386,7 @@ export function reducePersistedUIMessageChunks(
           preliminary: undefined,
           providerExecuted:
             optionalBoolean(chunk.providerExecuted) ?? part.providerExecuted,
-          resultProviderMetadata:
-            providerMetadata(chunk.providerMetadata) ??
-            part.resultProviderMetadata,
+          resultProviderMetadata: resultMetadata(chunk, part),
           toolMetadata: optionalRecord(chunk.toolMetadata) ?? part.toolMetadata,
         });
         break;
@@ -687,6 +682,25 @@ function optionalRecord(value: unknown): Record<string, unknown> | undefined {
 
 function providerMetadata(value: unknown): ProviderMetadata | undefined {
   return optionalRecord(value) as ProviderMetadata | undefined;
+}
+
+/**
+ * A tool part's result metadata after a chunk that sets its result. A chunk
+ * without metadata keeps the part's own, less any reference to a stored value
+ * that `storedChunkMetadata` wrote for an earlier result: a preliminary result
+ * in file storage followed by a small final one would otherwise recover as
+ * the preliminary value, since `toolResult` in
+ * materializePersistedUIMessageChunks.ts reads the reference before `output`.
+ */
+function resultMetadata(
+  chunk: PersistedUIMessageChunkRecord,
+  part: PersistedToolPart,
+): ProviderMetadata | undefined {
+  const own = providerMetadata(chunk.providerMetadata);
+  if (own) return own;
+  const earlier = part.resultProviderMetadata;
+  const stored = storedChunkOutput(earlier);
+  return stored ? (stored.metadata as ProviderMetadata | undefined) : earlier;
 }
 
 function isToolPart(part: PersistedUIMessagePart): part is PersistedToolPart {

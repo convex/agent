@@ -9,6 +9,9 @@ import {
 import type { PaginationResult } from "convex/server";
 import { v, type VObject } from "convex/values";
 import { errorToString } from "../../errors.js";
+import { convexValueSize } from "../../streaming/valueSize.js";
+import { inlineBudget } from "../fileMaterialization.js";
+import { storeLargeStreamOutputs } from "../mapping.js";
 import {
   encodeToolJsonChunks,
   sendToolJson,
@@ -276,6 +279,10 @@ export class DeltaStreamer<T> {
       | null;
   };
   #nextParts: T[] = [];
+  // What the open step's assistant message keeps inline of the results of
+  // tools its provider ran. `storeLargeStreamOutputs` in mapping.ts counts
+  // them here and refills it at each `start-step`.
+  #assistantInline = inlineBudget();
   #latestWrite: number = 0;
   #ongoingWrite: Promise<void> | undefined;
   #flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -711,15 +718,34 @@ export class DeltaStreamer<T> {
     }
     const start = this.#cursor;
     const pendingParts = this.#nextParts;
-    const end = start + pendingParts.length;
-    this.#cursor = end;
     this.#nextParts = [];
-    const materialized = this.config.materialize
+    const files = this.config.materialize
       ? await this.config.materialize(pendingParts)
       : { parts: pendingParts, fileRefs: [] };
-    const parts = this.config.compress
-      ? this.config.compress(materialized.parts)
-      : materialized.parts;
+    // `streams.addDelta` saves a delta as one document of at most 1 MiB, so a
+    // tool result too large for it goes to file storage first.
+    const outputs = await storeLargeStreamOutputs(
+      this.ctx,
+      this.component,
+      files.parts,
+      this.#assistantInline,
+    );
+    const materialized = {
+      parts: outputs.parts,
+      fileRefs: [...files.fileRefs, ...outputs.fileRefs],
+    };
+    // The delta takes parts until their size passes MAX_DELTA_BYTES, and the
+    // rest go back to the front of #nextParts for the next write.
+    let taken = 0;
+    for (let bytes = 0; taken < materialized.parts.length; taken++) {
+      bytes += convexValueSize(materialized.parts[taken]);
+      if (taken > 0 && bytes > MAX_DELTA_BYTES) break;
+    }
+    this.#nextParts = [...materialized.parts.slice(taken), ...this.#nextParts];
+    const end = start + taken;
+    this.#cursor = end;
+    const sent = materialized.parts.slice(0, taken);
+    const parts = this.config.compress ? this.config.compress(sent) : sent;
     if (!this.streamId) {
       throw new Error("Creating a delta before the stream is created");
     }
@@ -800,7 +826,12 @@ export class DeltaStreamer<T> {
     if (!this.#abortPromise) {
       this.#stopKeepAlive();
       this.#cancelScheduledFlush();
-      const held = waitForOngoingWrite && this.#nextParts.length > 0;
+      // A write in flight can put parts back in #nextParts: `#createDelta`
+      // returns the ones past a delta's size. So the abort holds for it as it
+      // does for parts already waiting, and writes them before it signals.
+      const held =
+        waitForOngoingWrite &&
+        (this.#nextParts.length > 0 || this.#ongoingWrite !== undefined);
       if (held) this.#stoppedAccepting = true;
       else this.abortController.abort();
       this.#abortPromise = this.#abortCreatedStream(
@@ -865,6 +896,15 @@ export class DeltaStreamer<T> {
     if (abortFailure) throw abortFailure.error;
   }
 }
+
+/**
+ * The most bytes of parts one stream delta carries, as `convexValueSize`
+ * counts them, which is how Convex sizes the delta's document. The part that
+ * would pass this starts the next delta. A delta is over this only when its
+ * first part alone is, and `storeLargeStreamOutputs` keeps a tool result's
+ * part to the 512 KiB of `inlineBudget`, so a delta stays under 1 MiB.
+ */
+const MAX_DELTA_BYTES = 512 * 1024;
 
 /**
  * Compressing parts when streaming to save bandwidth in deltas.

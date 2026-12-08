@@ -1,3 +1,4 @@
+import { storedChunkOutput, storedValueUrl } from "./storedToolValue.js";
 import {
   vToolResultOutput,
   type Message,
@@ -271,11 +272,23 @@ export function projectPersistedUIMessageChunkParts(
         toolContent.push(toolResult(part, "normal"));
       }
     }
-    if (toolContent.length > 0) {
-      messages.push({
-        message: { role: "tool", content: toolContent },
-        sources: [],
-      });
+    // One tool message per result, as `oneResultPerMessage` in
+    // vercel/mapping.ts saves a step: a step's results together can pass the
+    // 1 MiB of one row, and `getStreamingMessagesWithMetadata` in
+    // component/streams.ts skips the rows a step already saved by counting
+    // them, so recovery has to make the same rows the save does.
+    const results = toolContent.filter((part) => part.type === "tool-result");
+    const groups =
+      results.length < 2
+        ? [toolContent]
+        : [
+            toolContent.filter((part) => part.type !== "tool-result"),
+            ...results.map((result) => [result]),
+          ];
+    for (const content of groups) {
+      if (content.length > 0) {
+        messages.push({ message: { role: "tool", content }, sources: [] });
+      }
     }
   }
 
@@ -344,6 +357,8 @@ function referencedFileIds(
       if ("url" in part && part.url) urls.add(part.url);
     } else if (part.type === "tool-result" && part.output?.type === "content") {
       for (const outputPart of part.output.value) {
+        const stored = storedValueUrl(outputPart);
+        if (stored !== undefined) urls.add(stored);
         if (
           outputPart.type === "file" &&
           outputPart.data.type === "url" &&
@@ -352,6 +367,9 @@ function referencedFileIds(
           urls.add(outputPart.data.url);
         }
       }
+    } else if (part.type === "tool-result") {
+      const stored = storedValueUrl(part.output);
+      if (stored !== undefined) urls.add(stored);
     }
   }
   return [
@@ -390,15 +408,26 @@ function toolResult(
             : typeof raw === "string"
               ? { type: "text" as const, value: raw }
               : { type: "json" as const, value: raw ?? null };
-  const providerOptions =
-    part.resultProviderMetadata ?? part.callProviderMetadata;
+  // A result too large for a delta was streamed with no value and a reference
+  // to its file, which `storeLargeStreamOutputs` in vercel/mapping.ts wrote.
+  // The saved output is the one a step's own save makes for a stored value.
+  // A failed call's stored error text is an `error-text` value in either mode:
+  // its file holds the text itself, not the JSON an `error-json` value reads.
+  const stored =
+    mode === "execution-denied"
+      ? undefined
+      : storedChunkOutput(part.resultProviderMetadata);
+  const providerOptions = stored
+    ? (stored.metadata ?? part.callProviderMetadata)
+    : (part.resultProviderMetadata ?? part.callProviderMetadata);
   return withToolDetails(
     {
       type: "tool-result" as const,
       toolCallId: part.toolCallId,
       toolName: getToolName(part),
-      output:
-        output?.type === "json" || output?.type === "error-json"
+      output: stored
+        ? (stored.output as typeof output)
+        : output?.type === "json" || output?.type === "error-json"
           ? encodeToolJsonFields(output, ["value"], "providerOptions")
           : output,
       ...(providerOptions ? { providerOptions } : {}),

@@ -290,6 +290,9 @@ export const schema = defineSchema({
     turnId: v.id("turns"),
     step: v.number(),
     output: v.any(),
+    // Set when `insertRecord` in generations.ts kept the output in file
+    // storage: `output` is then null, and `recordedOutput` reads the file.
+    storageId: v.optional(v.id("_storage")),
     // The step's model content as far as the client had read it.
     content: v.optional(v.any()),
     // Its parts: a step's content only grows, so the step's record with the

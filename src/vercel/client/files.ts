@@ -19,6 +19,14 @@ import type { StorageReader } from "convex/server";
 
 export const MAX_FILE_SIZE = 1024 * 64;
 
+/**
+ * A tool result value over this many bytes is kept in file storage, as
+ * `storeLargeToolOutput` in mapping.ts decides. The bytes are the ones Convex
+ * counts toward a document's 1 MiB, which `convexValueSize` in
+ * streaming/valueSize.ts sums.
+ */
+export const MAX_INLINE_TOOL_OUTPUT = 256 * 1024;
+
 type File = {
   url: string;
   fileId: string;

@@ -1,3 +1,4 @@
+import { loadStoredToolOutputs } from "../mapping.js";
 import {
   asSchema,
   isStepCount,
@@ -569,6 +570,37 @@ export async function startTurnGeneration<
           streamId: undefined,
           resume: undefined,
         };
+  // `saveInputMessages` opened the generation, so a failure from here on
+  // reports to it as a model's failure does. A finished generation
+  // (`resume.done`) has nothing open to fail.
+  const failGeneration = async (error: unknown): Promise<never> => {
+    if (resume && !resume.done) {
+      await ctx.runMutation(component.messages.finalizeGeneration, {
+        threadId: threadId!,
+        order: resume.order,
+        generationId: resume.generationId,
+        generation: resume.generation,
+        result: { status: "failed", error: errorToString(error) },
+        onSaveMessages,
+        failure: failureOf(error),
+      });
+    }
+    throw error;
+  };
+  if (resume) {
+    // The rows of each saved step, and of a finished reply a repeated call
+    // returns, with the tool results `storeLargeToolOutput` in mapping.ts
+    // moved to file storage read back into them: `replayPlan` in durable.ts
+    // gives each replayed call the value in its row. A file that can't be
+    // read fails the generation here, where it would otherwise stay open with
+    // no attempt running.
+    resume.replay = await Promise.all(
+      resume.replay.map(async ({ step, messages }) => ({
+        step,
+        messages: await loadStoredToolOutputs(messages),
+      })),
+    ).catch(failGeneration);
+  }
   // The generation holding a turn's handle replays what an earlier attempt of
   // it did, and records what its mutation tools commit.
   let plan: ReturnType<typeof replayPlan> | undefined;
@@ -592,20 +624,7 @@ export async function startTurnGeneration<
       fetched = await contextFor(
         resume.promptMessageId,
         reemitted(resume.replay),
-      ).catch(async (error: unknown) => {
-        // Its begin opened the generation, so it reports this failure as it
-        // does a model's.
-        await ctx.runMutation(component.messages.finalizeGeneration, {
-          threadId: threadId!,
-          order: resume.order,
-          generationId,
-          generation: resume.generation,
-          result: { status: "failed", error: errorToString(error) },
-          onSaveMessages,
-          failure: failureOf(error),
-        });
-        throw error;
-      });
+      ).catch(failGeneration);
     }
   }
   fetched ??= await contextFor(args.promptMessageId).catch(
