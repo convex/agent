@@ -170,23 +170,38 @@ export type GenerationState = {
     calls: { toolCallId: string; toolName: string }[],
   ) => Promise<void>;
   /**
-   * What the running step's replayed calls gave the model, by call. A later
-   * real step may reuse a replayed call's id.
+   * What the running step has from an earlier attempt, set as each step
+   * starts. A later step may reuse an earlier step's call id.
    */
-  known: Map<string, ToolResultOutput>;
-  /** What the open step's mutations recorded for an earlier attempt's calls. */
-  recorded?: { step: number; outputs: Map<string, { output: unknown }> };
-  /**
-   * The running step replays one an earlier attempt saved: none of its calls
-   * runs again.
-   */
-  replaying?: boolean;
-  /**
-   * The replayed step's calls that its saved rows asked approval for and left
-   * unanswered. They haven't run: the replay asks for their approval again.
-   */
-  asked?: Set<string>;
+  replay: StepReplay;
 };
+
+/** A step an earlier attempt saved, as its rows give its calls. */
+export type SavedStep = {
+  /** What each call gave the model, by call. */
+  outputs: Map<string, ToolResultOutput>;
+  /**
+   * The calls its rows asked approval for and left unanswered: they never
+   * ran. A policy's answer is saved in the step's own rows; a user's is saved
+   * after the step, in other rows.
+   */
+  waiting: Set<string>;
+};
+
+/** What the open step's mutations returned for its committed calls, by call. */
+export type RecordedOutputs = Map<string, { output: unknown }>;
+
+/** What the running step has from an earlier attempt of its generation. */
+export type StepReplay =
+  /** A step no earlier attempt reached: its calls run. */
+  | { kind: "live" }
+  /** A step an earlier attempt saved: none of its calls runs again. */
+  | { kind: "saved"; step: SavedStep }
+  /**
+   * The step an earlier attempt left open: a call whose mutation committed
+   * returns what it recorded, and any other call runs.
+   */
+  | { kind: "open"; recorded: RecordedOutputs };
 
 type Step = {
   content: LanguageModelV4Content[];
@@ -444,37 +459,15 @@ function restored(content: LanguageModelV4Content[]) {
 /**
  * The steps a turn's generation already has: complete ones from their saved
  * rows, and the crashed one from what its mutation tools recorded. Each
- * replays without a model call, at its own step index.
+ * replays without a model call, at its own step index. `steps` lists the
+ * saved steps first, each at the index of its `saved` entry.
  */
 export function replayPlan(resume: Resume) {
   const steps: Step[] = [];
-  const known: Map<string, ToolResultOutput>[] = [];
-  const asked: Set<string>[] = [];
+  const saved: SavedStep[] = [];
   for (const { messages } of resume.replay) {
     steps.push(stepOf(messages));
-    const modelMessages = docsToModelMessages(messages);
-    known.push(outputsOf(modelMessages));
-    // A request with a response in the step's own rows was decided when the
-    // step ran, by a policy that approved or denied it: that call isn't
-    // waiting. A user's decision is saved after the step, in other rows.
-    const parts = modelMessages.flatMap((message) =>
-      typeof message.content === "string" ? [] : [...message.content],
-    );
-    const answered = new Set(
-      parts.flatMap((part) =>
-        part.type === "tool-approval-response" ? [part.approvalId] : [],
-      ),
-    );
-    asked.push(
-      new Set(
-        parts.flatMap((part) =>
-          part.type === "tool-approval-request" &&
-          !answered.has(part.approvalId)
-            ? [part.toolCallId]
-            : [],
-        ),
-      ),
-    );
+    saved.push(savedStep(docsToModelMessages(messages)));
   }
   const recorded = recordedStep(
     restored(
@@ -484,7 +477,27 @@ export function replayPlan(resume: Resume) {
     ),
   );
   if (recorded) steps.push(recorded);
-  return { steps, known, asked };
+  return { steps, saved };
+}
+
+function savedStep(messages: ModelMessage[]): SavedStep {
+  const parts = messages.flatMap((message) =>
+    typeof message.content === "string" ? [] : [...message.content],
+  );
+  const answered = new Set<string>();
+  for (const part of parts) {
+    if (part.type === "tool-approval-response") answered.add(part.approvalId);
+  }
+  const waiting = new Set<string>();
+  for (const part of parts) {
+    if (
+      part.type === "tool-approval-request" &&
+      !answered.has(part.approvalId)
+    ) {
+      waiting.add(part.toolCallId);
+    }
+  }
+  return { outputs: outputsOf(messages), waiting };
 }
 
 function partsOf(step: Step): LanguageModelV4StreamPart[] {
@@ -510,7 +523,7 @@ function partsOf(step: Step): LanguageModelV4StreamPart[] {
 }
 
 /** The calls the app's tools run: the provider runs its own. */
-const callsIn = (content: LanguageModelV4Content[]) =>
+export const callsIn = (content: LanguageModelV4Content[]) =>
   content.flatMap((part) =>
     part.type === "tool-call" && !part.providerExecuted ? [part] : [],
   );

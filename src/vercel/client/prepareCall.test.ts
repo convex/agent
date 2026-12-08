@@ -14,7 +14,7 @@ import type {
 import { stepCountIs, tool, type ToolSet } from "ai";
 import { z } from "zod/v4";
 import componentTest from "../../test.js";
-import { replayOnlyTools, type ToolCtx } from "./createTool.js";
+import { recordedOutputs, standInTools, type ToolCtx } from "./createTool.js";
 import type { GenerationState } from "./durable.js";
 import {
   Agent,
@@ -22,6 +22,7 @@ import {
   createTool,
   mockModel,
   type GenerateAction,
+  type MessageDoc,
 } from "../index.js";
 
 const app = defineTestApp({
@@ -85,6 +86,7 @@ const place = createTool({
 let firstTools: ToolSet = {};
 let retryTools: ToolSet = {};
 let orders: { item: string }[] = [];
+let messages: MessageDoc[] = [];
 const researcher = new Agent(component, {
   name: "researcher",
   languageModel: mockModel({
@@ -169,6 +171,7 @@ const { createTest } = app.defineModules({
     place: app.internalMutation({
       args: { item: v.string() },
       handler: async (ctx, order) => {
+        if (order.item === "nothing") throw new Error("Out of stock");
         await ctx.db.insert("orders", order);
         return `placed ${order.item}`;
       },
@@ -217,6 +220,7 @@ async function answer(name = "respond") {
       order: "asc",
     }),
   );
+  messages = page;
   return page.at(-1);
 }
 
@@ -388,7 +392,7 @@ test.each(["policed", "policedPerTool"])(
 );
 
 // The SDK runs a call's execute without its step's activeTools when an
-// approval of it comes back, so a replay-only tool can see any step's calls.
+// approval of it comes back, so a stand-in tool can see any step's calls.
 test("a later step's call reusing a recorded call's id doesn't get its output", async () => {
   const generation = {
     component,
@@ -398,38 +402,35 @@ test("a later step's call reusing a recorded call's id doesn't get its output", 
     content: [],
     repairs: new Map(),
     ran: new Set<string>(),
-    known: new Map(),
+    replay: { kind: "live" },
   } as GenerationState;
   // The server reads a record only at the turn's open step, 3.
   const ctx = {
     runQuery: async (_: unknown, { step }: { step: number }) =>
       step === 3 ? { output: "placed tea" } : null,
   } as unknown as ToolCtx;
-  const { tools } = await replayOnlyTools(
-    ctx,
-    generation,
-    {
-      steps: [
-        {
-          content: [
-            {
-              type: "tool-call",
-              toolCallId: "order",
-              toolName: "place",
-              input: "{}",
-            },
-          ],
-        },
-      ],
-      known: [],
-    },
-    {},
-    3,
-  );
+  const plan = {
+    steps: [
+      {
+        content: [
+          {
+            type: "tool-call" as const,
+            toolCallId: "order",
+            toolName: "place",
+            input: "{}",
+          },
+        ],
+      },
+    ],
+    saved: [],
+  };
+  const recorded = await recordedOutputs(ctx, generation, plan, 3);
+  const { tools } = standInTools(generation, plan, {}, recorded);
   const run = () =>
     tools.place.execute!({}, { toolCallId: "order", messages: [] } as never);
+  generation.replay = { kind: "open", recorded };
   expect(await run()).toBe("placed tea");
-  generation.step = 4;
+  generation.replay = { kind: "live" };
   await expect(run()).rejects.toThrow("no longer available");
 });
 
@@ -546,4 +547,50 @@ test("a retry doesn't ask approval again for a call a policy approved", async ()
     text: "Done.",
   });
   expect(lookups).toBe(1);
+});
+
+test("a retry asks approval for its cut-off step's unrecorded call, and replays the recorded one", async () => {
+  let reruns = 0;
+  firstTools = { place };
+  retryTools = {
+    place: createTool({
+      inputSchema: z.object({ item: z.string() }),
+      needsApproval: true,
+      execute: async () => {
+        reruns++;
+        return "placed again";
+      },
+    }),
+  };
+  cutAfterPlace = true;
+  // "nothing" is out of stock: its mutation commits no record.
+  const call = (toolCallId: string, item: string) =>
+    ({
+      type: "tool-call",
+      toolCallId,
+      toolName: "place",
+      input: JSON.stringify({ item }),
+    }) as const;
+  steps = [
+    [
+      { type: "stream-start", warnings: [] },
+      call("order", "tea"),
+      call("missing", "nothing"),
+      finish("tool-calls"),
+    ],
+  ];
+  await answer("research");
+  expect({ orders: orders.length, reruns }).toEqual({ orders: 1, reruns: 0 });
+  expect(messages.map((m) => m.message?.content)).toEqual([
+    "Hi",
+    [
+      expect.objectContaining({ type: "tool-call", toolCallId: "order" }),
+      expect.objectContaining({ type: "tool-call", toolCallId: "missing" }),
+      expect.objectContaining({
+        type: "tool-approval-request",
+        toolCallId: "missing",
+      }),
+    ],
+    [expect.objectContaining({ type: "tool-result", toolCallId: "order" })],
+  ]);
 });
