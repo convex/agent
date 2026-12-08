@@ -173,38 +173,6 @@ export const schema = defineSchema({
     // A durable turn's row: its turn, and its step in that turn.
     turnId: v.optional(v.id("turns")),
     step: v.optional(v.number()),
-    // On the first row of a turn's step, the model's output as far
-    // as the latest recording tool call had read it. A retry of the step
-    // gives the AI SDK that output again. A save that fills the row drops the
-    // record unless the save failed the step.
-    stepRecord: v.optional(
-      v.object({
-        content: v.optional(v.any()),
-        // The ids of the tool calls whose mutation ran. Each one's result is
-        // on its own row (`toolOutput` below). A call listed here whose
-        // result row was deleted is refused and never runs again.
-        ran: v.optional(v.array(v.string())),
-        // The files `content` keeps in file storage, which the record owns.
-        fileIds: v.optional(v.array(v.id("files"))),
-      }),
-    ),
-    // Set on a row that holds one mutation tool call's result
-    // until its step is saved. `runMutation` in generations.ts inserts the
-    // row in the transaction that runs the tool's mutation, so a retry of
-    // the step finds the result by `key` and does not run the mutation
-    // again. `key` is the turn's id and the tool call's id. `saveStep`
-    // deletes the row once the step's own tool message holds the result.
-    // `output` is the mutation's return value as JSON text (`convexToJson`),
-    // because a document may nest 16 levels and a mutation may return 64.
-    // Text past `MAX_INLINE_OUTPUT` in generations.ts is kept in file storage
-    // instead, as `storageId`, because a document holds at most 1 MiB.
-    toolOutput: v.optional(
-      v.object({
-        key: v.string(),
-        output: v.string(),
-        storageId: v.optional(v.id("_storage")),
-      }),
-    ),
     // A turn's prompt or anchor: a delete of it reads its turns.
     turnPrompt: v.optional(v.literal(true)),
     // The prompt's answer: the turn that began at it last. A new one replaces
@@ -227,8 +195,7 @@ export const schema = defineSchema({
       filterFields: ["userId", "threadId"],
     })
     // Allows finding messages by vector embedding id
-    .index("embeddingId_threadId", ["embeddingId", "threadId"])
-    .index("toolOutput", ["toolOutput.key"]),
+    .index("embeddingId_threadId", ["embeddingId", "threadId"]),
 
   // Saves made with an idempotencyKey. Its own table, so a message saved without
   // one writes nothing more, and upgrading builds no index over messages.
@@ -324,7 +291,7 @@ export const schema = defineSchema({
 
   // A turn is live while its job runs or is queued, waiting while its step's
   // approval requests are undecided, and ended otherwise. A waiting turn has
-  // its request and an ended turn has its outcome: see vTurn.
+  // its request and an ended turn has its outcome: see vTurnState.
   turns: defineTable({ ...turnFields, state: vTurnState })
     // The thread's newest turn, by creation, whatever its status.
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
@@ -346,6 +313,43 @@ export const schema = defineSchema({
     .index("hash", ["hash"])
     .index("refcount_lastTouchedAt", ["refcount", "lastTouchedAt"]),
   ...vectorTables,
+  // The records a turn's step keeps while it is in progress, so a retry of the
+  // step runs no mutation twice and asks the model for no new calls.
+  // `runMutation` and `callKey` in generations.ts write them, and `saveStep`
+  // deletes a step's records once the step's own messages are saved. The rest
+  // go when their thread is deleted.
+  stepRecords: defineTable(
+    v.union(
+      // The model's output for the step, as far as the latest recording tool
+      // call had read it. A retry gives the AI SDK this output again.
+      v.object({
+        kind: v.literal("content"),
+        turnId: v.id("turns"),
+        step: v.number(),
+        content: v.any(),
+        // The files `content` keeps in file storage, which this record owns.
+        fileIds: v.optional(v.array(v.id("files"))),
+      }),
+      // What one mutation tool call returned, written in the transaction that
+      // ran the mutation. `output` is the return value as JSON text
+      // (`convexToJson`), because a document may nest 16 levels and a
+      // mutation may return 64. Text past `MAX_INLINE_OUTPUT` in
+      // generations.ts is kept in file storage instead, as `storageId`.
+      v.object({
+        kind: v.literal("output"),
+        turnId: v.id("turns"),
+        step: v.number(),
+        toolCallId: v.string(),
+        output: v.string(),
+        storageId: v.optional(v.id("_storage")),
+      }),
+    ),
+  ).index("turnId_step_kind_toolCallId", [
+    "turnId",
+    "step",
+    "kind",
+    "toolCallId",
+  ]),
   // An approved call a generation started, written before its tool runs, so
   // it runs at most once per approval. Its result goes in the row holding the
   // approval's decision (messageId). Kept until its thread is deleted.

@@ -2189,7 +2189,7 @@ test("a turn a call with no hook ended keeps the turn's hook: its writer's late 
   });
 });
 
-test("a thread whose tool result rows own many files deletes within a transaction's limits", async () => {
+test("a thread whose step records own many files deletes within a transaction's limits", async () => {
   const t = convexTest({ schema, modules, transactionLimits: true });
   const thread = await t.mutation(api.threads.createThread, {});
   const threadId = thread._id as Id<"threads">;
@@ -2225,19 +2225,13 @@ test("a thread whose tool result rows own many files deletes within a transactio
         }),
       );
     }
-    // What `recordOutput` writes for a mutation tool's result, here owning
-    // the files as a step's row owns the files of its content.
+    // Content records as `recordContent` writes them, each owning the files.
     for (let i = 0; i < 100; i++) {
-      await ctx.db.insert("messages", {
-        threadId,
-        order: 0,
-        stepOrder: 1,
-        status: "pending",
-        tool: true,
-        message: { role: "tool", content: [] },
+      await ctx.db.insert("stepRecords", {
+        kind: "content",
         turnId,
-        step: 0,
-        toolOutput: { key: `${turnId}:call${i}`, output: "null" },
+        step: i,
+        content: [],
         fileIds,
       });
     }
@@ -2248,36 +2242,9 @@ test("a thread whose tool result rows own many files deletes within a transactio
   vi.useRealTimers();
   const left = await t.run(async (ctx) => ({
     thread: !!(await ctx.db.get("threads", threadId)),
-    results: (await ctx.db.query("messages").collect()).length,
+    records: (await ctx.db.query("stepRecords").collect()).length,
     owned: (await ctx.db.query("files").collect()).filter((f) => f.refcount)
       .length,
   }));
-  expect(left).toEqual({ thread: false, results: 0, owned: 0 });
-});
-
-test("a list of a thread's messages leaves out a mutation tool call's result row", async () => {
-  const t = convexTest(schema, modules);
-  const thread = await t.mutation(api.threads.createThread, {});
-  const threadId = thread._id as Id<"threads">;
-  await t.mutation(api.messages.addMessages, {
-    threadId,
-    messages: [{ message: { role: "user", content: "Go." } }],
-  });
-  // What `recordOutput` writes while a step is open.
-  await t.run((ctx) =>
-    ctx.db.insert("messages", {
-      threadId,
-      order: 0,
-      stepOrder: 1,
-      status: "pending",
-      tool: true,
-      message: { role: "tool", content: [] },
-      toolOutput: { key: "turn:call", output: "1" },
-    }),
-  );
-  const listed = await t.query(api.messages.listMessagesByThreadId, {
-    threadId,
-    order: "asc",
-  });
-  expect(listed.page.map((m) => m.message?.role)).toEqual(["user"]);
+  expect(left).toEqual({ thread: false, records: 0, owned: 0 });
 });

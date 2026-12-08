@@ -144,8 +144,6 @@ export function publicMessage(message: Doc<"messages">): MessageDoc {
     turnPrompt: _turnPrompt,
     answer: _answer,
     replyKey: _replyKey,
-    stepRecord: _stepRecord,
-    toolOutput: _toolOutput,
     ...doc
   } = withText(message);
   return withDerivedReasoning(doc);
@@ -286,30 +284,24 @@ export async function deleteMessage(
   }
   // The `files` rows read to release them, which `deletePageForThreadIdHandler`
   // in threads.ts counts against its transaction's budget.
-  const files = [
-    ...(await changeRefcount(ctx, messageDoc.fileIds ?? [], [])),
-    ...(await changeRefcount(ctx, messageDoc.stepRecord?.fileIds ?? [], [])),
-  ];
-  if (messageDoc.toolOutput?.storageId) {
-    await ctx.storage.delete(messageDoc.toolOutput.storageId);
-  }
-  return files;
+  return await changeRefcount(ctx, messageDoc.fileIds ?? [], []);
 }
 
 /**
- * A row's step record as a save that replaces the row leaves it. A
- * save that fails the step keeps the record, so the step's retry still finds
- * what its mutation tools committed. Any other save drops it and releases the
- * files its content stored.
+ * Drops a step's content record when a save replaces the step's row with
+ * anything but a failure. A failed save keeps it, so the step's retry still
+ * gets the model's output that its mutation tools ran under.
  */
-async function stepRecordAfter(
+async function dropContentUnlessFailed(
   ctx: MutationCtx,
   row: Doc<"messages">,
   status: Doc<"messages">["status"],
 ) {
-  if (status === "failed" || !row.stepRecord) return row.stepRecord;
-  await changeRefcount(ctx, row.stepRecord.fileIds ?? [], []);
-  return undefined;
+  if (status === "failed" || !row.turnId || row.step === undefined) return;
+  await generations.dropStepContent(ctx, {
+    turnId: row.turnId,
+    step: row.step,
+  });
 }
 
 /**
@@ -1060,14 +1052,10 @@ export async function addMessagesHandler(
           // Only the turn's own generation fills its row as the turn's.
           turnId: stamp?.turnId,
           step: stamp?.step,
-          stepRecord: await stepRecordAfter(
-            ctx,
-            pendingMessage,
-            messageDoc.status,
-          ),
         },
         "replace",
       );
+      await dropContentUnlessFailed(ctx, pendingMessage, messageDoc.status);
       await endRowStream(ctx, pendingMessage, messageDoc);
       const replaced = (await ctx.db.get("messages", pendingMessage._id))!;
       toReturn.push(replaced);
@@ -1087,10 +1075,10 @@ export async function addMessagesHandler(
           stepOrder: standIn.stepOrder,
           turnId: stamp?.turnId,
           step: stamp?.step,
-          stepRecord: await stepRecordAfter(ctx, standIn, messageDoc.status),
         },
         "replace",
       );
+      await dropContentUnlessFailed(ctx, standIn, messageDoc.status);
       const replaced = (await ctx.db.get("messages", standIn._id))!;
       toReturn.push(replaced);
       saved.push({ kind: "update", doc: replaced });
@@ -2074,11 +2062,7 @@ export const answerApprovals = mutation({
       row.fileIds = [...new Set([...row.fileIds, ...(fileIds ?? [])])];
       row.changed = true;
       if (claim?.key) {
-        await generations.dropRecordedOutput(
-          ctx,
-          claim.key.turnId,
-          part.toolCallId,
-        );
+        await generations.dropRecordedOutput(ctx, claim.key, part.toolCallId);
       }
     }
     const updated: SavedMessage[] = [];
@@ -2395,21 +2379,15 @@ async function listMessagesByThreadIdHandler(
     numItems: DEFAULT_RECENT_MESSAGES,
     cursor: null,
   };
-  const read = await mergedStream(streams, ["order", "stepOrder"]).paginate({
-    ...paginationOpts,
-    maximumBytesRead: Math.min(
-      paginationOpts.maximumBytesRead ?? Infinity,
-      MAX_PAGE_BYTES,
-    ),
-  });
-  // A row `recordOutput` in generations.ts wrote holds one mutation tool
-  // call's result until its step saves. It is the component's own record and
-  // not a message of the thread, so it is dropped from the page. The cursors
-  // are the ones the read returned, so paging still passes over it.
-  const messages = {
-    ...read,
-    page: read.page.filter((message) => !message.toolOutput),
-  };
+  const messages = await mergedStream(streams, ["order", "stepOrder"]).paginate(
+    {
+      ...paginationOpts,
+      maximumBytesRead: Math.min(
+        paginationOpts.maximumBytesRead ?? Infinity,
+        MAX_PAGE_BYTES,
+      ),
+    },
+  );
   // A paginated hook replaces a SplitRequired page with (cursor, splitCursor]
   // and (splitCursor, continueCursor], so a page bound by endCursor keeps it
   // as its end, or the messages it didn't reach would never show.

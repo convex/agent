@@ -60,7 +60,7 @@ table is emptied again.
 ## 3. Install and deploy
 
 ```bash
-npm install @convex-dev/agent@0.7.12-beta.1
+npm install @convex-dev/agent@0.7.12-beta.1 convex@^1.48.0 convex-helpers@^0.1.128
 npx convex dev --once   # or: npx convex deploy
 ```
 
@@ -70,16 +70,23 @@ versions don't allow. No application code changes: `saveMessage`,
 `generateAction`, `retryGeneration`, `createTool` and the React hooks keep their
 signatures.
 
-## 4. Optional: empty the old `records` table
+## 4. Delete the old `records` rows
 
 beta.0 saved each mutation tool call's result in a `records` table. beta.1
-doesn't have the table, and the old rows are never read. To free their storage,
-after the deploy:
+doesn't have the table, and the old rows are never read. Some rows own stored
+files, and the component frees a file only when nothing owns it. After the
+deploy, run the component's cleanup in every deployment that ran beta.0. It
+deletes the rows in batches and releases their files:
 
 ```bash
-npx convex import --table records --replace --component agent -y empty.jsonl
+npx convex run --component agent migrations:dropBetaRecords
+# Production:
+npx convex run --component agent --prod migrations:dropBetaRecords
 rm empty.jsonl
 ```
+
+Don't empty `records` with `npx convex import --replace`: that deletes the
+rows without releasing their files.
 
 ## 5. Verify
 

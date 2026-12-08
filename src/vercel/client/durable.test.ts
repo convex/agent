@@ -1187,6 +1187,119 @@ test("a step cut off after its mutation tool ran is saved on a retry with the so
   });
 });
 
+test("a step that fails after its mutation tool ran on 400 KB of arguments saves its failure, and a retry finishes it", async () => {
+  let attempt = 0;
+  const bigTools = {
+    // Its result fails to convert for the model on the first attempt, after
+    // the mutation committed: the step is saved as failed with its content.
+    big: Object.assign(
+      createTool({
+        inputSchema: z.object({ item: z.string() }),
+        mutation: placeRef,
+      }),
+      {
+        toModelOutput: () => {
+          if (++attempt === 1) throw new Error("cut off");
+          return { type: "text" as const, value: "placed" };
+        },
+      },
+    ),
+  };
+  const run = (ctx: ActionCtx, ids: Ids, model: MockModel) =>
+    chat
+      .streamText(
+        ctx,
+        { threadId: ids.threadId },
+        { ...turnOf(ids), model, tools: bigTools },
+        deltas,
+      )
+      .then((r) => r.consumeStream());
+  // A saved tool call holds its arguments twice (`input` and `args`), so the
+  // failed message is 800 KB. The step's content record holds them once more,
+  // and is a document of its own.
+  const item = "x".repeat(400_000);
+  job.push(async (ctx, ids) => {
+    await run(
+      ctx,
+      ids,
+      scripted(toolStep([{ id: "b1", tool: "big", input: { item } }])),
+    );
+  });
+  job.push(async (ctx, ids) => {
+    await run(ctx, ids, scripted("Done."));
+  });
+  const s = await sent(custom);
+  await s.drain();
+  const failed = (await s.rows()).map(([role, status]) => [role, status]);
+  await s.retry();
+  await s.drain();
+  expect({
+    failed,
+    orders: (await s.orders()).length,
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    failed: [
+      ["user", "success"],
+      ["assistant", "failed"],
+      ["tool", "failed"],
+    ],
+    orders: 1,
+    last: ["assistant", "success", "Done."],
+  });
+});
+
+test("a mutation tool's recorded result is no message of the thread while its step is cut off", async () => {
+  const began = gate();
+  const heldTools = {
+    hold: around(
+      createTool({
+        inputSchema: z.object({ item: z.string() }),
+        mutation: placeRef,
+      }),
+      async (call) => {
+        await call();
+        began.open();
+        return forever;
+      },
+    ),
+  };
+  job.push(async (ctx, ids) => {
+    void chat
+      .streamText(
+        ctx,
+        { threadId: ids.threadId },
+        {
+          ...turnOf(ids),
+          model: scripted(
+            toolStep([{ id: "h1", tool: "hold", input: { item: "book" } }]),
+          ),
+          tools: heldTools,
+        },
+        deltas,
+      )
+      .then((r) => r.consumeStream())
+      .catch(() => {});
+    await began.opened;
+    throw new Error("job died mid-tool");
+  });
+  const s = await sent(custom);
+  await s.drain();
+  const cutOff = (await s.docs()).map((m) => m.message?.role);
+  await s.stop();
+  expect({
+    cutOff,
+    stopped: (await s.rows()).map(([role, status]) => [role, status]),
+    orders: (await s.orders()).length,
+  }).toEqual({
+    cutOff: ["user", "assistant"],
+    stopped: [
+      ["user", "success"],
+      ["assistant", "failed"],
+    ],
+    orders: 1,
+  });
+});
+
 test("a non-retryable model error is the turn's answer", async () => {
   const model = mockModel({
     doStream: async () => {

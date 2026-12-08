@@ -12,6 +12,7 @@ import type * as apiKeys from "../apiKeys.js";
 import type * as files from "../files.js";
 import type * as generations from "../generations.js";
 import type * as messages from "../messages.js";
+import type * as migrations from "../migrations.js";
 import type * as saveArgs from "../saveArgs.js";
 import type * as stamps from "../stamps.js";
 import type * as streams from "../streams.js";
@@ -33,6 +34,7 @@ const fullApi: ApiFromModules<{
   files: typeof files;
   generations: typeof generations;
   messages: typeof messages;
+  migrations: typeof migrations;
   saveArgs: typeof saveArgs;
   stamps: typeof stamps;
   streams: typeof streams;

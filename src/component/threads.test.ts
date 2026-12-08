@@ -411,7 +411,7 @@ describe("threads", () => {
     expect(result.isDone).toBe(false);
   });
 
-  test("deleting a thread drops its turns' tool result rows within each transaction's limit", async () => {
+  test("deleting a thread drops its turns' step records within each transaction's limit", async () => {
     vi.useFakeTimers();
     const t = convexTest(schema, modules);
     const thread = await t.mutation(api.threads.createThread, {});
@@ -438,23 +438,18 @@ describe("threads", () => {
         firstStep: 0,
       });
       for (let i = 0; i < 30; i++) {
-        await ctx.db.insert("messages", {
-          threadId,
-          order: 0,
-          stepOrder: 1,
-          status: "pending",
-          tool: true,
-          message: { role: "tool", content: [] },
+        await ctx.db.insert("stepRecords", {
+          kind: "output",
           turnId,
           step: 0,
-          toolOutput: { key: `${turnId}:call-${i}`, output: String(i) },
+          toolCallId: `call-${i}`,
+          output: String(i),
         });
       }
     });
     const left = () =>
       t.run(async (ctx) => ({
-        // The prompt and the 30 result rows.
-        messages: (await ctx.db.query("messages").collect()).length,
+        records: (await ctx.db.query("stepRecords").collect()).length,
         turns: (await ctx.db.query("turns").collect()).length,
       }));
     await t.mutation(api.threads.deleteAllForThreadIdAsync, {
@@ -464,13 +459,13 @@ describe("threads", () => {
     const first = await left();
     await t.finishAllScheduledFunctions(vi.runAllTimers);
     expect({ first, last: await left() }).toEqual({
-      first: { messages: 21, turns: 1 },
-      last: { messages: 0, turns: 0 },
+      first: { records: 22, turns: 1 },
+      last: { records: 0, turns: 0 },
     });
     vi.useRealTimers();
   });
 
-  test("deleting a thread a row at a time still makes progress through its turns' tool result rows", async () => {
+  test("deleting a thread a row at a time still makes progress through its turns' step records", async () => {
     const t = convexTest(schema, modules);
     const thread = await t.mutation(api.threads.createThread, {});
     const threadId = thread._id as Id<"threads">;
@@ -497,16 +492,12 @@ describe("threads", () => {
         firstStep: 0,
       });
       for (const n of [0, 1]) {
-        await ctx.db.insert("messages", {
-          threadId,
-          order: 0,
-          stepOrder: 1,
-          status: "pending",
-          tool: true,
-          message: { role: "tool", content: [] },
+        await ctx.db.insert("stepRecords", {
+          kind: "output",
           turnId,
           step: 0,
-          toolOutput: { key: `${turnId}:call-${n}`, output: String(n) },
+          toolCallId: `call-${n}`,
+          output: String(n),
         });
       }
       await ctx.db.insert("approvalClaims", {
@@ -531,16 +522,16 @@ describe("threads", () => {
       left: await t.run(async (ctx) => ({
         thread: await ctx.db.get("threads", threadId),
         turns: (await ctx.db.query("turns").collect()).length,
-        messages: (await ctx.db.query("messages").collect()).length,
+        records: (await ctx.db.query("stepRecords").collect()).length,
         claims: (await ctx.db.query("approvalClaims").collect()).length,
       })),
     }).toEqual({
       finished: true,
-      left: { thread: null, turns: 0, messages: 0, claims: 0 },
+      left: { thread: null, turns: 0, records: 0, claims: 0 },
     });
   });
 
-  test("deleting a thread whose turn's tool result rows are more than a transaction can read drops them all", async () => {
+  test("deleting a thread whose turn's step records are more than a transaction can read drops them all", async () => {
     vi.useFakeTimers();
     const t = convexTest({ schema, modules, transactionLimits: true });
     const thread = await t.mutation(api.threads.createThread, {});
@@ -567,23 +558,18 @@ describe("threads", () => {
         firstStep: 0,
       }),
     );
-    // `recordOutput` keeps at most 256 KiB of a result on its row, and a
-    // transaction reads at most 16 MiB.
+    // 20 MB of records, where a transaction reads at most 16 MiB.
     const output = "x".repeat(250_000);
     for (let batch = 0; batch < 8; batch++) {
       await t.run(async (ctx) => {
         for (let i = 0; i < 10; i++) {
           const n = batch * 10 + i;
-          await ctx.db.insert("messages", {
-            threadId,
-            order: 0,
-            stepOrder: 1,
-            status: "pending",
-            tool: true,
-            message: { role: "tool", content: [] },
+          await ctx.db.insert("stepRecords", {
+            kind: "output",
             turnId,
             step: 0,
-            toolOutput: { key: `${turnId}:call-${n}`, output: output },
+            toolCallId: `call-${n}`,
+            output: output,
           });
         }
       });
@@ -597,9 +583,9 @@ describe("threads", () => {
       await t.run(async (ctx) => ({
         thread: await ctx.db.get("threads", threadId),
         turns: (await ctx.db.query("turns").collect()).length,
-        results: (await ctx.db.query("messages").take(1)).length,
+        records: (await ctx.db.query("stepRecords").take(1)).length,
       })),
-    ).toEqual({ thread: null, turns: 0, results: 0 });
+    ).toEqual({ thread: null, turns: 0, records: 0 });
   });
 
   test("deleting a thread whose live streams are more than a transaction can read ends and drops them all", async () => {

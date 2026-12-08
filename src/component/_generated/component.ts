@@ -9584,6 +9584,15 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
     };
+    migrations: {
+      dropBetaRecords: FunctionReference<
+        "mutation",
+        "internal",
+        {},
+        null,
+        Name
+      >;
+    };
     streams: {
       abort: FunctionReference<
         "mutation",

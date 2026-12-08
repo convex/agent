@@ -17,8 +17,8 @@ import schema, { vContinuation, vTurnOutcome } from "./schema.js";
 
 /**
  * The lifecycle of a turn, the durable reply to one prompt. The rules are
- * data: `turnDiagram` draws them, and `moveTurn` is the only way the
- * component changes a turn's `state`.
+ * data, and `moveTurn` is the only way the component changes a turn's
+ * `state`.
  */
 export const turnMachine = defineMachine(
   schema,

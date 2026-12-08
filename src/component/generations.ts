@@ -60,8 +60,10 @@ import type { MessageDoc, OnSaveMessagesArgs } from "../validators.js";
 // - anchor: the decision message an approval continuation answers.
 //
 // A job calls three mutations in order: `begin`, `saveStep` once per step,
-// and `returned`. A stop, a delete or a retry is refused to an earlier
-// attempt because its handle or generation number no longer matches.
+// and `returned`. After a retry, a write from an earlier attempt is refused
+// because its handle or generation number no longer matches. After a stop or
+// a delete the same attempt's next save still matches: `saveTurnStep` ends
+// its pending row as failed through `writerEnded`.
 
 export const REFUSED = "The turn ended or was retried";
 export const USED =
@@ -617,20 +619,10 @@ async function saveTurnStep(
   );
   // A save into a row something else failed fails every row it writes.
   if (saved.messages.some((m) => m.status === "failed")) return saved;
-  // The saved step holds its tool results in its own messages now. The key
-  // range is every result row of the turn: an approved call's row belongs to
-  // the step that asked for it, and stays until `answerApprovals` saves it.
-  const recorded = await ctx.db
-    .query("messages")
-    .withIndex("toolOutput", (q) =>
-      q
-        .gte("toolOutput.key", outputKey(turn._id, ""))
-        .lt("toolOutput.key", `${turn._id};`),
-    )
-    .collect();
-  for (const row of recorded) {
-    if (row.step === step) await deleteMessage(ctx, row);
-  }
+  // The saved step holds its content and its tool results in its own
+  // messages, so its records go. An approved call's record is its request's
+  // step's, written after that step saved: `answerApprovals` drops it.
+  await dropStepRecords(ctx, { turnId: turn._id, step });
   // A step that asks for approvals ends the generation: the turn waits.
   const requestMessageId = continues
     ? undefined
@@ -665,11 +657,11 @@ function replayOf(rows: Doc<"messages">[], open?: number): Replay {
 }
 
 /**
- * The row that holds a step's record. For the step in progress it
- * is the step's row that is not yet saved, which `begin` reopens. For an
- * approved call it is the saved row whose message made the call. A row that
- * was deleted takes its record with it, and no other row of the step stands
- * in for it: the caller refuses the call.
+ * The message row of a step that `runMutation` or `callKey` records under.
+ * For the step in progress it is the step's row that is not yet saved, which
+ * `begin` reopens. For an approved call it is the saved row whose message
+ * made the call. A caller that finds no row refuses the call: the step's
+ * messages were deleted.
  */
 async function stepRow(
   ctx: MutationCtx,
@@ -678,7 +670,7 @@ async function stepRow(
   approvedCallId?: string,
 ) {
   const rows = (await rowsAt(ctx, turn)).filter(
-    (row) => row.turnId === turn._id && row.step === step && !row.toolOutput,
+    (row) => row.turnId === turn._id && row.step === step,
   );
   if (approvedCallId === undefined) {
     return rows.find((row) => row.status !== "success");
@@ -690,120 +682,141 @@ async function stepRow(
   );
 }
 
+type StepAt = { turnId: Id<"turns">; step: number };
+type OutputRecord = Extract<Doc<"stepRecords">, { kind: "output" }>;
+
+/** A step's records of one kind, in the `stepRecords` table. */
+const stepRecordsOf = (
+  ctx: QueryCtx,
+  at: StepAt,
+  kind: Doc<"stepRecords">["kind"],
+) =>
+  ctx.db
+    .query("stepRecords")
+    .withIndex("turnId_step_kind_toolCallId", (q) =>
+      q.eq("turnId", at.turnId).eq("step", at.step).eq("kind", kind),
+    );
+
+/** The model's output that a step's tool calls recorded, if any. */
+async function recordedContent(ctx: QueryCtx, at: StepAt) {
+  const record = await stepRecordsOf(ctx, at, "content").first();
+  return record?.kind === "content" ? record : null;
+}
+
 /**
- * Adds to a step's record on the step's row. The step's content
- * only grows, so the content with more parts replaces the one the row holds,
- * and the row's record owns the files that content stores. `ran` is the id of
- * a tool call whose mutation ran in this transaction.
+ * Records a step's model output. The step's content only grows, so content
+ * with more parts replaces the recorded one, and the record owns the files
+ * that content stores.
  */
-async function recordOnRow(
-  ctx: MutationCtx,
-  row: Doc<"messages">,
-  added: { content?: unknown; ran?: string },
-) {
-  const record = row.stepRecord ?? {};
+async function recordContent(ctx: MutationCtx, at: StepAt, content: unknown) {
   const partsOf = (content: unknown): { fileId?: Id<"files"> }[] =>
     Array.isArray(content) ? content : [];
-  const longer = partsOf(added.content).length > partsOf(record.content).length;
-  if (!longer && added.ran === undefined) return;
-  const content = longer ? added.content : record.content;
+  const record = await recordedContent(ctx, at);
+  if (partsOf(content).length <= partsOf(record?.content).length) return;
   const fileIds = [
     ...new Set(partsOf(content).flatMap((p) => (p.fileId ? [p.fileId] : []))),
   ];
-  if (longer) await changeRefcount(ctx, record.fileIds ?? [], fileIds);
-  const ran = [...(record.ran ?? []), ...(added.ran ? [added.ran] : [])];
-  await writeMessage(ctx, row, {
-    stepRecord: {
-      content,
-      ...(ran.length ? { ran } : {}),
-      ...(fileIds.length ? { fileIds } : {}),
-    },
-  });
+  await changeRefcount(ctx, record?.fileIds ?? [], fileIds);
+  const next = {
+    kind: "content" as const,
+    ...at,
+    content,
+    ...(fileIds.length ? { fileIds } : {}),
+  };
+  if (record) await ctx.db.replace("stepRecords", record._id, next);
+  else await ctx.db.insert("stepRecords", next);
 }
 
-/** The key of a mutation tool call's result row: its turn and its call. */
-const outputKey = (turnId: Id<"turns">, toolCallId: string) =>
-  `${turnId}:${toolCallId}`;
-
-/** The row `recordOutput` wrote for a tool call, if any. */
-function recordedOutput(
-  ctx: MutationCtx,
-  turnId: Id<"turns">,
-  toolCallId: string,
-) {
-  return ctx.db
-    .query("messages")
-    .withIndex("toolOutput", (q) =>
-      q.eq("toolOutput.key", outputKey(turnId, toolCallId)),
+/** What a mutation tool call of the step returned, if it ran. */
+async function recordedOutput(ctx: QueryCtx, at: StepAt, toolCallId: string) {
+  const record = await ctx.db
+    .query("stepRecords")
+    .withIndex("turnId_step_kind_toolCallId", (q) =>
+      q
+        .eq("turnId", at.turnId)
+        .eq("step", at.step)
+        .eq("kind", "output")
+        .eq("toolCallId", toolCallId),
     )
-    .first();
+    .unique();
+  return record?.kind === "output" ? record : null;
 }
 
 /**
- * Saves one mutation tool call's result as a row of its own, at
- * the position of the step's row. Each result has its own row so that
- * a step with many results is not held to the 1 MiB one row can store. The
- * row is a pending tool message with no content: lists of saved messages and
- * the model's context leave it out.
+ * A recorded return value longer than this many characters is kept in file
+ * storage. `saveStep` and a thread's deletion read every output record of a
+ * step, so each stays small: at 3 bytes of UTF-8 a character, 170 of them fit
+ * the 16 MiB a transaction reads.
  */
+const MAX_INLINE_OUTPUT = 32 * 1024;
+
+/** Records what one mutation tool call returned. */
 async function recordOutput(
   ctx: MutationCtx,
-  stepRow: Doc<"messages">,
-  at: { turnId: Id<"turns">; step: number },
+  at: StepAt,
   toolCallId: string,
   output: unknown,
 ) {
   const text = JSON.stringify(convexToJson(output as Value));
-  await ctx.db.insert("messages", {
-    threadId: stepRow.threadId,
-    userId: stepRow.userId,
-    agentName: stepRow.agentName,
-    parentMessageId: stepRow.parentMessageId,
-    order: stepRow.order,
-    // The step row's position: the step's save numbers its messages from
-    // the last position at the order, which this row must not move.
-    stepOrder: stepRow.stepOrder,
-    status: "pending",
-    tool: true,
-    message: { role: "tool", content: [] },
-    turnId: at.turnId,
-    step: at.step,
-    toolOutput: {
-      key: outputKey(at.turnId, toolCallId),
-      ...(text.length > MAX_INLINE_OUTPUT
-        ? { output: "", storageId: await ctx.storage.store(new Blob([text])) }
-        : { output: text }),
-    },
+  await ctx.db.insert("stepRecords", {
+    kind: "output",
+    ...at,
+    toolCallId,
+    ...(text.length > MAX_INLINE_OUTPUT
+      ? { output: "", storageId: await ctx.storage.store(new Blob([text])) }
+      : { output: text }),
   });
 }
 
-/**
- * A recorded result longer than this many characters is kept in file storage.
- * A character is at most 3 bytes of UTF-8 in a document, so the text a row
- * keeps stays under the 1 MiB a document holds.
- */
-const MAX_INLINE_OUTPUT = 256 * 1024;
-
-/** The mutation return value that `recordOutput` saved on a row. */
-async function outputOf(ctx: MutationCtx, row: Doc<"messages">) {
-  const { output, storageId } = row.toolOutput!;
+/** The mutation return value that `recordOutput` saved. */
+async function outputOf(ctx: MutationCtx, record: OutputRecord) {
+  const { output, storageId } = record;
   const blob = storageId && (await ctx.storage.get(storageId));
   if (storageId && !blob) throw new Error(REFUSED);
   return jsonToConvex(JSON.parse(blob ? await blob.text() : output));
 }
 
 /**
- * Deletes a tool call's result row once a saved message holds the
- * result. `saveStep` calls it for a step's own tool messages, and
- * `answerApprovals` in messages.ts for an approved call's result.
+ * Deletes one record with the files it owns, and returns the `files` rows it
+ * read, which a thread's deletion counts against its budget.
+ */
+async function deleteStepRecord(ctx: MutationCtx, record: Doc<"stepRecords">) {
+  await ctx.db.delete("stepRecords", record._id);
+  if (record.kind === "content") {
+    return await changeRefcount(ctx, record.fileIds ?? [], []);
+  }
+  if (record.storageId) await ctx.storage.delete(record.storageId);
+  return [];
+}
+
+/**
+ * Deletes a step's content record. `addMessagesHandler` in messages.ts calls
+ * it when a save fills the step's row.
+ */
+export async function dropStepContent(ctx: MutationCtx, at: StepAt) {
+  const record = await recordedContent(ctx, at);
+  if (record) await deleteStepRecord(ctx, record);
+}
+
+/** Deletes every record of a step, once the step's messages are saved. */
+async function dropStepRecords(ctx: MutationCtx, at: StepAt) {
+  await dropStepContent(ctx, at);
+  for await (const record of stepRecordsOf(ctx, at, "output")) {
+    await deleteStepRecord(ctx, record);
+  }
+}
+
+/**
+ * Deletes an approved call's output record once the row holding its
+ * decision has the result. `answerApprovals` in messages.ts calls it.
  */
 export async function dropRecordedOutput(
   ctx: MutationCtx,
-  turnId: Id<"turns">,
+  at: StepAt,
   toolCallId: string,
 ) {
-  const row = await recordedOutput(ctx, turnId, toolCallId);
-  if (row) await deleteMessage(ctx, row);
+  const record = await recordedOutput(ctx, at, toolCallId);
+  if (record) await deleteStepRecord(ctx, record);
 }
 
 /**
@@ -848,14 +861,13 @@ async function beginGeneration(
   // The open step's row: the first its writer left, else a new one. A failed
   // step saved a row per message: the rest leave with the failure.
   const [row, ...rest] = rows.filter(
-    (r) =>
-      r.status !== "success" &&
-      !r.toolOutput &&
-      (r.step === undefined || r.step === open),
+    (r) => r.status !== "success" && (r.step === undefined || r.step === open),
   );
-  // An earlier attempt's open step is retaken with what its tool calls
-  // recorded on its row. Reopening the row below leaves the record on it.
-  const recorded = row?.stepRecord?.content;
+  // An earlier attempt's open step is retaken with the model's output that
+  // its tool calls recorded.
+  const recorded = (
+    await recordedContent(ctx, { turnId: turn._id, step: open })
+  )?.content;
   const steps = [
     {
       step: open,
@@ -1074,7 +1086,9 @@ export const begin = mutation({
 /**
  * A generation's save of the step it has open. `turn` and `generation` are
  * the handle and number its begin returned. A save from an earlier attempt or
- * an earlier generation, or of a step that isn't open, throws REFUSED.
+ * an earlier generation throws REFUSED, and so does a save of a step that
+ * isn't open while the turn has not ended. Once the turn ended, the save of
+ * its current generation ends its pending row instead.
  */
 export const saveStep = mutation({
   args: {
@@ -1331,6 +1345,18 @@ export async function deleteTurnsOf(
     .query("turns")
     .withIndex("threadId", (q) => q.eq("threadId", threadId))) {
     const left = spend(budget, turn);
+    // A turn goes after the last of its step records, so none outlives it.
+    // Each record's files are read and written with it, under the budget.
+    // One at a time: a step's records share their files' refcounts.
+    for await (const record of ctx.db
+      .query("stepRecords")
+      .withIndex("turnId_step_kind_toolCallId", (q) =>
+        q.eq("turnId", turn._id),
+      )) {
+      const files = await deleteStepRecord(ctx, record);
+      const spent = [record, ...files].map((doc) => spend(budget, doc));
+      if (spent.includes(false)) return false;
+    }
     await ctx.db.delete("turns", turn._id);
     if (!left) return false;
   }
@@ -1489,7 +1515,11 @@ export const callKey = mutation({
     const callKey = `${stepKey(turn._id, args.step)}:${args.toolCallId}`;
     const row = await stepRow(ctx, turn, args.step);
     if (!row) throw new Error(REFUSED);
-    await recordOnRow(ctx, row, { content: args.content });
+    await recordContent(
+      ctx,
+      { turnId: turn._id, step: args.step },
+      args.content,
+    );
     return callKey;
   },
 });
@@ -1556,23 +1586,17 @@ export const runMutation = mutation({
     if (!row) throw new Error(REFUSED);
     // A deploy between attempts may change the call's mutation: the call's
     // effect already ran, so its recorded output answers.
-    if (row.stepRecord?.ran?.includes(args.toolCallId)) {
-      const recorded = await recordedOutput(ctx, at.turnId, args.toolCallId);
-      if (!recorded) throw new Error(REFUSED);
-      return await outputOf(ctx, recorded);
-    }
+    const recorded = await recordedOutput(ctx, at, args.toolCallId);
+    if (recorded) return await outputOf(ctx, recorded);
     const output = await ctx.runMutation(
       args.mutation as FunctionHandle<"mutation">,
       args.args,
     );
     // Recorded whatever the turn's status: a plain continuation that reaches
-    // the call after the turn ended finds it. Only the open step's row keeps
-    // the model's output: an approved call's row is saved already.
-    await recordOnRow(ctx, row, {
-      content: row.status === "success" ? undefined : args.content,
-      ran: args.toolCallId,
-    });
-    await recordOutput(ctx, row, at, args.toolCallId, output ?? null);
+    // the call after the turn ended finds it. Only the open step records the
+    // model's output: an approved call's step is saved already.
+    if (row.status !== "success") await recordContent(ctx, at, args.content);
+    await recordOutput(ctx, at, args.toolCallId, output ?? null);
     return output;
   },
 });
