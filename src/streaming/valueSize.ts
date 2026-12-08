@@ -2,9 +2,8 @@
  * The bytes Convex counts for a value toward a document's 1 MiB, as
  * convex/values size.js computes them: 9 for a number or bigint, a string's
  * UTF-8 bytes plus 2, and each object field's key and value. JSON text
- * undercounts this: `0` is one character and 9 bytes. `convexValueSize` in
- * component/streams.ts is the same sum for a transaction's reads; this copy
- * is for client code, which can't import the component.
+ * undercounts this: `0` is one character and 9 bytes. `getConvexSize` in
+ * convex/values is newer than the oldest convex this package supports.
  */
 export function convexValueSize(value: unknown): number {
   if (value === undefined) return 0;
