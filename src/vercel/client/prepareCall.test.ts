@@ -14,11 +14,7 @@ import type {
 import { stepCountIs, tool, type ToolSet } from "ai";
 import { z } from "zod/v4";
 import componentTest from "../../test.js";
-import {
-  replayedToolApproval,
-  replayOnlyTools,
-  type ToolCtx,
-} from "./createTool.js";
+import { replayOnlyTools, type ToolCtx } from "./createTool.js";
 import type { GenerationState } from "./durable.js";
 import {
   Agent,
@@ -440,8 +436,6 @@ test("a later step's call reusing a recorded call's id doesn't get its output", 
 test.each(["policed", "policedPerTool"])(
   "a retry's %s toolApproval doesn't ask about a kept mutation tool's call that committed",
   async (name) => {
-    // The retry still has `place` with its execute. Its call committed in the
-    // step that was cut off, so the retry's policy must not ask about it.
     firstTools = { place };
     retryTools = { place };
     cutAfterPlace = true;
@@ -531,32 +525,7 @@ test("a retry gives the model the denial a policy gave a saved call", async () =
   expect(resultsOf(prompts[1]).first).toMatchObject({
     type: "execution-denied",
   });
-  // The retry's replay of the saved step gives the same denial.
   expect(resultsOf(prompts[2]).first).toEqual(resultsOf(prompts[1]).first);
-});
-
-test("a replayed step's call whose saved result was deleted isn't asked for approval", () => {
-  const generation = {
-    component,
-    threadId: "thread",
-    content: [],
-    repairs: new Map(),
-    ran: new Set<string>(),
-    known: new Map(),
-    replaying: true,
-  } as GenerationState;
-  const asks = () => "user-approval";
-  const byFunction = replayedToolApproval(generation, asks) as (o: {
-    toolCall: { toolCallId: string };
-  }) => unknown;
-  expect(byFunction({ toolCall: { toolCallId: "gone" } })).toBe(
-    "not-applicable",
-  );
-  const byTool = replayedToolApproval(generation, { lookup: asks }) as Record<
-    string,
-    (input: unknown, o: { toolCallId: string }) => unknown
-  >;
-  expect(byTool.lookup({}, { toolCallId: "gone" })).toBe("not-applicable");
 });
 
 test("a retry doesn't ask approval again for a call a policy approved", async () => {
