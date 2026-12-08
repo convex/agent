@@ -57,6 +57,8 @@ import {
 import {
   inlineBudget,
   type InlineBudget,
+  keepInline,
+  stepInlineBudget,
   materializeCanonicalToolResultContentFiles,
   materializeInlineFile,
   storeBytes,
@@ -66,6 +68,7 @@ import {
   emptyValue,
   isStorableOutput,
   storedChunkMetadata,
+  storedEncoding,
   storedText,
   storedValueUrl,
   toolValueJson,
@@ -142,12 +145,14 @@ async function serializeMessageParts(
   component: AgentComponent,
   message: ModelMessage | Message,
   split = false,
+  step?: { bytes: number },
 ) {
   const { content, fileIds, partFileIds } = await serializeContentParts(
     ctx,
     component,
     message.content,
     split && splitsResults(message),
+    step,
   );
   return {
     partFileIds,
@@ -218,13 +223,9 @@ export async function storeLargeToolOutput(
     );
     return { url: file.url, fileId: file.fileId };
   };
-  // Decided and counted in one synchronous step, so results serialized
-  // concurrently by `serializeContentParts` each see what the others kept.
   const keepsInline = (value: unknown) => {
     const size = convexValueSize(value);
-    if (size > MAX_INLINE_TOOL_OUTPUT || size > budget.bytes) return false;
-    budget.bytes -= size;
-    return true;
+    return size <= MAX_INLINE_TOOL_OUTPUT && keepInline(budget, size);
   };
   if (output.type === "content" && Array.isArray(output.value)) {
     const fileRefs: { url: string; fileId: string }[] = [];
@@ -260,11 +261,12 @@ export async function storeLargeToolOutput(
     return { output, fileRefs: [] };
   }
   const isText = output.type === "text" || output.type === "error-text";
-  const ref = await store(
-    storedText(output),
-    isText ? "text/plain" : "application/json",
-  );
-  return { output: withStoredValue(output, ref.url), fileRefs: [ref] };
+  const { text, encoding } = storedText(output);
+  const ref = await store(text, isText ? "text/plain" : "application/json");
+  return {
+    output: withStoredValue(output, ref.url, encoding),
+    fileRefs: [ref],
+  };
 }
 
 /**
@@ -363,6 +365,7 @@ export async function storeLargeStreamOutputs<T>(
           metadata,
           output.type,
           moved.fileRefs[0].url,
+          storedEncoding(moved.output),
         ),
       };
     }),
@@ -637,6 +640,9 @@ async function serializeStepMessages<TOOLS extends ToolSet>(
     toolDetails,
   );
 
+  // One for the step: `saveStep` writes all of these messages in one
+  // mutation.
+  const stepBudget = stepInlineBudget();
   const messages = await Promise.all(
     toSerialize.map(async (msg) => {
       const { message, fileIds, partFileIds } = await serializeMessageParts(
@@ -644,6 +650,7 @@ async function serializeStepMessages<TOOLS extends ToolSet>(
         component,
         msg,
         true,
+        stepBudget,
       );
       const saved: MessageWithMetadata = parse(vMessageWithMetadata, {
         message,
@@ -663,7 +670,7 @@ async function serializeStepMessages<TOOLS extends ToolSet>(
  * to the 1 MiB one row can store. Parts that are not results stay together in
  * a message of their own. Each message owns the files its own parts stored,
  * which `partFileIds` lists per part, and the first message keeps the step's
- * `sources`.
+ * `sources` and its `text`, which would otherwise be written once per result.
  */
 function oneResultPerMessage(
   saved: MessageWithMetadata,
@@ -674,13 +681,14 @@ function oneResultPerMessage(
   const parts = message.content.map((part, i) => ({ part, i }));
   const results = parts.filter(({ part }) => part.type === "tool-result");
   const others = parts.filter(({ part }) => part.type !== "tool-result");
-  const { fileIds: _, sources, ...rest } = saved;
+  const { fileIds: _, sources, text, ...rest } = saved;
   return [...(others.length ? [others] : []), ...results.map((r) => [r])].map(
     (group, first) => {
       const fileIds = group.flatMap(({ i }) => partFileIds[i] ?? []);
       return {
         ...rest,
         ...(first === 0 && sources ? { sources } : {}),
+        ...(first === 0 && text !== undefined ? { text } : {}),
         message: { ...message, content: group.map(({ part }) => part) },
         ...(fileIds.length ? { fileIds } : {}),
       } as MessageWithMetadata;
@@ -950,6 +958,8 @@ async function serializeContentParts(
   content: Content | Message["content"],
   /** `oneResultPerMessage` saves each tool result as a message of its own. */
   resultsSplit = false,
+  /** The inline budget `serializeStepMessages` shares between a step's messages. */
+  step?: { bytes: number },
 ): Promise<{
   content: SerializedContent;
   fileIds?: string[];
@@ -961,7 +971,7 @@ async function serializeContentParts(
   }
   // What the message's one document keeps inline of its files and its tool
   // results' values together.
-  const budget = inlineBudget();
+  const budget = inlineBudget(step);
   const partFileIds: string[][] = [];
   const serialized = await Promise.all(
     content.map(async (part, index) => {
@@ -1060,7 +1070,7 @@ async function serializeContentParts(
           // An assistant message keeps every result of the tools its provider
           // ran, and a tool message passed to `saveMessages` keeps all of
           // its results, so they share the message's budget.
-          const resultBudget = resultsSplit ? inlineBudget() : budget;
+          const resultBudget = resultsSplit ? inlineBudget(step) : budget;
           const materialized = await materializeCanonicalToolResultContentFiles(
             ctx,
             component,

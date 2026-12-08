@@ -8,12 +8,49 @@ export type MaterializedFileRef = { url: string; fileId: string };
  * What a document still keeps inline of its files' data and its tool results'
  * values, which `storeLargeToolOutput` in mapping.ts counts.
  */
-export type InlineBudget = { bytes: number };
+export type InlineBudget = {
+  bytes: number;
+  /**
+   * What the step's one save still keeps inline across all its documents.
+   * `serializeStepMessages` in mapping.ts shares one between a step's
+   * messages.
+   */
+  step?: { bytes: number };
+};
 /**
  * A document's files and tool result values keep at most this inline in all,
  * so with the rest of it the document stays well under Convex's 1 MiB.
  */
-export const inlineBudget = (): InlineBudget => ({ bytes: 512 * 1024 });
+export const inlineBudget = (step?: { bytes: number }): InlineBudget => ({
+  bytes: 512 * 1024,
+  ...(step ? { step } : {}),
+});
+
+/**
+ * A step saves all its messages in one mutation, `generations.saveStep` or
+ * `messages.addMessages`, and Convex lets one mutation write 16 MiB (the
+ * figure convex-test's DEFAULT_TRANSACTION_LIMITS enforces as
+ * `bytesWritten`). Each tool result is a document of its own with a budget
+ * of its own, so 70 results of 250 KiB would each stay inline and together
+ * pass that. A step's messages keep at most this inline in all, a quarter of
+ * the limit, and the results past it go to file storage.
+ */
+export const stepInlineBudget = () => ({ bytes: 4 * 1024 * 1024 });
+
+/**
+ * Whether a value of `size` bytes stays inline in its document: it does when
+ * it fits what the document's budget and its step's budget have left, and it
+ * is then counted against both. It checks and counts in one synchronous
+ * step, so parts serialized concurrently each see what the others kept.
+ */
+export function keepInline(budget: InlineBudget, size: number): boolean {
+  if (size > budget.bytes || (budget.step && size > budget.step.bytes)) {
+    return false;
+  }
+  budget.bytes -= size;
+  if (budget.step) budget.step.bytes -= size;
+  return true;
+}
 
 /**
  * Replaces oversized inline files in persisted UI chunks with storage URLs.
@@ -129,8 +166,7 @@ export function bytesToStore(
   const bytes = decodeInlineFileData(data);
   if (!bytes) return undefined;
   const size = typeof data === "string" ? data.length : bytes.byteLength;
-  if (bytes.byteLength <= MAX_FILE_SIZE && size <= budget.bytes) {
-    budget.bytes -= size;
+  if (bytes.byteLength <= MAX_FILE_SIZE && keepInline(budget, size)) {
     return undefined;
   }
   return bytes;

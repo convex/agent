@@ -1,3 +1,4 @@
+import { convexToJson, jsonToConvex, type Value } from "convex/values";
 import { NAMESPACE } from "./toolJson.js";
 
 type Options = Record<string, Record<string, unknown>>;
@@ -12,6 +13,11 @@ type Output = Record<string, unknown> & { type: string };
  * URL in its `providerMetadata`, as `storedChunkMetadata` writes it. An output
  * of type `content` has no options of its own, so each long text part in it
  * is stored the same way, with the reference in that part's providerOptions.
+ *
+ * The file holds the value's JSON text. A value with bytes, an int64, NaN or
+ * an infinity has no plain JSON form, so `storedText` writes that one in
+ * Convex's JSON encoding (`convexToJson`) and the reference says so with
+ * `storedEncoding: "convex"`. A reference without it names a plain JSON file.
  */
 export type StoredValueType = "text" | "error-text" | "json" | "error-json";
 
@@ -55,11 +61,57 @@ export function toolValueJson(value: unknown): string {
   );
 }
 
-/** The text of an output's value that goes to file storage. */
-export function storedText(output: Output & { type: StoredValueType }) {
-  return output.type === "text" || output.type === "error-text"
-    ? String(output.value)
-    : toolValueJson(output.value);
+/** How a stored file's text encodes its value, when it isn't plain JSON. */
+export type StoredEncoding = "convex";
+
+/**
+ * Whether a value holds something plain JSON text changes: an ArrayBuffer
+ * becomes `{}`, NaN and the infinities become null, -0 becomes 0, and a
+ * bigint has no JSON form at all.
+ */
+function holdsConvexOnlyValue(value: unknown): boolean {
+  if (typeof value === "bigint" || value instanceof ArrayBuffer) return true;
+  if (typeof value === "number") {
+    return !Number.isFinite(value) || Object.is(value, -0);
+  }
+  if (typeof value !== "object" || value === null) return false;
+  const items = Array.isArray(value) ? value : Object.values(value);
+  return items.some(holdsConvexOnlyValue);
+}
+
+/**
+ * The text of an output's value that goes to file storage, and its encoding
+ * when that isn't plain JSON. `convexToJson` throws on a value Convex can't
+ * hold, such as one with a field named "$ref". That value is written as
+ * plain JSON, as `encodeToolJsonFields` in toolJson.ts saves it inline.
+ */
+export function storedText(output: Output & { type: StoredValueType }): {
+  text: string;
+  encoding?: StoredEncoding;
+} {
+  if (output.type === "text" || output.type === "error-text") {
+    return { text: String(output.value) };
+  }
+  if (holdsConvexOnlyValue(output.value)) {
+    try {
+      return {
+        text: JSON.stringify(convexToJson(output.value as Value)),
+        encoding: "convex",
+      };
+    } catch {
+      // Falls through to plain JSON.
+    }
+  }
+  return { text: toolValueJson(output.value) };
+}
+
+/** The encoding of an output's stored value, if `storedText` gave it one. */
+export function storedEncoding(output: unknown): StoredEncoding | undefined {
+  const options = (output as { providerOptions?: Options } | null | undefined)
+    ?.providerOptions;
+  return options?.[NAMESPACE]?.storedEncoding === "convex"
+    ? "convex"
+    : undefined;
 }
 
 /** The URL of an output's stored value, if its value is in file storage. */
@@ -74,6 +126,7 @@ export function storedValueUrl(output: unknown): string | undefined {
 export function withStoredValue<T extends Output & { type: StoredValueType }>(
   output: T,
   url: string,
+  encoding?: StoredEncoding,
 ): T {
   const options = (output.providerOptions ?? {}) as Options;
   return {
@@ -81,7 +134,11 @@ export function withStoredValue<T extends Output & { type: StoredValueType }>(
     value: emptyValue(output.type),
     providerOptions: {
       ...options,
-      [NAMESPACE]: { ...options[NAMESPACE], storedValue: url },
+      [NAMESPACE]: {
+        ...options[NAMESPACE],
+        storedValue: url,
+        ...(encoding ? { storedEncoding: encoding } : {}),
+      },
     },
   };
 }
@@ -91,7 +148,7 @@ export function withLoadedValue<T extends Output>(output: T, text: string): T {
   const { providerOptions, ...bare } = output;
   const { [NAMESPACE]: ours = {}, ...rest } = (providerOptions ??
     {}) as Options;
-  const { storedValue: _, ...kept } = ours;
+  const { storedValue: _, storedEncoding: encoding, ...kept } = ours;
   const options = {
     ...rest,
     ...(Object.keys(kept).length ? { [NAMESPACE]: kept } : {}),
@@ -99,7 +156,11 @@ export function withLoadedValue<T extends Output>(output: T, text: string): T {
   const isText = output.type === "text" || output.type === "error-text";
   return {
     ...bare,
-    value: isText ? text : JSON.parse(text),
+    value: isText
+      ? text
+      : encoding === "convex"
+        ? jsonToConvex(JSON.parse(text))
+        : JSON.parse(text),
     ...(Object.keys(options).length ? { providerOptions: options } : {}),
   } as unknown as T;
 }
@@ -113,6 +174,7 @@ export function storedChunkMetadata(
   metadata: Options | undefined,
   type: StoredValueType,
   url: string,
+  encoding?: StoredEncoding,
 ): Options {
   return {
     ...metadata,
@@ -120,6 +182,7 @@ export function storedChunkMetadata(
       ...metadata?.[NAMESPACE],
       storedValue: url,
       storedType: type,
+      ...(encoding ? { storedEncoding: encoding } : {}),
     },
   };
 }
@@ -140,7 +203,12 @@ export function storedChunkOutput(metadata: Options | undefined):
   if (typeof url !== "string" || !STORED_TYPES.includes(type as string)) {
     return undefined;
   }
-  const { storedValue: _, storedType: __, ...kept } = ours!;
+  const {
+    storedValue: _,
+    storedType: __,
+    storedEncoding: encoding,
+    ...kept
+  } = ours!;
   const { [NAMESPACE]: ___, ...rest } = metadata!;
   const left = {
     ...rest,
@@ -150,6 +218,7 @@ export function storedChunkOutput(metadata: Options | undefined):
     output: withStoredValue(
       { type: type as StoredValueType, value: null },
       url,
+      encoding === "convex" ? "convex" : undefined,
     ),
     metadata: Object.keys(left).length ? left : undefined,
   };

@@ -130,6 +130,73 @@ describe("a tool result too large for a document", () => {
     });
   });
 
+  test("holding bytes, an int64, NaN and an infinity loads back unchanged", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      fetchFromStorage(ctx);
+      const output = {
+        type: "json",
+        value: {
+          rows: big(),
+          bytes: new Uint8Array([1, 2, 3]).buffer,
+          count: 2n ** 60n,
+          ratio: NaN,
+          limit: Infinity,
+        },
+      };
+      const stored = await storeLargeToolOutput(ctx, components.agent, output);
+      expect(storedValueUrl(stored.output)).toBeDefined();
+      const [loaded] = await loadStoredToolOutputs([
+        doc({
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "c",
+              toolName: "t",
+              output: stored.output as never,
+            },
+          ],
+        }),
+      ]);
+      const value = (outputsOf([loaded])[0] as typeof output).value;
+      expect({
+        ...value,
+        rows: value.rows.length,
+        bytes: [...new Uint8Array(value.bytes)],
+      }).toEqual({
+        rows: 300_000,
+        bytes: [1, 2, 3],
+        count: 2n ** 60n,
+        ratio: NaN,
+        limit: Infinity,
+      });
+    });
+  });
+
+  test("with a field name Convex refuses is stored as plain JSON", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      fetchFromStorage(ctx);
+      const output = { type: "json", value: { $ref: "#/a", rows: big() } };
+      const stored = await storeLargeToolOutput(ctx, components.agent, output);
+      const [loaded] = await loadStoredToolOutputs([
+        doc({
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "c",
+              toolName: "t",
+              output: stored.output as never,
+            },
+          ],
+        }),
+      ]);
+      expect(outputsOf([loaded])).toEqual([output]);
+    });
+  });
+
   test("is read back by fetchContextMessages in an action", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
@@ -343,6 +410,46 @@ describe("a step's tool message with several results", () => {
         { calls: ["c"], files: 0, sources: 0 },
         { calls: ["d"], files: 0, sources: 0 },
       ]);
+    });
+  });
+
+  test("keeps what one save mutation can write inline across the step's messages, and stores the rest", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      // Each of the 70 results is under MAX_INLINE_TOOL_OUTPUT and gets a
+      // message of its own, so nothing but the step's budget keeps the one
+      // `saveStep` call under the 16 MiB a mutation can write.
+      const messages: ModelMessage[] = [
+        {
+          role: "tool",
+          content: Array.from({ length: 70 }, (_, i) => ({
+            type: "tool-result" as const,
+            toolCallId: `c${i}`,
+            toolName: "t",
+            output: { type: "text" as const, value: big(250_000) },
+          })),
+        },
+      ];
+      const saved = await serializeResponseMessages(
+        ctx,
+        components.agent,
+        { ...step(messages), text: "Looking." } as StepResult<ToolSet>,
+        undefined,
+        messages,
+      );
+      expect({
+        messages: saved.messages.length,
+        inlineUnder4MiB:
+          convexValueSize(saved.messages.map((m) => m.message)) <
+          4 * 1024 * 1024 + 70 * 1024,
+        stored: saved.messages.filter((m) => m.fileIds?.length).length,
+        withText: saved.messages.filter((m) => m.text !== undefined).length,
+      }).toEqual({
+        messages: 70,
+        inlineUnder4MiB: true,
+        stored: 54,
+        withText: 1,
+      });
     });
   });
 });

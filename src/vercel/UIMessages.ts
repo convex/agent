@@ -44,6 +44,7 @@ import type {
 import {
   isStorableOutput,
   storedChunkMetadata,
+  storedEncoding,
   storedValueUrl,
 } from "../streaming/storedToolValue.js";
 import { omit, pick } from "convex-helpers";
@@ -729,6 +730,7 @@ function createAssistantUIMessage<
                   savedMetadata,
                   typedPart.output.type,
                   storedUrl,
+                  storedEncoding(typedPart.output),
                 ) as ProviderOptions)
               : savedMetadata;
           if (call) {
