@@ -645,6 +645,36 @@ export async function startTurnGeneration<
           streamId: undefined,
           resume: undefined,
         };
+  // `generations.begin` opened the generation in saveInputMessages, so a
+  // failure from here on reports to it as a model's failure does. A finished
+  // generation (`resume.done`) has nothing open to fail.
+  const failGeneration = async (error: unknown): Promise<never> => {
+    if (resume && !resume.done) {
+      await ctx.runMutation(component.messages.finalizeGeneration, {
+        threadId: threadId!,
+        order: resume.order,
+        generationId: resume.generationId,
+        generation: resume.generation,
+        result: { status: "failed", error: errorToString(error) },
+        onSaveMessages,
+        failure: failureOf(error),
+      });
+    }
+    throw error;
+  };
+  if (resume) {
+    // The rows of each saved step, and of a finished reply a repeated call
+    // returns, with the tool results `storeLargeToolOutput` in mapping.ts
+    // moved to file storage read back into them. A file that can't be read
+    // fails the generation here, where it would otherwise stay open with no
+    // attempt running.
+    resume.replay = await Promise.all(
+      resume.replay.map(async ({ step, messages }) => ({
+        step,
+        messages: await loadStoredToolOutputs(messages),
+      })),
+    ).catch(failGeneration);
+  }
   // The generation holding a turn's handle replays what an earlier attempt of
   // it did, and records what its mutation tools commit.
   let plan: ReturnType<typeof replayPlan> | undefined;
@@ -661,9 +691,10 @@ export async function startTurnGeneration<
   const savedSteps = resumesFromMessages
     ? reemitted(resume!.replay)
     : undefined;
-  // Each saved step's rows, with the tool results `storeLargeToolOutput` in
-  // mapping.ts moved to file storage read back into them.
-  let savedRows: MessageDoc[][] = [];
+  // Each of those saved steps' rows.
+  const savedRows: MessageDoc[][] = resumesFromMessages
+    ? resume!.replay.map(({ messages }) => messages)
+    : [];
   const replay = resumesFromMessages ? [] : (resume?.replay ?? []);
   if (resume) {
     generationId = resume.generationId;
@@ -682,34 +713,10 @@ export async function startTurnGeneration<
     // a decided approval last instead, the AI SDK would run the approved call
     // again.
     if (!resume.done) {
-      fetched = await Promise.all([
-        contextFor(resume.promptMessageId, savedSteps ?? reemitted(replay)),
-        Promise.all(
-          resumesFromMessages
-            ? resume.replay.map(({ messages }) =>
-                loadStoredToolOutputs(messages),
-              )
-            : [],
-        ),
-      ])
-        .then(([context, rows]) => {
-          savedRows = rows;
-          return context;
-        })
-        .catch(async (error: unknown) => {
-          // Its begin opened the generation, so it reports this failure as it
-          // does a model's.
-          await ctx.runMutation(component.messages.finalizeGeneration, {
-            threadId: threadId!,
-            order: resume.order,
-            generationId,
-            generation: resume.generation,
-            result: { status: "failed", error: errorToString(error) },
-            onSaveMessages,
-            failure: failureOf(error),
-          });
-          throw error;
-        });
+      fetched = await contextFor(
+        resume.promptMessageId,
+        savedSteps ?? reemitted(replay),
+      ).catch(failGeneration);
     }
   }
   fetched ??= await contextFor(args.promptMessageId).catch(

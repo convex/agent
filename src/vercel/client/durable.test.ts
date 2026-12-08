@@ -3938,3 +3938,61 @@ test("on a retry, stopWhen gets a saved step's tool result whole, though its val
     last: ["assistant", "success", "Done."],
   });
 });
+
+test("a retry that can't read a saved step's stored tool result fails the generation its begin opened", async () => {
+  const args = {
+    tools: {
+      ...tools,
+      manual: createTool({
+        inputSchema: z.object({}),
+        execute: async () => "x".repeat(MAX_INLINE_TOOL_OUTPUT + 1),
+      }),
+    },
+  };
+  const finalized: unknown[] = [];
+  let thrown: unknown;
+  job.push(
+    (ctx, ids) =>
+      diesAfter("none", args).run(
+        ctx,
+        ids,
+        scripted(
+          toolStep([{ id: "m1", tool: "manual" }]),
+          new Error("socket hang up"),
+        ),
+      ),
+    async (ctx, ids) => {
+      // The mutations the retry runs after its begin: finalizeGeneration in
+      // component/messages.ts is the one that takes a `generation`.
+      const runMutation = ctx.runMutation.bind(ctx);
+      ctx.runMutation = (async (fn: never, a: Record<string, unknown>) => {
+        if (a.generation !== undefined && a.result !== undefined) {
+          finalized.push(a.result);
+        }
+        return runMutation(fn, a as never);
+      }) as typeof ctx.runMutation;
+      await diesAfter("none", args)
+        .run(ctx, ids, scripted("unused"))
+        .catch((error: unknown) => {
+          thrown = error;
+        });
+    },
+  );
+  const s = await sent(custom);
+  await s.drain();
+  // loadStoredToolOutputs in mapping.ts downloads the stored value from its
+  // URL, and file storage answers the retry's read with an error.
+  const fetched = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async () => new Response(null, { status: 503 }));
+  try {
+    await s.retry();
+    await s.drain();
+  } finally {
+    fetched.mockRestore();
+  }
+  expect({ thrown: String(thrown), finalized }).toMatchObject({
+    thrown: expect.stringContaining("A stored tool result could not be read"),
+    finalized: [{ status: "failed" }],
+  });
+});
