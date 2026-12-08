@@ -182,8 +182,8 @@ export type GenerationState = {
    */
   replaying?: boolean;
   /**
-   * The replayed step's calls that its saved rows asked approval for. They
-   * haven't run: the replay asks for their approval again.
+   * The replayed step's calls that its saved rows asked approval for and left
+   * unanswered. They haven't run: the replay asks for their approval again.
    */
   asked?: Set<string>;
 };
@@ -454,14 +454,24 @@ export function replayPlan(resume: Resume) {
     steps.push(stepOf(messages));
     const modelMessages = docsToModelMessages(messages);
     known.push(outputsOf(modelMessages));
+    // A request with a response in the step's own rows was decided when the
+    // step ran, by a policy that approved or denied it: that call isn't
+    // waiting. A user's decision is saved after the step, in other rows.
+    const parts = modelMessages.flatMap((message) =>
+      typeof message.content === "string" ? [] : [...message.content],
+    );
+    const answered = new Set(
+      parts.flatMap((part) =>
+        part.type === "tool-approval-response" ? [part.approvalId] : [],
+      ),
+    );
     asked.push(
       new Set(
-        modelMessages.flatMap((message) =>
-          typeof message.content === "string"
-            ? []
-            : message.content.flatMap((part) =>
-                part.type === "tool-approval-request" ? [part.toolCallId] : [],
-              ),
+        parts.flatMap((part) =>
+          part.type === "tool-approval-request" &&
+          !answered.has(part.approvalId)
+            ? [part.toolCallId]
+            : [],
         ),
       ),
     );

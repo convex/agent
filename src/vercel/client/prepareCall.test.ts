@@ -163,6 +163,13 @@ const { createTest } = app.defineModules({
       }),
       toolApproval: () => ({ type: "denied", reason: "Not allowed" }),
     }),
+    // Their policy approves every call, then asks once the job retries.
+    approving: researcher.generateAction({
+      prepareCall: () => ({
+        tools: ++prepared === 1 ? firstTools : retryTools,
+      }),
+      toolApproval: () => (prepared > 1 ? "user-approval" : "approved"),
+    }),
     place: app.internalMutation({
       args: { item: v.string() },
       handler: async (ctx, order) => {
@@ -550,4 +557,24 @@ test("a replayed step's call whose saved result was deleted isn't asked for appr
     (input: unknown, o: { toolCallId: string }) => unknown
   >;
   expect(byTool.lookup({}, { toolCallId: "gone" })).toBe("not-applicable");
+});
+
+test("a retry doesn't ask approval again for a call a policy approved", async () => {
+  retryTools = { lookup };
+  steps = [
+    callLookup("first"),
+    new Error("socket hang up"),
+    [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "Done." },
+      { type: "text-end", id: "t" },
+      finish("stop"),
+    ],
+  ];
+  expect(await answer("approving")).toMatchObject({
+    status: "success",
+    text: "Done.",
+  });
+  expect(lookups).toBe(1);
 });
