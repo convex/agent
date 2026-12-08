@@ -1427,7 +1427,8 @@ export async function endOrphanedReply(
     reply.streamId && (await ctx.db.get("streamingMessages", reply.streamId));
   const turn = await turnOfRow(ctx, reply);
   const hook = reply.turnId
-    ? (turn?.outcome?.onSaveMessages ?? turn?.onSaveMessages)
+    ? ((turn?.status === "ended" ? turn.outcome.onSaveMessages : undefined) ??
+      turn?.onSaveMessages)
     : stream?.onSaveMessages;
   if (!reply.streamId) {
     // A turn's generateText reply has no stream to recover.

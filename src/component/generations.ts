@@ -77,6 +77,25 @@ const RETRY_DELAYS_MS = [2_000, 10_000];
 
 type Args = ObjectType<typeof addMessagesArgs>;
 type Turn = Doc<"turns">;
+type Outcome = Extract<Turn, { status: "ended" }>["outcome"];
+
+/** A turn's fields without its status and the fields only that status has. */
+function everyStatusFields(turn: Turn) {
+  const {
+    _id,
+    _creationTime,
+    status: _status,
+    outcome: _outcome,
+    requestMessageId: _requestMessageId,
+    continuation: _continuation,
+    ...fields
+  } = turn as Turn & {
+    outcome?: unknown;
+    requestMessageId?: unknown;
+    continuation?: unknown;
+  };
+  return fields;
+}
 
 /** What the turn answers: its continuation's anchor, else its prompt. */
 const promptOf = (turn: Pick<Turn, "promptMessageId" | "anchorMessageId">) =>
@@ -249,7 +268,7 @@ async function endRow(
 async function endTurn(
   ctx: MutationCtx,
   turn: Turn,
-  kind: NonNullable<Turn["outcome"]>["kind"],
+  kind: Outcome["kind"],
   reason: string,
   how: { stop?: boolean; hook?: string; running?: boolean } = {},
 ) {
@@ -271,7 +290,7 @@ async function endTurn(
 export async function markEnded(
   ctx: MutationCtx,
   turn: Turn,
-  kind: NonNullable<Turn["outcome"]>["kind"],
+  kind: Outcome["kind"],
   reason: string,
   onSaveMessages?: string,
 ) {
@@ -279,6 +298,8 @@ export async function markEnded(
   await ctx.db.patch("turns", turn._id, {
     status: "ended",
     outcome: { kind, reason, onSaveMessages: hook },
+    requestMessageId: undefined,
+    continuation: undefined,
   });
   if (turn.status === "ended" || !hook) return;
   await ctx.scheduler.runAfter(
@@ -407,12 +428,7 @@ async function runAgain(ctx: MutationCtx, turn: Turn, delayMs = 0) {
       await writeMessage(ctx, row, { generationId: undefined });
     }
   }
-  await nextAttempt(
-    ctx,
-    turn,
-    { status: "live", outcome: undefined, retries: turn.retries + 1 },
-    delayMs,
-  );
+  await nextAttempt(ctx, turn, { retries: turn.retries + 1 }, delayMs);
 }
 
 async function endReturned(
@@ -472,10 +488,10 @@ export async function writeTurnRow(
  */
 async function writerEnded(
   ctx: MutationCtx,
-  turn: Turn,
+  turn: Extract<Turn, { status: "ended" }>,
   save?: { args: Args; row: Doc<"messages"> },
 ): Promise<Saved> {
-  const { reason, onSaveMessages } = turn.outcome!;
+  const { reason, onSaveMessages } = turn.outcome;
   const content = save?.args.messages.filter((m) => m.status !== "pending");
   if (save && content!.length > 0) {
     return addMessagesHandler(
@@ -855,7 +871,7 @@ export async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
   // A retry reaches only a prompt's newest turn. A continuation's prompt is
   // its anchor. The prompt's open turns ended above.
   for (const old of await turnsAt(ctx, prompt._id)) {
-    if (old.outcome?.kind === "failed") {
+    if (old.status === "ended" && old.outcome.kind === "failed") {
       await ctx.db.patch("turns", old._id, {
         outcome: { ...old.outcome, kind: "replaced" },
       });
@@ -1019,12 +1035,13 @@ export async function retry(
   // A waiting turn, or one that ended other than failed, has no job to retry.
   if (
     turn.status === "waiting" ||
-    (turn.status === "ended" && turn.outcome?.kind !== "failed")
+    (turn.status === "ended" && turn.outcome.kind !== "failed")
   ) {
     return false;
   }
   if (turn.retries >= MAX_RETRIES) {
-    await endTurn(ctx, turn, "exhausted", turn.outcome?.reason ?? CRASHED, {
+    const reason = turn.status === "ended" ? turn.outcome.reason : CRASHED;
+    await endTurn(ctx, turn, "exhausted", reason, {
       hook: args.onSaveMessages,
     });
     return false;
@@ -1033,11 +1050,26 @@ export async function retry(
   return true;
 }
 
-/** The turn's job runs again as its next attempt, which replaces its job. */
+/**
+ * The turn's job runs again as its next attempt, which replaces its job. The
+ * turn is live again: an ended turn's outcome and a waiting turn's request and
+ * continuation are removed.
+ */
 async function nextAttempt(
   ctx: MutationCtx,
   turn: Turn,
-  patch: Partial<Turn>,
+  patch: Partial<
+    Pick<
+      Turn,
+      | "action"
+      | "onSaveMessages"
+      | "anchorMessageId"
+      | "retries"
+      | "firstStep"
+      | "openStep"
+      | "nextStep"
+    >
+  >,
   delayMs = 0,
 ) {
   const attempt = turn.attempt + 1;
@@ -1048,7 +1080,18 @@ async function nextAttempt(
     attempt,
     delayMs,
   );
-  await ctx.db.patch("turns", turn._id, { ...patch, attempt, job: { id } });
+  // Replaced, not patched: a live turn's schema has no `outcome`,
+  // `requestMessageId` or `continuation`, and convex-test rejects a patch
+  // that names a field the new status doesn't have, even as undefined. Read
+  // again so the replace keeps any write this mutation already made.
+  const current = (await ctx.db.get("turns", turn._id))!;
+  await ctx.db.replace("turns", turn._id, {
+    ...everyStatusFields(current),
+    ...patch,
+    status: "live",
+    attempt,
+    job: { id },
+  });
 }
 
 /**
@@ -1100,7 +1143,7 @@ export async function endTurnsDeleted(
     if (!turn) continue;
     if (turn.status === "ended") {
       // A failed turn whose prompt is gone can't be retried.
-      if (!row && turn.outcome?.kind === "failed") {
+      if (!row && turn.outcome.kind === "failed") {
         await ctx.db.patch("turns", turnId, {
           outcome: { ...turn.outcome, kind: "deleted" },
         });
@@ -1199,7 +1242,11 @@ export async function respond(
 ): Promise<{ messageId: Id<"messages"> }> {
   const { request } = args;
   const turn = await turnOfRow(ctx, request);
-  if (args.generate && turn?.outcome?.kind === "stopped") {
+  if (
+    args.generate &&
+    turn?.status === "ended" &&
+    turn.outcome.kind === "stopped"
+  ) {
     throw new Error("The turn was stopped");
   }
   const awaited =
@@ -1259,7 +1306,9 @@ export async function respond(
   );
   const continuation = args.generate
     ? { action: args.generate, onSaveMessages: args.onSaveMessages }
-    : turn?.continuation;
+    : awaited
+      ? turn.continuation
+      : undefined;
   if (!allAnswered) {
     if (awaited && args.generate) {
       await ctx.db.patch("turns", turn._id, { continuation });
@@ -1292,13 +1341,10 @@ export async function respond(
     // The continuation's endings go to the hook of the call that named it.
     onSaveMessages: continuation.onSaveMessages,
     anchorMessageId: messageId,
-    status: "live",
     retries: 0,
     firstStep: turn.nextStep,
     openStep: turn.nextStep,
     nextStep: turn.nextStep + 1,
-    requestMessageId: undefined,
-    continuation: undefined,
   });
   return { messageId };
 }
