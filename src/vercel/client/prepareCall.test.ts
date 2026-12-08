@@ -19,7 +19,7 @@ import {
   replayOnlyTools,
   type ToolCtx,
 } from "./createTool.js";
-import type { GenerationState } from "./durable.js";
+import { replayPlan, type GenerationState, type Resume } from "./durable.js";
 import {
   Agent,
   createThread,
@@ -550,4 +550,114 @@ test("a replayed step's call whose saved result was deleted isn't asked for appr
     (input: unknown, o: { toolCallId: string }) => unknown
   >;
   expect(byTool.lookup({}, { toolCallId: "gone" })).toBe("not-applicable");
+});
+
+test("a retry whose mutation tool became a plain execute tool replays its cut-off step's recorded result", async () => {
+  // `place` committed its order as a mutation tool. The retry's `place` has a
+  // plain execute, which would place the order again if it ran.
+  let reruns = 0;
+  firstTools = { place };
+  retryTools = {
+    place: createTool({
+      inputSchema: z.object({ item: z.string() }),
+      execute: async () => {
+        reruns++;
+        return "placed again";
+      },
+    }),
+  };
+  cutAfterPlace = true;
+  steps = [
+    [
+      { type: "stream-start", warnings: [] },
+      {
+        type: "tool-call",
+        toolCallId: "order",
+        toolName: "place",
+        input: JSON.stringify({ item: "tea" }),
+      },
+      finish("tool-calls"),
+    ],
+    [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "Ordered." },
+      { type: "text-end", id: "t" },
+      finish("stop"),
+    ],
+  ];
+  expect(await answer("research")).toMatchObject({
+    status: "success",
+    text: "Ordered.",
+  });
+  expect({ orders: orders.length, reruns }).toEqual({ orders: 1, reruns: 0 });
+  expect(resultsOf(prompts[1]).order).toEqual({
+    type: "text",
+    value: "placed tea",
+  });
+});
+
+test("replayPlan's asked calls are the approval requests its step's rows leave unanswered", () => {
+  const request = (toolCallId: string) => ({
+    type: "tool-approval-request" as const,
+    approvalId: `approval-${toolCallId}`,
+    toolCallId,
+  });
+  const call = (toolCallId: string) => ({
+    type: "tool-call" as const,
+    toolCallId,
+    toolName: "lookup",
+    input: {},
+  });
+  const row = (message: unknown, stepOrder: number) =>
+    ({
+      _id: `m${stepOrder}`,
+      _creationTime: 0,
+      threadId: "thread",
+      order: 0,
+      stepOrder,
+      status: "success",
+      tool: true,
+      message,
+    }) as unknown as Resume["replay"][number]["messages"][number];
+  const { asked } = replayPlan({
+    generationId: "g",
+    generation: 1,
+    promptMessageId: "p",
+    order: 0,
+    replay: [
+      {
+        step: 0,
+        messages: [
+          row(
+            {
+              role: "assistant",
+              content: [
+                call("waiting"),
+                request("waiting"),
+                call("approved"),
+                request("approved"),
+              ],
+            },
+            1,
+          ),
+          // A policy approved this call when its step ran, so it ran.
+          row(
+            {
+              role: "tool",
+              content: [
+                {
+                  type: "tool-approval-response",
+                  approvalId: "approval-approved",
+                  approved: true,
+                },
+              ],
+            },
+            2,
+          ),
+        ],
+      },
+    ],
+  });
+  expect(asked.map((ids) => [...ids])).toEqual([["waiting"]]);
 });

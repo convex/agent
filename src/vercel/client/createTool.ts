@@ -777,19 +777,19 @@ export async function replayOnlyTools(
         if (!current || saved.has(part.toolCallId)) names.add(part.toolName);
         continue;
       }
-      // An execute tool that isn't a mutation tool records nothing.
-      if (current?.execute && !(MUTATION in current)) continue;
       const output = await recordedOutput(
         ctx,
         generation,
         part.toolCallId,
         openStep,
       );
-      // A kept mutation tool's record is loaded too, for `alreadyRan`: the
-      // call committed, so no approval is asked, and its own execute replays
-      // the record through `generations.runMutation`.
+      // A record is loaded whatever the tool is now, for `alreadyRan`: the
+      // call committed, so no approval is asked. A kept mutation tool's own
+      // execute replays the record through `generations.runMutation`. A tool
+      // that was a mutation tool and now has a plain execute would run the
+      // effect again, so its call goes to the replay-only tool.
       if (output) recorded.set(part.toolCallId, output);
-      if (current?.execute) continue;
+      if (current?.execute && (!output || MUTATION in current)) continue;
       if (!current || output) {
         names.add(part.toolName);
         open.add(part.toolName);
@@ -804,16 +804,21 @@ export async function replayOnlyTools(
       name,
       tool({
         inputSchema: jsonSchema({}),
-        execute: async (_input: unknown, { toolCallId }) => {
+        execute: async (input: unknown, options) => {
+          const { toolCallId } = options;
           generation.ran.add(toolCallId);
           const known =
             replayed(generation, toolCallId) ??
             recordedAt(generation, toolCallId) ??
             (await recordedOutput(ctx, generation, toolCallId));
-          if (!known) {
+          if (known) return known.output;
+          // The open step's other calls to a tool that still has an execute
+          // never ran: they run now.
+          const current = Object.hasOwn(tools, name) ? tools[name] : undefined;
+          if (!current?.execute || generation.replaying) {
             throw new Error(`The tool ${name} is no longer available`);
           }
-          return known.output;
+          return current.execute(input, options);
         },
         // A removed tool's formatting is gone and a cut-off step saved none.
         toModelOutput: (options) =>
