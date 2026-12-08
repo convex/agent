@@ -92,15 +92,16 @@ npx convex data turns --component agent --limit 1
 
 ## Behavior that changed
 
-- A tool result over 256 KiB of JSON is kept in file storage. In the saved tool
-  message the result's `value` is empty and
-  `providerOptions.convexAgent.storedValue` holds the file's URL. The model
-  still receives the full result. UI code that reads a tool result's value from
-  a message sees the empty value for these results.
-- A step's tool results are saved as one tool message each, unless one of them
-  is kept in file storage. beta.0 saved a step's results together in one tool
-  message.
-- While a reply streams, a tool result over 256 KiB arrives with no value.
+- A tool result saved from an action keeps its value in file storage when the
+  value is over 256 KiB: a text or JSON result's whole value, and each long
+  text part of a `content` result. The saved output has an empty value and the
+  file's URL in `providerOptions.convexAgent.storedValue`. The model still
+  receives the full value. A result saved from a mutation stays inline.
+- UI code that reads a tool part's `output` sees the empty value for these
+  results, while the reply streams and after it is saved. The file's URL is in
+  the part's `resultProviderMetadata.convexAgent.storedValue`.
+- Each tool result in a step is saved as a tool message of its own. beta.0
+  saved a step's results together in one tool message.
 
 ---
 
