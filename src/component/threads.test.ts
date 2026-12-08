@@ -480,6 +480,7 @@ describe("threads", () => {
         action: "generate",
         retries: 0,
         status: "ended",
+        outcome: { kind: "answered", reason: "Answered" },
         attempt: 1,
         job: {},
         generations: 0,
