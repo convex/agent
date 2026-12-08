@@ -738,6 +738,54 @@ describe("a stream of large tool results", () => {
     });
   });
 
+  test("runs a part a delta's size split left for the next delta through storage once", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      fetchFromStorage(ctx);
+      const threadId = await createThread(ctx, components.agent, {});
+      const streamer = new DeltaStreamer(components.agent, ctx, options, {
+        ...metadata,
+        threadId,
+        format: "UIMessageChunk",
+      });
+      const result = (toolCallId: string, size: number) => ({
+        type: "tool-output-available",
+        toolCallId,
+        output: big(size),
+        providerExecuted: true,
+      });
+      // "a" and "b" are each just under MAX_INLINE_TOOL_OUTPUT, counting a
+      // string's two extra bytes, so they stay inline and leave the step's
+      // assistant message one byte of its 512 KiB. "c" goes to file storage.
+      // The first delta has room for "a" only, so "b" and "c" wait for the
+      // second.
+      await streamer.addParts([
+        { type: "start" },
+        { type: "start-step" },
+        result("a", 262_142),
+        result("b", 262_141),
+        result("c", 300_000),
+      ] as never[]);
+      await streamer.finish();
+      const chunks = (await deltasOf(ctx, threadId, streamer.streamId!)).filter(
+        (chunk) => chunk.type === "tool-output-available",
+      ) as {
+        output: string;
+        providerMetadata?: { convexAgent: { storedValue: string } };
+      }[];
+      const stored = chunks[2].providerMetadata!.convexAgent.storedValue;
+      expect({
+        inline: chunks.map((chunk) => chunk.output.length),
+        stored: chunks.map((chunk) => chunk.providerMetadata !== undefined),
+        file: (await (await fetch(stored)).text()).length,
+      }).toEqual({
+        inline: [262_142, 262_141, 0],
+        stored: [false, false, true],
+        file: 300_000,
+      });
+    });
+  });
+
   test("recovers one tool message per result, as a step's own save makes them", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
