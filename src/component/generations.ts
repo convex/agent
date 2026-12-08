@@ -1,4 +1,11 @@
-import { v, type Infer, type ObjectType } from "convex/values";
+import {
+  convexToJson,
+  jsonToConvex,
+  v,
+  type Infer,
+  type ObjectType,
+  type Value,
+} from "convex/values";
 import type { FunctionHandle } from "convex/server";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
@@ -770,7 +777,10 @@ async function recordOutput(
     message: { role: "tool", content: [] },
     turnId: at.turnId,
     step: at.step,
-    toolOutput: { key: outputKey(at.turnId, toolCallId), output },
+    toolOutput: {
+      key: outputKey(at.turnId, toolCallId),
+      output: JSON.stringify(convexToJson(output as Value)),
+    },
   });
 }
 
@@ -1535,7 +1545,7 @@ export const runMutation = mutation({
     if (row.stepRecord?.ran?.includes(args.toolCallId)) {
       const recorded = await recordedOutput(ctx, at.turnId, args.toolCallId);
       if (!recorded) throw new Error(REFUSED);
-      return recorded.toolOutput!.output;
+      return jsonToConvex(JSON.parse(recorded.toolOutput!.output));
     }
     const output = await ctx.runMutation(
       args.mutation as FunctionHandle<"mutation">,

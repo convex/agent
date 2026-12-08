@@ -200,7 +200,9 @@ export const schema = defineSchema({
     // the step finds the result by `key` and does not run the mutation
     // again. `key` is the turn's id and the tool call's id. `saveStep`
     // deletes the row once the step's own tool message holds the result.
-    toolOutput: v.optional(v.object({ key: v.string(), output: v.any() })),
+    // `output` is the mutation's return value as JSON text (`convexToJson`),
+    // because a document may nest 16 levels and a mutation may return 64.
+    toolOutput: v.optional(v.object({ key: v.string(), output: v.string() })),
     // A turn's prompt or anchor: a delete of it reads its turns.
     turnPrompt: v.optional(v.literal(true)),
     // The prompt's answer: the turn that began at it last. A new one replaces
