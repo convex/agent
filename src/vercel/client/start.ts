@@ -1,4 +1,5 @@
-import { docsToModelMessages } from "../mapping.js";
+import { docsToModelMessages, loadStoredToolOutputs } from "../mapping.js";
+import { inlineMessagesFiles } from "./files.js";
 import {
   asSchema,
   isStepCount,
@@ -595,13 +596,19 @@ export async function startTurnGeneration<
   // The generation holding a turn's handle replays what an earlier attempt of
   // it did, and records what its mutation tools commit.
   let plan: ReturnType<typeof replayPlan> | undefined;
-  // A turn's retry with a step open reads
-  // the steps its earlier attempts saved as history, through contextFor, and
-  // starts at the open step. Only the open step's recorded model output still
-  // goes through replayPlan. A plain generation's finished reply, and a turn
-  // with no step open, replay as before.
+  // A turn's retry with a step open sends the model the steps its earlier
+  // attempts saved as history, and starts at the open step. Only the open
+  // step's recorded model output still goes through replayPlan. A plain
+  // generation's finished reply, and a turn with no step open, replay as
+  // before.
   const resumesFromMessages =
     turnHandle !== undefined && !!resume && resume.steps !== undefined;
+  // Those saved steps' rows. contextFor leaves them out and they are added
+  // after it below, so neither contextOptions nor the app's contextHandler
+  // can drop a step: a model that does not see a call's result calls again.
+  const savedSteps = resumesFromMessages
+    ? reemitted(resume!.replay)
+    : undefined;
   const earlierSteps = resumesFromMessages
     ? resume!.replay.map(({ messages }) => savedStepOf(messages))
     : [];
@@ -625,7 +632,7 @@ export async function startTurnGeneration<
     if (!resume.done) {
       fetched = await contextFor(
         resume.promptMessageId,
-        resumesFromMessages ? undefined : reemitted(replay),
+        savedSteps ?? reemitted(replay),
       ).catch(async (error: unknown) => {
         // Its begin opened the generation, so it reports this failure as it
         // does a model's.
@@ -656,6 +663,23 @@ export async function startTurnGeneration<
     },
   );
   const { savedCalls, decisions, ...context } = fetched;
+  if (savedSteps) {
+    const saved = docsToModelMessages(
+      await loadStoredToolOutputs(
+        resume!.replay
+          .flatMap((step) => step.messages)
+          .filter((doc) => savedSteps.has(doc._id)),
+      ),
+    );
+    // fetchPromptContext does the same for the messages it returns: a file
+    // URL on localhost is no use to a model provider.
+    context.messages = [
+      ...context.messages,
+      ...(process.env.CONVEX_CLOUD_URL?.startsWith("http://127.0.0.1")
+        ? await inlineMessagesFiles(saved)
+        : saved),
+    ];
+  }
   // The turn's step of each step of the generation's one AI SDK call, by its
   // stepNumber: the saved steps begin listed, replaying, then its open step,
   // then each the component opens with the save before it, in order.

@@ -3619,3 +3619,69 @@ test("a retry of a step cut off after its mutation tool ran sends the model the 
     .find((p) => p.type === "text");
   expect(text).toMatchObject({ text: "Ordering.", providerOptions: signature });
 });
+
+test.each([
+  [
+    "a contextHandler that leaves out the reply so far",
+    {
+      contextHandler: async (
+        _ctx: unknown,
+        c: Record<
+          "search" | "recent" | "inputMessages" | "inputPrompt",
+          unknown[]
+        >,
+      ) => [...c.search, ...c.recent, ...c.inputMessages, ...c.inputPrompt],
+    },
+  ],
+  [
+    "contextOptions that exclude tool messages",
+    { contextOptions: { excludeToolMessages: true } },
+  ],
+  [
+    "contextOptions with no recent messages",
+    { contextOptions: { recentMessages: 0 } },
+  ],
+])(
+  "with %s, a retry still sends the model the step the turn saved, and its mutation runs once",
+  async (_name, options) => {
+    // As a model does: it orders the book until its prompt has the result.
+    const orderOnce = () =>
+      prompted((prompt) =>
+        answeredIn(prompt).length
+          ? answer("Done.")
+          : toolStep([
+              {
+                id: `h${prompt.length}`,
+                tool: "hold",
+                input: { item: "book" },
+              },
+            ]),
+      );
+    const again = orderOnce();
+    job.push(
+      (ctx, ids) =>
+        diesAfter("none", {}, options).run(
+          ctx,
+          ids,
+          scripted(
+            toolStep([{ id: "h1", tool: "hold", input: { item: "book" } }]),
+            new Error("socket hang up"),
+          ),
+        ),
+      (ctx, ids) => diesAfter("none", {}, options).run(ctx, ids, again.model),
+    );
+    const s = await sent(custom);
+    await s.drain();
+    await s.retry();
+    await s.drain();
+    expect({
+      orders: (await s.orders()).map((o) => o.item),
+      answered: answeredIn(again.prompts[0]),
+      last: (await s.rows()).at(-1),
+    }).toEqual({
+      orders: ["book"],
+      answered: ["h1"],
+      last: ["assistant", "success", "Done."],
+    });
+  },
+);
