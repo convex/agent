@@ -3,6 +3,7 @@ import type { MessageDoc } from "./validators.js";
 type MessagePartLike = {
   type: string;
   text?: string;
+  providerExecuted?: boolean;
 };
 
 type MessageLike =
@@ -22,6 +23,23 @@ export function isTool(message: MessageLike) {
       Array.isArray(message.content) &&
       message.content.some((c) => c.type === "tool-call"))
   );
+}
+
+/**
+ * An assistant message that ends its reply: it has no call or approval request
+ * the app has to answer. A provider runs its own calls.
+ */
+export function finishesAnswer(message: MessageLike | undefined): boolean {
+  if (message === undefined || message.role !== "assistant") return false;
+  if (typeof message.content === "string") return true;
+  return !message.content.some(asksTheApp);
+}
+
+function asksTheApp(part: MessagePartLike): boolean {
+  const appToolCall =
+    part.type === "tool-call" && part.providerExecuted !== true;
+  const approvalRequest = part.type === "tool-approval-request";
+  return appToolCall || approvalRequest;
 }
 
 export function extractText(message: MessageLike) {

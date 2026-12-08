@@ -35,9 +35,9 @@ import type {
 } from "./types.js";
 import type { Message, MessageDoc } from "../../validators.js";
 import {
+  finishesAnswer,
   getModelName,
   getProviderName,
-  isTool,
   type ModelOrMetadata,
 } from "../../shared.js";
 import { wrapTools, type ToolCtx } from "./createTool.js";
@@ -1153,10 +1153,11 @@ export async function startTurnGeneration<
       // reply it rejects fails, so a call made again asks the model again.
       // A step that ended on tool calls has no output yet: streamText's output
       // rejects, but the calls stay for an approval or a client's output.
-      const isOutput = !lastSaved.some(
-        (row) => row.message && isTool(row.message),
+      const replyFinished = lastSaved.some((row) =>
+        finishesAnswer(row.message),
       );
-      if (answered && isOutput && NoObjectGeneratedError.isInstance(cause)) {
+      const outputRejected = NoObjectGeneratedError.isInstance(cause);
+      if (answered && replyFinished && outputRejected) {
         for (const message of lastSaved) {
           await ctx.runMutation(component.messages.updateMessage, {
             messageId: message._id,

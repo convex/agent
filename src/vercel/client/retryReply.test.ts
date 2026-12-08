@@ -51,7 +51,9 @@ async function setup(...outputs: (LanguageModelV4Content[] | Error)[]) {
           start(c) {
             c.enqueue({ type: "stream-start", warnings: [] });
             for (const part of content) {
-              if (part.type === "tool-call") c.enqueue(part);
+              if (part.type === "tool-call" || part.type === "tool-result") {
+                c.enqueue(part);
+              }
               if (part.type !== "text") continue;
               c.enqueue({ type: "text-start", id: "t" });
               c.enqueue({ type: "text-delta", id: "t", delta: part.text });
@@ -473,10 +475,35 @@ test("a structured-output call at a prompt a prose call answered gets its own re
   });
 });
 
-test.each(["generateText", "streamText"] as const)(
-  "%s: a reply the AI SDK rejects as output isn't returned again",
-  async (method) => {
-    const s = await setup(text("Not JSON"), text('{"n":1}'));
+const searched: LanguageModelV4Content[] = [
+  {
+    type: "tool-call",
+    toolCallId: "search1",
+    toolName: "web_search",
+    input: "{}",
+    providerExecuted: true,
+  },
+  {
+    type: "tool-result",
+    toolCallId: "search1",
+    toolName: "web_search",
+    result: "results",
+  },
+  ...text("Not JSON"),
+];
+
+test.each([
+  ["generateText", "text"],
+  ["streamText", "text"],
+  ["generateText", "a provider-executed call"],
+  ["streamText", "a provider-executed call"],
+] as const)(
+  "%s: a reply with %s the AI SDK rejects as output isn't returned again",
+  async (method, reply) => {
+    const s = await setup(
+      reply === "text" ? text("Not JSON") : searched,
+      text('{"n":1}'),
+    );
     const object = () =>
       s.run(async (ctx) => {
         const args = {

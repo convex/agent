@@ -11,6 +11,7 @@ import {
   DEFAULT_MESSAGE_RANGE,
   DEFAULT_RECENT_MESSAGES,
   extractText,
+  finishesAnswer,
   isTool,
   sorted,
   withDerivedReasoning,
@@ -178,7 +179,7 @@ export async function replaceAnswer(
   }).collect();
   const plain = answering(prompt, rows, (row) => !row.turnId && replaces(row));
   const last = plain.filter((row) => row.status === "success").at(-1);
-  const plainGoes = !!last && finishesAnswer(last);
+  const plainGoes = last !== undefined && finishesAnswer(last.message);
   const deleted = [
     ...(turn ? answering(prompt, rows, (row) => row.turnId === turn) : []),
     ...(plainGoes
@@ -264,19 +265,6 @@ function toolCallIds({ message }: Doc<"messages">) {
     part.type === "tool-call" || part.type === "tool-result"
       ? [part.toolCallId]
       : [],
-  );
-}
-
-function finishesAnswer(row: Doc<"messages">) {
-  const message = row.message;
-  if (message?.role !== "assistant") return false;
-  return (
-    typeof message.content === "string" ||
-    !message.content.some(
-      (part) =>
-        (part.type === "tool-call" && !part.providerExecuted) ||
-        part.type === "tool-approval-request",
-    )
   );
 }
 
@@ -679,7 +667,7 @@ async function finishedReply(
   ) {
     return null;
   }
-  if (finishesAnswer(reply)) return reply;
+  if (finishesAnswer(reply.message)) return reply;
   // A reply waiting on the app continues once a decision or output answers it.
   // A tool result the app saved with saveMessage has another parent, or none.
   const calls = new Set(toolCallIds(reply));
