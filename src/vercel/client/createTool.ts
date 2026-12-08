@@ -714,7 +714,7 @@ async function recordedOutput(
 ) {
   const { component, threadId, turn } = generation;
   if (!turn || step === undefined) return null;
-  return ctx.runQuery(component.generations.recordedOutput, {
+  return ctx.runMutation(component.generations.recordedOutput, {
     threadId,
     turn: turn.handle,
     generation: turn.generation,

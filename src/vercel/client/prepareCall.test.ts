@@ -388,7 +388,7 @@ test("a later step's call reusing a recorded call's id doesn't get its output", 
   } as GenerationState;
   // The server reads a record only at the turn's open step, 3.
   const ctx = {
-    runQuery: async (_: unknown, { step }: { step: number }) =>
+    runMutation: async (_: unknown, { step }: { step: number }) =>
       step === 3 ? { output: "placed tea" } : null,
   } as unknown as ToolCtx;
   const { tools } = await replayOnlyTools(

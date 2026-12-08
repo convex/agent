@@ -105,7 +105,7 @@ const job = (name: string) =>
  * Until restored, the heard Agent's jobs die without recording their return,
  * and with what else `also` names missing, as in a crash.
  */
-function crashing(also: { messages?: string[] } = {}) {
+function crashing(also: { messages?: string[]; generations?: string[] } = {}) {
   const real = heard.component;
   const without = <T extends object>(module: T, ...names: string[]) =>
     new Proxy(module, {
@@ -115,7 +115,11 @@ function crashing(also: { messages?: string[] } = {}) {
         ],
     });
   const hidden = {
-    generations: without(real.generations, "returned"),
+    generations: without(
+      real.generations,
+      "returned",
+      ...(also.generations ?? []),
+    ),
     messages: without(real.messages, ...(also.messages ?? [])),
   };
   heard.component = new Proxy(real, {
@@ -403,7 +407,7 @@ test("a continuation's job that crashed before its begin runs again at the threa
   const s = await sent();
   steps.push(refund);
   await s.drain();
-  const restore = crashing({ messages: ["addMessages"] });
+  const restore = crashing({ generations: ["begin"] });
   await s.decide(true);
   await s.drain();
   restore();

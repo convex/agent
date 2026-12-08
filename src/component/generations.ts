@@ -10,7 +10,6 @@ import type { FunctionHandle } from "convex/server";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
   mutation,
-  query,
   type MutationCtx,
   type QueryCtx,
 } from "./_generated/server.js";
@@ -1313,7 +1312,7 @@ export async function respond(
 const MAX_INLINE_OUTPUT = 32 * 1024;
 
 /** The mutation return value that `insertRecord` saved for a call. */
-async function recordedOutput(ctx: MutationCtx, record: Doc<"records">) {
+async function outputOfRecord(ctx: MutationCtx, record: Doc<"records">) {
   if (!record.storageId) return record.output;
   const blob = await ctx.storage.get(record.storageId);
   // The file is deleted only with its record, in `deleteTurnsOf`.
@@ -1395,9 +1394,11 @@ export const callKey = mutation({
 
 /**
  * What a call's mutation returned in the runner's open step, if it ran: a
- * retry replays it for a call whose tool it no longer has.
+ * retry replays it for a call whose tool it no longer has. It is a mutation
+ * because `outputOfRecord` reads a large output with `ctx.storage.get`, which
+ * a query's ctx doesn't have.
  */
-export const recordedOutput = query({
+export const recordedOutput = mutation({
   args: {
     threadId: v.id("threads"),
     turn: v.string(),
@@ -1415,7 +1416,7 @@ export const recordedOutput = query({
         q.eq("key", `${stepKey(turn._id, args.step)}:${args.toolCallId}`),
       )
       .first();
-    return record && { output: record.output };
+    return record && { output: await outputOfRecord(ctx, record) };
   },
 });
 
@@ -1475,7 +1476,7 @@ export const runMutation = mutation({
       .first();
     // A deploy between attempts may change the call's mutation: the key's
     // effect already ran, so its record answers.
-    if (record) return await recordedOutput(ctx, record);
+    if (record) return await outputOfRecord(ctx, record);
     const output = await ctx.runMutation(
       args.mutation as FunctionHandle<"mutation">,
       args.args,

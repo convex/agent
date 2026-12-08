@@ -948,7 +948,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
       recordedOutput: FunctionReference<
-        "query",
+        "mutation",
         "internal",
         {
           generation: number;

@@ -683,11 +683,11 @@ test("a mutation tool call whose result and step content together pass a documen
   const s = await sent({ transactionLimits: true });
   // The record's row holds the step's content and the call's output. With
   // the 900 KB output inline the row would be 1.3 MB: `insertRecord` keeps
-  // the output in file storage, and `recordedOutput` reads it for the retry.
+  // the output in file storage, and `outputOfRecord` reads it for the retry.
   const call = async (ctx: ActionCtx, ids: Ids) =>
     (await ctx.runMutation(agent.generations.runMutation, {
       threadId: ids.threadId,
-      handle: await createFunctionHandle(bulkyRef),
+      mutation: await createFunctionHandle(bulkyRef),
       args: { item: "book" },
       turn: ids.turn,
       ...at(ids),
