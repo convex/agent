@@ -146,6 +146,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             model?: string;
             provider?: string;
             providerOptions?: Record<string, Record<string, any>>;
+            toolResultRows?: "perResult";
           };
           failPendingSteps?: boolean;
           onSaveMessages?: string;
