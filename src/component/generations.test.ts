@@ -2254,3 +2254,30 @@ test("a thread whose tool result rows own many files deletes within a transactio
   }));
   expect(left).toEqual({ thread: false, results: 0, owned: 0 });
 });
+
+test("a list of a thread's messages leaves out a mutation tool call's result row", async () => {
+  const t = convexTest(schema, modules);
+  const thread = await t.mutation(api.threads.createThread, {});
+  const threadId = thread._id as Id<"threads">;
+  await t.mutation(api.messages.addMessages, {
+    threadId,
+    messages: [{ message: { role: "user", content: "Go." } }],
+  });
+  // What `recordOutput` writes while a step is open.
+  await t.run((ctx) =>
+    ctx.db.insert("messages", {
+      threadId,
+      order: 0,
+      stepOrder: 1,
+      status: "pending",
+      tool: true,
+      message: { role: "tool", content: [] },
+      toolOutput: { key: "turn:call", output: "1" },
+    }),
+  );
+  const listed = await t.query(api.messages.listMessagesByThreadId, {
+    threadId,
+    order: "asc",
+  });
+  expect(listed.page.map((m) => m.message?.role)).toEqual(["user"]);
+});

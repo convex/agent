@@ -297,7 +297,7 @@ export async function deleteMessage(
 }
 
 /**
- * PROTOTYPE: a row's step record as a save that replaces the row leaves it. A
+ * A row's step record as a save that replaces the row leaves it. A
  * save that fails the step keeps the record, so the step's retry still finds
  * what its mutation tools committed. Any other save drops it and releases the
  * files its content stored.
@@ -2395,15 +2395,21 @@ async function listMessagesByThreadIdHandler(
     numItems: DEFAULT_RECENT_MESSAGES,
     cursor: null,
   };
-  const messages = await mergedStream(streams, ["order", "stepOrder"]).paginate(
-    {
-      ...paginationOpts,
-      maximumBytesRead: Math.min(
-        paginationOpts.maximumBytesRead ?? Infinity,
-        MAX_PAGE_BYTES,
-      ),
-    },
-  );
+  const read = await mergedStream(streams, ["order", "stepOrder"]).paginate({
+    ...paginationOpts,
+    maximumBytesRead: Math.min(
+      paginationOpts.maximumBytesRead ?? Infinity,
+      MAX_PAGE_BYTES,
+    ),
+  });
+  // A row `recordOutput` in generations.ts wrote holds one mutation tool
+  // call's result until its step saves. It is the component's own record and
+  // not a message of the thread, so it is dropped from the page. The cursors
+  // are the ones the read returned, so paging still passes over it.
+  const messages = {
+    ...read,
+    page: read.page.filter((message) => !message.toolOutput),
+  };
   // A paginated hook replaces a SplitRequired page with (cursor, splitCursor]
   // and (splitCursor, continueCursor], so a page bound by endCursor keeps it
   // as its end, or the messages it didn't reach would never show.
