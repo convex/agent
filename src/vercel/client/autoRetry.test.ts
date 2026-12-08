@@ -881,6 +881,44 @@ test("a retry runs the charge its crashed step started with the same key and inp
   ]);
 });
 
+test("a retry that ran its crashed step's charge again and then lost the model call does not charge a third time", async () => {
+  const s = await sent();
+  cutAfterCharge = true;
+  steps.push(call("charge", { amount: 5 }));
+  const restore = crashing();
+  await s.now();
+  restore();
+  await s.drain();
+  steps.push(new Error("socket hang up"), answer("Paid."));
+  expect(await s.retry()).toBe(true);
+  await s.drain();
+  expect({
+    charges: charges.map(([, amount]) => amount),
+    last: (await s.replies()).at(-1),
+  }).toEqual({ charges: [5, 5], last: ["success", "Paid."] });
+});
+
+test("a retry that crashed while running its crashed step's charge again waits for retryGeneration", async () => {
+  const s = await sent();
+  cutAfterCharge = true;
+  steps.push(call("charge", { amount: 5 }));
+  let restore = crashing();
+  await s.now();
+  restore();
+  await s.drain();
+  cutAfterCharge = true;
+  steps.push(answer("Paid."));
+  restore = crashing();
+  expect(await s.retry()).toBe(true);
+  await s.now();
+  restore();
+  await s.drain();
+  expect({
+    charges: charges.map(([, amount]) => amount),
+    last: (await s.replies()).at(-1)![0],
+  }).toEqual({ charges: [5, 5], last: "failed" });
+});
+
 test("a retry runs a repaired charge with that repair's input", async () => {
   const s = await sent("repairedCharge");
   cutAfterCharge = true;
