@@ -202,7 +202,15 @@ export const schema = defineSchema({
     // deletes the row once the step's own tool message holds the result.
     // `output` is the mutation's return value as JSON text (`convexToJson`),
     // because a document may nest 16 levels and a mutation may return 64.
-    toolOutput: v.optional(v.object({ key: v.string(), output: v.string() })),
+    // Text past `MAX_INLINE_OUTPUT` in generations.ts is kept in file storage
+    // instead, as `storageId`, because a document holds at most 1 MiB.
+    toolOutput: v.optional(
+      v.object({
+        key: v.string(),
+        output: v.string(),
+        storageId: v.optional(v.id("_storage")),
+      }),
+    ),
     // A turn's prompt or anchor: a delete of it reads its turns.
     turnPrompt: v.optional(v.literal(true)),
     // The prompt's answer: the turn that began at it last. A new one replaces

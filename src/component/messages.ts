@@ -287,6 +287,9 @@ export async function deleteMessage(
   if (messageDoc.stepRecord?.fileIds) {
     await changeRefcount(ctx, messageDoc.stepRecord.fileIds, []);
   }
+  if (messageDoc.toolOutput?.storageId) {
+    await ctx.storage.delete(messageDoc.toolOutput.storageId);
+  }
 }
 
 /**

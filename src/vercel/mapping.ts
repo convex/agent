@@ -54,11 +54,13 @@ import {
   inlineBudget,
   materializeCanonicalToolResultContentFiles,
   materializeInlineFile,
+  storeBytes,
 } from "./fileMaterialization.js";
 import type { Infer } from "convex/values";
 import {
   decodeToolJsonFields,
   loadInputSchemaInput,
+  NAMESPACE,
   storeInputSchemaInput,
 } from "../streaming/toolJson.js";
 import {
@@ -143,6 +145,104 @@ export function toModelMessage(
     ...message,
     content: toModelMessageContent(message.content),
   } as ModelMessage;
+}
+
+/**
+ * A tool result whose text is longer than this many characters is kept in
+ * file storage. A character is at most 3 bytes of UTF-8 in a document, so a
+ * result kept inline stays under the 1 MiB a document holds.
+ */
+export const MAX_INLINE_TOOL_OUTPUT = 256 * 1024;
+
+/**
+ * PROTOTYPE: moves a tool result's value to file storage when it is too large
+ * for a document. The saved output keeps its type with an empty value, and
+ * its providerOptions hold the file's URL under `convexAgent.storedValue`.
+ * `loadStoredToolOutputs` reads the value back before a model call. A
+ * mutation's ctx cannot call `storeFile`, so there the value stays inline.
+ */
+async function storeLargeToolOutput(
+  ctx: ActionCtx | MutationCtx,
+  component: AgentComponent,
+  output: unknown,
+): Promise<{ output: unknown; fileId?: string }> {
+  if (!("runAction" in ctx) || !isRecord(output)) return { output };
+  const isText = output.type === "text" || output.type === "error-text";
+  const isJson = output.type === "json" || output.type === "error-json";
+  if (!isText && !isJson) return { output };
+  const text = isText ? String(output.value) : JSON.stringify(output.value);
+  if (text.length <= MAX_INLINE_TOOL_OUTPUT) return { output };
+  const file = await storeBytes(
+    ctx,
+    component,
+    new TextEncoder().encode(text),
+    isText ? "text/plain" : "application/json",
+  );
+  const options = (output.providerOptions ?? {}) as Record<
+    string,
+    Record<string, unknown>
+  >;
+  return {
+    fileId: file.fileId,
+    output: {
+      ...output,
+      value: isText ? "" : null,
+      providerOptions: {
+        ...options,
+        [NAMESPACE]: { ...options[NAMESPACE], storedValue: file.url },
+      },
+    },
+  };
+}
+
+/**
+ * PROTOTYPE: downloads each tool result value that `storeLargeToolOutput`
+ * moved to file storage and puts it back in its message, so the model reads
+ * the result the tool returned.
+ */
+export async function loadStoredToolOutputs<T extends MessageDoc>(
+  docs: T[],
+): Promise<T[]> {
+  return Promise.all(
+    docs.map(async (doc) => {
+      const content = doc.message?.content;
+      if (doc.message?.role !== "tool" || !Array.isArray(content)) return doc;
+      const loaded = await Promise.all(
+        content.map(async (part) => {
+          const output = (part as { output?: Record<string, unknown> }).output;
+          const options = output?.providerOptions as
+            | Record<string, Record<string, unknown>>
+            | undefined;
+          const url = options?.[NAMESPACE]?.storedValue;
+          if (!output || typeof url !== "string") return part;
+          const response = await fetch(url);
+          if (!response.ok) {
+            throw new Error(`A stored tool result could not be read: ${url}`);
+          }
+          const text = await response.text();
+          const { storedValue: _, ...ours } = options![NAMESPACE];
+          const { [NAMESPACE]: __, ...rest } = options!;
+          const providerOptions = {
+            ...rest,
+            ...(Object.keys(ours).length ? { [NAMESPACE]: ours } : {}),
+          };
+          const isText = output.type === "text" || output.type === "error-text";
+          const { providerOptions: ___, ...bare } = output;
+          return {
+            ...part,
+            output: {
+              ...bare,
+              value: isText ? text : JSON.parse(text),
+              ...(Object.keys(providerOptions).length
+                ? { providerOptions }
+                : {}),
+            },
+          };
+        }),
+      );
+      return { ...doc, message: { ...doc.message, content: loaded } } as T;
+    }),
+  );
 }
 
 export function docsToModelMessages(messages: MessageDoc[]): ModelMessage[] {
@@ -725,8 +825,14 @@ export async function serializeContent(
             budget,
           );
           fileIds.push(...materialized.fileRefs.map((ref) => ref.fileId));
+          const stored = await storeLargeToolOutput(
+            ctx,
+            component,
+            materialized.output,
+          );
+          if (stored.fileId) fileIds.push(stored.fileId);
           return serializeToolResult(
-            { ...part, output: materialized.output } as ToolResultPart,
+            { ...part, output: stored.output } as ToolResultPart,
             metadata,
           );
         }

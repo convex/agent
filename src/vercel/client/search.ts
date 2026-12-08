@@ -36,6 +36,7 @@ import {
 import {
   autoDenyUnresolvedApprovals,
   docsToModelMessages,
+  loadStoredToolOutputs,
   toModelMessage,
 } from "../mapping.js";
 import {
@@ -783,11 +784,17 @@ export async function fetchPromptContext(
           recentMessages,
         )
       : undefined;
-  const search = docsToModelMessages(searchMessages);
-  const recent = docsToModelMessages(prePromptDocs);
+  const search = docsToModelMessages(
+    await loadStoredToolOutputs(searchMessages),
+  );
+  const recent = docsToModelMessages(
+    await loadStoredToolOutputs(prePromptDocs),
+  );
   const inputMessages = messages.map(toModelMessage);
   const inputPrompt = promptArray.map(toModelMessage);
-  const existingResponses = docsToModelMessages(existingResponseDocs);
+  const existingResponses = docsToModelMessages(
+    await loadStoredToolOutputs(existingResponseDocs),
+  );
 
   const allMessages = [
     ...search,

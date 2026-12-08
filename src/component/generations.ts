@@ -644,7 +644,7 @@ async function saveTurnStep(
     )
     .collect();
   for (const row of recorded) {
-    if (row.step === step) await ctx.db.delete("messages", row._id);
+    if (row.step === step) await deleteMessage(ctx, row);
   }
   // A step that asks for approvals ends the generation: the turn waits.
   const requestMessageId = continues
@@ -763,6 +763,7 @@ async function recordOutput(
   toolCallId: string,
   output: unknown,
 ) {
+  const text = JSON.stringify(convexToJson(output as Value));
   await ctx.db.insert("messages", {
     threadId: stepRow.threadId,
     userId: stepRow.userId,
@@ -779,9 +780,26 @@ async function recordOutput(
     step: at.step,
     toolOutput: {
       key: outputKey(at.turnId, toolCallId),
-      output: JSON.stringify(convexToJson(output as Value)),
+      ...(text.length > MAX_INLINE_OUTPUT
+        ? { output: "", storageId: await ctx.storage.store(new Blob([text])) }
+        : { output: text }),
     },
   });
+}
+
+/**
+ * A recorded result longer than this many characters is kept in file storage.
+ * A character is at most 3 bytes of UTF-8 in a document, so the text a row
+ * keeps stays under the 1 MiB a document holds.
+ */
+const MAX_INLINE_OUTPUT = 256 * 1024;
+
+/** PROTOTYPE: the mutation return value that `recordOutput` saved on a row. */
+async function outputOf(ctx: MutationCtx, row: Doc<"messages">) {
+  const { output, storageId } = row.toolOutput!;
+  const blob = storageId && (await ctx.storage.get(storageId));
+  if (storageId && !blob) throw new Error(REFUSED);
+  return jsonToConvex(JSON.parse(blob ? await blob.text() : output));
 }
 
 /**
@@ -795,7 +813,7 @@ export async function dropRecordedOutput(
   toolCallId: string,
 ) {
   const row = await recordedOutput(ctx, turnId, toolCallId);
-  if (row) await ctx.db.delete("messages", row._id);
+  if (row) await deleteMessage(ctx, row);
 }
 
 /**
@@ -1545,7 +1563,7 @@ export const runMutation = mutation({
     if (row.stepRecord?.ran?.includes(args.toolCallId)) {
       const recorded = await recordedOutput(ctx, at.turnId, args.toolCallId);
       if (!recorded) throw new Error(REFUSED);
-      return jsonToConvex(JSON.parse(recorded.toolOutput!.output));
+      return await outputOf(ctx, recorded);
     }
     const output = await ctx.runMutation(
       args.mutation as FunctionHandle<"mutation">,
