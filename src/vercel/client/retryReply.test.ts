@@ -634,6 +634,8 @@ test("a prompt's image is hashed without a JSON key per byte", async () => {
         },
       ],
     });
+  // The replies are the same with a key per byte: only the JSON's length
+  // shows it.
   const stringify = JSON.stringify;
   let longest = 0;
   JSON.stringify = ((...args: Parameters<typeof stringify>) => {
