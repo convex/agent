@@ -35,6 +35,7 @@ type MessageBasedOnSchema = IdsToStrings<
     | "answer"
     | "replyKey"
     | "stepRecord"
+    | "toolOutput"
   >
 >;
 expectTypeOf<Infer<typeof vMessageDoc>>().toEqualTypeOf<MessageBasedOnSchema>();

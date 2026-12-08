@@ -145,6 +145,7 @@ export function publicMessage(message: Doc<"messages">): MessageDoc {
     answer: _answer,
     replyKey: _replyKey,
     stepRecord: _stepRecord,
+    toolOutput: _toolOutput,
     ...doc
   } = withText(message);
   return withDerivedReasoning(doc);
@@ -2064,6 +2065,13 @@ export const answerApprovals = mutation({
           : row.content.map((p, i) => (i === at ? part : p));
       row.fileIds = [...new Set([...row.fileIds, ...(fileIds ?? [])])];
       row.changed = true;
+      if (claim?.key) {
+        await generations.dropRecordedOutput(
+          ctx,
+          claim.key.turnId,
+          part.toolCallId,
+        );
+      }
     }
     const updated: SavedMessage[] = [];
     for (const { doc, content, fileIds, changed } of rows.values()) {

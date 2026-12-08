@@ -358,7 +358,27 @@ async function serializeStepMessages<TOOLS extends ToolSet>(
       });
     }),
   );
-  return { messages };
+  return { messages: messages.flatMap(oneResultPerMessage) };
+}
+
+/**
+ * PROTOTYPE: splits a step's tool message into one message per tool result,
+ * so each result is saved as its own row and a step's results together are
+ * not held to the 1 MiB one row can store. Parts that are not results stay
+ * together in a message of their own. A message that owns stored files is
+ * left whole, as its `fileIds` are not recorded per part.
+ */
+function oneResultPerMessage(
+  saved: MessageWithMetadata,
+): MessageWithMetadata[] {
+  const { message } = saved;
+  if (message.role !== "tool" || saved.fileIds?.length) return [saved];
+  const results = message.content.filter((p) => p.type === "tool-result");
+  if (results.length < 2) return [saved];
+  const others = message.content.filter((p) => p.type !== "tool-result");
+  return [...(others.length ? [others] : []), ...results.map((r) => [r])].map(
+    (content) => ({ ...saved, message: { ...message, content } }),
+  );
 }
 
 // Keyed by the saved fields, so a field the SDK renames fails to compile.

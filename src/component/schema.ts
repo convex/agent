@@ -179,20 +179,28 @@ export const schema = defineSchema({
     // A durable turn's row: its turn, and its step in that turn.
     turnId: v.optional(v.id("turns")),
     step: v.optional(v.number()),
-    // PROTOTYPE: on the first row of a turn's step, what the step's tool calls
-    // recorded before the step was saved. `content` is the model's output as
-    // far as the latest recording call had read it, which a retry of the step
-    // gives the AI SDK again. `outputs` holds each mutation tool call's result,
-    // so the call's mutation runs once. A save that fills the row drops the
+    // PROTOTYPE: on the first row of a turn's step, the model's output as far
+    // as the latest recording tool call had read it. A retry of the step
+    // gives the AI SDK that output again. A save that fills the row drops the
     // record unless the save failed the step.
     stepRecord: v.optional(
       v.object({
         content: v.optional(v.any()),
-        outputs: v.array(v.object({ toolCallId: v.string(), output: v.any() })),
+        // The ids of the tool calls whose mutation ran. Each one's result is
+        // on its own row (`toolOutput` below). A call listed here whose
+        // result row was deleted is refused and never runs again.
+        ran: v.optional(v.array(v.string())),
         // The files `content` keeps in file storage, which the record owns.
         fileIds: v.optional(v.array(v.id("files"))),
       }),
     ),
+    // PROTOTYPE: set on a row that holds one mutation tool call's result
+    // until its step is saved. `runMutation` in generations.ts inserts the
+    // row in the transaction that runs the tool's mutation, so a retry of
+    // the step finds the result by `key` and does not run the mutation
+    // again. `key` is the turn's id and the tool call's id. `saveStep`
+    // deletes the row once the step's own tool message holds the result.
+    toolOutput: v.optional(v.object({ key: v.string(), output: v.any() })),
     // A turn's prompt or anchor: a delete of it reads its turns.
     turnPrompt: v.optional(v.literal(true)),
     // The prompt's answer: the turn that began at it last. A new one replaces
@@ -215,7 +223,8 @@ export const schema = defineSchema({
       filterFields: ["userId", "threadId"],
     })
     // Allows finding messages by vector embedding id
-    .index("embeddingId_threadId", ["embeddingId", "threadId"]),
+    .index("embeddingId_threadId", ["embeddingId", "threadId"])
+    .index("toolOutput", ["toolOutput.key"]),
 
   // Saves made with an idempotencyKey. Its own table, so a message saved without
   // one writes nothing more, and upgrading builds no index over messages.
