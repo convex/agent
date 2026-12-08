@@ -10,6 +10,7 @@ import {
   type PrepareStepFunction,
   type StepResult,
   type StopCondition,
+  type ToolApprovalConfiguration,
   type ToolCallRepairFunction,
   type ToolSet,
 } from "ai";
@@ -367,13 +368,17 @@ async function replyKeyOf(
   // JSON.stringify writes an ArrayBuffer as {} and a Uint8Array as an object
   // with a key per byte, which for a 5 MB image takes hundreds of MB. `this`
   // holds a Buffer as it was before its toJSON.
-  const input = JSON.stringify(asked, function (this: any, name, value) {
-    const data = this[name];
-    if (data instanceof ArrayBuffer) {
-      return convertUint8ArrayToBase64(new Uint8Array(data));
-    }
-    return data instanceof Uint8Array ? convertUint8ArrayToBase64(data) : value;
-  });
+  const input = JSON.stringify(
+    asked,
+    function (this: Record<string, unknown>, name, value) {
+      const data = this[name];
+      if (data instanceof ArrayBuffer) {
+        return convertUint8ArrayToBase64(new Uint8Array(data));
+      }
+      if (data instanceof Uint8Array) return convertUint8ArrayToBase64(data);
+      return value;
+    },
+  );
   const digest = await crypto.subtle.digest(
     "SHA-256",
     new TextEncoder().encode(input),
@@ -410,6 +415,23 @@ function savedApprovals(replay: Resume["replay"]) {
         toolCallId,
         signature === undefined ? { approvalId } : { approvalId, signature },
       ]),
+  );
+}
+
+/** The tools, each needing approval for exactly the calls that asked for it. */
+function toolsAskingAsBefore(
+  tools: ToolSet,
+  asked: Map<string, SavedApproval>,
+): ToolSet {
+  return Object.fromEntries(
+    Object.entries(tools).map(([name, tool]) => [
+      name,
+      {
+        ...tool,
+        needsApproval: (_: unknown, { toolCallId }: { toolCallId: string }) =>
+          asked.has(toolCallId),
+      },
+    ]),
   );
 }
 
@@ -839,18 +861,22 @@ export async function startTurnGeneration<
         })
       : undefined;
   const wrapped = wrapTools(toolCtx, generation, args.tools);
-  if (resume?.done && !turn) {
-    // A finished plain reply's calls wait for the decisions they asked for,
-    // even if needsApproval would now let execute run.
-    for (const [name, tool] of Object.entries(wrapped)) {
-      wrapped[name] = {
-        ...tool,
-        needsApproval: (_: unknown, { toolCallId }: { toolCallId: string }) =>
-          approvals.has(toolCallId),
-      } as ToolSet[string];
-    }
-  }
-  const tools = (claims ? claims.tools(wrapped) : wrapped) as Tools;
+  type ToolApproval = ToolApprovalConfiguration<ToolSet, RUNTIME_CONTEXT>;
+  // A finished plain reply's calls wait for the decisions they asked for, even
+  // if toolApproval or needsApproval would now let execute run.
+  const finishedPlainReply = resume?.done === true && turn === undefined;
+  const callerToolApproval = (args as { toolApproval?: ToolApproval })
+    .toolApproval;
+  const approval: { tools: ToolSet; toolApproval: ToolApproval | undefined } =
+    finishedPlainReply
+      ? {
+          tools: toolsAskingAsBefore(wrapped, approvals),
+          toolApproval: undefined,
+        }
+      : { tools: wrapped, toolApproval: callerToolApproval };
+  const tools = (
+    claims === undefined ? approval.tools : claims.tools(approval.tools)
+  ) as Tools;
   if (turn) {
     const runsExecute = (tool: ToolSet[string] | undefined) =>
       !!tool?.execute && !(MUTATION in tool);
@@ -939,12 +965,14 @@ export async function startTurnGeneration<
     [TURN]: _turn,
     regenerate: _regenerate,
     replyKey: _replyKey,
+    toolApproval: _toolApproval,
     ...aiCallArgs
   } = argsWithoutSystem as typeof argsWithoutSystem & {
     onStepFinish?: unknown;
     [TURN]?: string;
     regenerate?: boolean;
     replyKey?: string;
+    toolApproval?: ToolApproval;
   };
   const include = rawRequestResponseInclude(
     aiCallArgs as {
@@ -975,8 +1003,7 @@ export async function startTurnGeneration<
       () => !!steps.at(-1)?.replayed && queue.length === 0,
     ],
     tools,
-    // The AI SDK asks toolApproval before a tool's needsApproval, set above.
-    ...(resume?.done && !turn ? { toolApproval: undefined } : {}),
+    toolApproval: approval.toolApproval,
     ...(include ? { include } : {}),
     ...(repair ? { repairToolCall: recordingRepairs(repair, generation) } : {}),
     prepareStep,

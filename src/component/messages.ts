@@ -672,13 +672,9 @@ async function finishedReply(
   // A tool result the app saved with saveMessage has another parent, or none.
   const calls = new Set(toolCallIds(reply));
   for await (const row of after(true, reply.stepOrder)) {
-    if (row.parentMessageId === reply._id) return null;
-    if (
-      row.message?.role === "tool" &&
-      toolCallIds(row).some((id) => calls.has(id))
-    ) {
-      return null;
-    }
+    const continuesReply = row.parentMessageId === reply._id;
+    const answersACall = toolCallIds(row).some((id) => calls.has(id));
+    if (continuesReply || answersACall) return null;
   }
   return reply;
 }
