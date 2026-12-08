@@ -14,7 +14,11 @@ import type {
 import { stepCountIs, tool, type ToolSet } from "ai";
 import { z } from "zod/v4";
 import componentTest from "../../test.js";
-import { replayOnlyTools, type ToolCtx } from "./createTool.js";
+import {
+  replayedToolApproval,
+  replayOnlyTools,
+  type ToolCtx,
+} from "./createTool.js";
 import type { GenerationState } from "./durable.js";
 import {
   Agent,
@@ -151,6 +155,13 @@ const { createTest } = app.defineModules({
       toolApproval: {
         place: () => (prepared > 1 ? "user-approval" : undefined),
       },
+    }),
+    // Their policy denies every call.
+    denying: researcher.generateAction({
+      prepareCall: () => ({
+        tools: ++prepared === 1 ? firstTools : retryTools,
+      }),
+      toolApproval: () => ({ type: "denied", reason: "Not allowed" }),
     }),
     place: app.internalMutation({
       args: { item: v.string() },
@@ -417,4 +428,126 @@ test("a later step's call reusing a recorded call's id doesn't get its output", 
   expect(await run()).toBe("placed tea");
   generation.step = 4;
   await expect(run()).rejects.toThrow("no longer available");
+});
+
+test.each(["policed", "policedPerTool"])(
+  "a retry's %s toolApproval doesn't ask about a kept mutation tool's call that committed",
+  async (name) => {
+    // The retry still has `place` with its execute. Its call committed in the
+    // step that was cut off, so the retry's policy must not ask about it.
+    firstTools = { place };
+    retryTools = { place };
+    cutAfterPlace = true;
+    steps = [
+      [
+        { type: "stream-start", warnings: [] },
+        {
+          type: "tool-call",
+          toolCallId: "order",
+          toolName: "place",
+          input: JSON.stringify({ item: "tea" }),
+        },
+        finish("tool-calls"),
+      ],
+      [
+        { type: "stream-start", warnings: [] },
+        { type: "text-start", id: "t" },
+        { type: "text-delta", id: "t", delta: "Ordered." },
+        { type: "text-end", id: "t" },
+        finish("stop"),
+      ],
+    ];
+    expect(await answer(name)).toMatchObject({
+      status: "success",
+      text: "Ordered.",
+    });
+    expect(orders).toHaveLength(1);
+  },
+);
+
+test("a retry's createTool tool without its execute formats its cut-off step's recorded result", async () => {
+  firstTools = { place };
+  retryTools = {
+    place: createTool({
+      inputSchema: z.object({ item: z.string() }),
+      toModelOutput: (_ctx, { output }) => ({
+        type: "text",
+        value: `formatted ${output}`,
+      }),
+    }),
+  };
+  cutAfterPlace = true;
+  steps = [
+    [
+      { type: "stream-start", warnings: [] },
+      {
+        type: "tool-call",
+        toolCallId: "order",
+        toolName: "place",
+        input: JSON.stringify({ item: "tea" }),
+      },
+      finish("tool-calls"),
+    ],
+    [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "Ordered." },
+      { type: "text-end", id: "t" },
+      finish("stop"),
+    ],
+  ];
+  await answer("research");
+  expect(resultsOf(prompts[1]).order).toEqual({
+    type: "text",
+    value: "formatted placed tea",
+  });
+});
+
+test("a retry gives the model the denial a policy gave a saved call", async () => {
+  retryTools = { lookup };
+  steps = [
+    callLookup("first"),
+    new Error("socket hang up"),
+    [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "Done." },
+      { type: "text-end", id: "t" },
+      finish("stop"),
+    ],
+  ];
+  expect(await answer("denying")).toMatchObject({
+    status: "success",
+    text: "Done.",
+  });
+  expect(lookups).toBe(0);
+  expect(resultsOf(prompts[1]).first).toMatchObject({
+    type: "execution-denied",
+  });
+  // The retry's replay of the saved step gives the same denial.
+  expect(resultsOf(prompts[2]).first).toEqual(resultsOf(prompts[1]).first);
+});
+
+test("a replayed step's call whose saved result was deleted isn't asked for approval", () => {
+  const generation = {
+    component,
+    threadId: "thread",
+    content: [],
+    repairs: new Map(),
+    ran: new Set<string>(),
+    known: new Map(),
+    replaying: true,
+  } as GenerationState;
+  const asks = () => "user-approval";
+  const byFunction = replayedToolApproval(generation, asks) as (o: {
+    toolCall: { toolCallId: string };
+  }) => unknown;
+  expect(byFunction({ toolCall: { toolCallId: "gone" } })).toBe(
+    "not-applicable",
+  );
+  const byTool = replayedToolApproval(generation, { lookup: asks }) as Record<
+    string,
+    (input: unknown, o: { toolCallId: string }) => unknown
+  >;
+  expect(byTool.lookup({}, { toolCallId: "gone" })).toBe("not-applicable");
 });

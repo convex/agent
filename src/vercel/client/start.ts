@@ -914,6 +914,7 @@ export async function startTurnGeneration<
     }
     generation.known = plan?.known[at] ?? new Map();
     generation.replaying = !!steps[at]?.replayed;
+    generation.asked = plan?.asked[at];
     // The AI SDK has no per-step tools: it reads this step's after
     // prepareStep, from the call's own tool set.
     for (const name of shadowed) {

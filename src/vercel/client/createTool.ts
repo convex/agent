@@ -686,12 +686,30 @@ export function wrapTools(
   return output;
 }
 
-/** The running step's call ran: its step saved it, or its mutation recorded it. */
+/**
+ * The running step's call ran: its step saved it, or its mutation recorded it.
+ * So did a replayed step's call whose saved result was deleted, which
+ * `replayed` gives an error instead of running. A replayed step's call that
+ * its saved rows asked approval for hasn't run.
+ */
 function alreadyRan(generation: GenerationState, toolCallId: string) {
   return (
+    (!!generation.replaying && !generation.asked?.has(toolCallId)) ||
     generation.known.has(toolCallId) ||
     recordedAt(generation, toolCallId) !== undefined
   );
+}
+
+/**
+ * The denial a policy gave the call when its step first ran, saved as an
+ * `execution-denied` result. A replay gives the same denial, so the SDK
+ * doesn't run the call's execute and send the model its empty return.
+ */
+function deniedBefore(generation: GenerationState, toolCallId: string) {
+  const known = generation.known.get(toolCallId);
+  return known?.type === "execution-denied"
+    ? { type: "denied" as const, reason: known.reason }
+    : undefined;
 }
 
 function recordedAt(generation: GenerationState, toolCallId: string) {
@@ -700,9 +718,13 @@ function recordedAt(generation: GenerationState, toolCallId: string) {
   return recorded?.outputs.get(toolCallId);
 }
 
-/** The current tool's toModelOutput, for a tool that lost its execute. */
+/**
+ * The current tool's toModelOutput, for a tool that lost its execute. It is
+ * bound to its tool: `createTool`'s toModelOutput reads the ctx from `this`.
+ */
 function formatter(tools: ToolSet, name: string) {
-  return Object.hasOwn(tools, name) ? tools[name].toModelOutput : undefined;
+  if (!Object.hasOwn(tools, name)) return undefined;
+  return tools[name].toModelOutput?.bind(tools[name]);
 }
 
 /** What the call's mutation returned in the open step, if it ran. */
@@ -750,18 +772,24 @@ export async function replayOnlyTools(
       const current = Object.hasOwn(tools, part.toolName)
         ? tools[part.toolName]
         : undefined;
-      if (current?.execute) continue;
       if (saved) {
+        if (current?.execute) continue;
         if (!current || saved.has(part.toolCallId)) names.add(part.toolName);
         continue;
       }
+      // An execute tool that isn't a mutation tool records nothing.
+      if (current?.execute && !(MUTATION in current)) continue;
       const output = await recordedOutput(
         ctx,
         generation,
         part.toolCallId,
         openStep,
       );
+      // A kept mutation tool's record is loaded too, for `alreadyRan`: the
+      // call committed, so no approval is asked, and its own execute replays
+      // the record through `generations.runMutation`.
       if (output) recorded.set(part.toolCallId, output);
+      if (current?.execute) continue;
       if (!current || output) {
         names.add(part.toolName);
         open.add(part.toolName);
@@ -810,9 +838,10 @@ export function replayedToolApproval(
   if (toolApproval === undefined || toolApproval === null) return toolApproval;
   if (typeof toolApproval === "function") {
     return (options: { toolCall: { toolCallId: string } }) =>
-      alreadyRan(generation, options.toolCall.toolCallId)
+      deniedBefore(generation, options.toolCall.toolCallId) ??
+      (alreadyRan(generation, options.toolCall.toolCallId)
         ? "not-applicable"
-        : toolApproval(options);
+        : toolApproval(options));
   }
   // An unset entry falls back to the tool's needsApproval, which skips a
   // replayed call itself.
@@ -822,11 +851,12 @@ export function replayedToolApproval(
       status == null
         ? status
         : (input: unknown, options: { toolCallId: string }) =>
-            alreadyRan(generation, options.toolCallId)
+            deniedBefore(generation, options.toolCallId) ??
+            (alreadyRan(generation, options.toolCallId)
               ? "not-applicable"
               : typeof status === "function"
                 ? (status as ToolApproval)(input, options)
-                : status,
+                : status),
     ]),
   );
 }
