@@ -11,6 +11,7 @@ import { defineTestApp } from "convex-test";
 import {
   APICallError,
   type LanguageModelV4Content,
+  type LanguageModelV4Prompt,
   type LanguageModelV4StreamPart,
 } from "@ai-sdk/provider";
 import {
@@ -36,6 +37,7 @@ import {
 } from "../index.js";
 import type { MessageDoc } from "../../validators.js";
 import type { ActionCtx } from "./types.js";
+import { MAX_INLINE_TOOL_OUTPUT } from "./files.js";
 import {
   failureOf,
   GENERATION,
@@ -2606,7 +2608,16 @@ test("a send at a replaced turn's request's decision, after the decision's turn 
  * A turn's generation whose `hold` mutation tool places its item, and for
  * `item`'s first call, then hangs, as in a job that died mid-tool.
  */
-function diesAfter(item: string) {
+/**
+ * A turn's generation with a `hold` mutation tool. Its call for `item` commits
+ * its mutation and then never returns, so the job dies with the step unsaved.
+ * `args` and `options` add to the streamText call's.
+ */
+function diesAfter(
+  item: string,
+  args: Record<string, unknown> = {},
+  options: Record<string, unknown> = {},
+) {
   const began = gate();
   let hang = true;
   const hold = around(
@@ -2635,13 +2646,52 @@ function diesAfter(item: string) {
           model,
           tools: { ...tools, hold },
           stopWhen: stepCountIs(6),
+          ...args,
         },
-        deltas,
+        { ...deltas, ...options },
       );
       await r.consumeStream();
     },
   };
 }
+/** A job attempt that starts `run` and dies once the held call has begun. */
+const diesIn =
+  (died: ReturnType<typeof diesAfter>, model: MockModel): Job =>
+  async (ctx, ids) => {
+    void died.run(ctx, ids, model).catch(() => {});
+    await died.began;
+    throw new Error("job died mid-tool");
+  };
+/** A model that streams `parts(prompt)`, and keeps each prompt it was sent. */
+function prompted(
+  parts: (prompt: LanguageModelV4Prompt) => LanguageModelV4StreamPart[],
+) {
+  const prompts: LanguageModelV4Prompt[] = [];
+  const model = mockModel({
+    doStream: async ({ prompt }) => {
+      prompts.push(prompt);
+      const queued = parts(prompt);
+      return {
+        stream: new ReadableStream<LanguageModelV4StreamPart>({
+          start(c) {
+            queued.forEach((p) => c.enqueue(p));
+            c.close();
+          },
+        }),
+      };
+    },
+  }) as MockModel;
+  return { model, prompts };
+}
+/** The ids of the tool calls whose results a prompt holds. */
+const answeredIn = (prompt: LanguageModelV4Prompt) =>
+  prompt.flatMap((m) =>
+    m.role === "tool"
+      ? m.content.flatMap((p) =>
+          p.type === "tool-result" ? [p.toolCallId] : [],
+        )
+      : [],
+  );
 
 test("a plain start() generation's step save that fails can be saved again by the app: the generation goes on", async () => {
   const t = createTest();
@@ -3463,4 +3513,428 @@ test("a plain continuation's approved mutation tool runs as the signed-in caller
       : [],
   );
   expect(outputs).toEqual([{ type: "text", value: "alice" }]);
+});
+
+test("a retry that dies after its own next mutation call keeps that call: the third attempt runs neither mutation again", async () => {
+  // As a model does: it orders the pen until its prompt has the pen's result.
+  const pen = () =>
+    prompted((prompt) =>
+      answeredIn(prompt).some((id) => id.startsWith("pen"))
+        ? answer("Done.")
+        : toolStep([
+            { id: `pen${prompt.length}`, tool: "hold", input: { item: "pen" } },
+          ]),
+    );
+  const second = pen();
+  const third = pen();
+  job.push(
+    diesIn(
+      diesAfter("book"),
+      scripted(
+        toolStep([{ id: "book", tool: "hold", input: { item: "book" } }]),
+      ),
+    ),
+    diesIn(diesAfter("pen"), second.model),
+    (ctx, ids) => diesAfter("none").run(ctx, ids, third.model),
+  );
+  const s = await sent(custom);
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  expect({
+    orders: (await s.orders()).map((o) => o.item),
+    thirdModelCalls: third.prompts.length,
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    orders: ["book", "pen"],
+    thirdModelCalls: 1,
+    last: ["assistant", "success", "Done."],
+  });
+});
+
+test("a retry of a step cut off after its mutation tool ran asks again for the approval its other call needs, and does not run that call", async () => {
+  const again = scripted("Done.");
+  job.push(
+    diesIn(
+      diesAfter("book"),
+      scripted(
+        toolStep([
+          { id: "a1", tool: "approvedPlace", input: { item: "pen" } },
+          { id: "h1", tool: "hold", input: { item: "book" } },
+        ]),
+      ),
+    ),
+    (ctx, ids) => diesAfter("none").run(ctx, ids, again),
+  );
+  const s = await sent(custom);
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  const parts = (await s.docs()).flatMap(
+    (m): { type: string; toolCallId?: string }[] =>
+      Array.isArray(m.message?.content) ? m.message.content : [],
+  );
+  expect({
+    orders: (await s.orders()).map((o) => o.item),
+    modelCalls: calls(again),
+    asksFor: parts.flatMap((p) =>
+      p.type === "tool-approval-request" ? [p.toolCallId] : [],
+    ),
+    results: parts.flatMap((p) =>
+      p.type === "tool-result" ? [p.toolCallId] : [],
+    ),
+  }).toEqual({
+    orders: ["book"],
+    modelCalls: 0,
+    asksFor: ["a1"],
+    results: ["h1"],
+  });
+});
+
+test("a retry of a step cut off after its mutation tool ran leaves the step's client tool call for the app to answer", async () => {
+  const again = scripted("Done.");
+  job.push(
+    diesIn(
+      diesAfter("book"),
+      scripted(
+        toolStep([
+          { id: "q1", tool: "ask" },
+          { id: "h1", tool: "hold", input: { item: "book" } },
+        ]),
+      ),
+    ),
+    (ctx, ids) => diesAfter("none").run(ctx, ids, again),
+  );
+  const s = await sent(custom);
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  expect({
+    orders: (await s.orders()).map((o) => o.item),
+    modelCalls: calls(again),
+    rows: (await s.rows()).map((r) => [r[0], r[1]]),
+  }).toEqual({
+    orders: ["book"],
+    modelCalls: 0,
+    rows: [
+      ["user", "success"],
+      ["assistant", "success"],
+      ["tool", "success"],
+    ],
+  });
+});
+
+test("a retry of a step cut off after its mutation tool ran answers, though the step also held a call whose input is not JSON", async () => {
+  const again = scripted("Done.");
+  job.push(
+    diesIn(
+      diesAfter("book"),
+      scripted([
+        { type: "stream-start", warnings: [] },
+        {
+          type: "tool-call",
+          toolCallId: "bad",
+          toolName: "lookup",
+          input: '{"cut": ',
+        },
+        {
+          type: "tool-call",
+          toolCallId: "h1",
+          toolName: "hold",
+          input: '{"item":"book"}',
+        },
+        {
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: "" },
+          usage,
+        },
+      ]),
+    ),
+    (ctx, ids) => diesAfter("none").run(ctx, ids, again),
+  );
+  const s = await sent(custom);
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  expect({
+    orders: (await s.orders()).map((o) => o.item),
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    orders: ["book"],
+    last: ["assistant", "success", "Done."],
+  });
+});
+
+test("a retry of a step cut off after its mutation tool ran counts that step toward the step limit: at a limit of one, no model is called", async () => {
+  const again = scripted("Done.");
+  const one = { stopWhen: stepCountIs(1) };
+  job.push(
+    diesIn(
+      diesAfter("book", one),
+      scripted(toolStep([{ id: "h1", tool: "hold", input: { item: "book" } }])),
+    ),
+    (ctx, ids) => diesAfter("none", one).run(ctx, ids, again),
+  );
+  const s = await sent(custom);
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  expect({
+    orders: (await s.orders()).map((o) => o.item),
+    modelCalls: calls(again),
+    rows: (await s.rows()).map((r) => [r[0], r[1]]),
+    retry: await s.retry(),
+  }).toEqual({
+    orders: ["book"],
+    modelCalls: 0,
+    rows: [
+      ["user", "success"],
+      ["assistant", "success"],
+      ["tool", "success"],
+    ],
+    retry: false,
+  });
+});
+
+test("a retry of a step cut off after its mutation tool ran sends the model the provider metadata of the step's text", async () => {
+  const next = prompted(() => answer("Done."));
+  const signature = { google: { thoughtSignature: "sig-1" } };
+  job.push(
+    diesIn(
+      diesAfter("book"),
+      scripted([
+        { type: "stream-start", warnings: [] },
+        { type: "text-start", id: "t", providerMetadata: signature },
+        { type: "text-delta", id: "t", delta: "Ordering." },
+        { type: "text-end", id: "t" },
+        {
+          type: "tool-call",
+          toolCallId: "h1",
+          toolName: "hold",
+          input: '{"item":"book"}',
+        },
+        {
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: "" },
+          usage,
+        },
+      ]),
+    ),
+    (ctx, ids) => diesAfter("none").run(ctx, ids, next.model),
+  );
+  const s = await sent(custom);
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  const text = next.prompts[0]
+    .flatMap((m) => (m.role === "assistant" ? m.content : []))
+    .find((p) => p.type === "text");
+  expect(text).toMatchObject({ text: "Ordering.", providerOptions: signature });
+});
+
+test.each([
+  [
+    "a contextHandler that leaves out the reply so far",
+    {
+      contextHandler: async (
+        _ctx: unknown,
+        c: Record<
+          "search" | "recent" | "inputMessages" | "inputPrompt",
+          unknown[]
+        >,
+      ) => [...c.search, ...c.recent, ...c.inputMessages, ...c.inputPrompt],
+    },
+  ],
+  [
+    "contextOptions that exclude tool messages",
+    { contextOptions: { excludeToolMessages: true } },
+  ],
+  [
+    "contextOptions with no recent messages",
+    { contextOptions: { recentMessages: 0 } },
+  ],
+])(
+  "with %s, a retry still sends the model the step the turn saved, and its mutation runs once",
+  async (_name, options) => {
+    // As a model does: it orders the book until its prompt has the result.
+    const orderOnce = () =>
+      prompted((prompt) =>
+        answeredIn(prompt).length
+          ? answer("Done.")
+          : toolStep([
+              {
+                id: `h${prompt.length}`,
+                tool: "hold",
+                input: { item: "book" },
+              },
+            ]),
+      );
+    const again = orderOnce();
+    job.push(
+      (ctx, ids) =>
+        diesAfter("none", {}, options).run(
+          ctx,
+          ids,
+          scripted(
+            toolStep([{ id: "h1", tool: "hold", input: { item: "book" } }]),
+            new Error("socket hang up"),
+          ),
+        ),
+      (ctx, ids) => diesAfter("none", {}, options).run(ctx, ids, again.model),
+    );
+    const s = await sent(custom);
+    await s.drain();
+    await s.retry();
+    await s.drain();
+    expect({
+      orders: (await s.orders()).map((o) => o.item),
+      answered: answeredIn(again.prompts[0]),
+      last: (await s.rows()).at(-1),
+    }).toEqual({
+      orders: ["book"],
+      answered: ["h1"],
+      last: ["assistant", "success", "Done."],
+    });
+  },
+);
+
+test("on a retry, stopWhen gets each saved step with its usage, finish reason and its tool results as the tools returned them", async () => {
+  const seen: unknown[] = [];
+  const args = {
+    stopWhen: ({
+      steps,
+    }: {
+      steps: {
+        usage: { totalTokens?: number };
+        finishReason: string;
+        toolResults: { toolCallId: string; output: unknown }[];
+      }[];
+    }) => {
+      seen.push(
+        steps.map((step) => ({
+          tokens: step.usage.totalTokens,
+          finishReason: step.finishReason,
+          results: step.toolResults.map((r) => [r.toolCallId, r.output]),
+        })),
+      );
+      return steps.length >= 6;
+    },
+  };
+  job.push(
+    (ctx, ids) =>
+      diesAfter("none", args).run(
+        ctx,
+        ids,
+        scripted(
+          toolStep([{ id: "h1", tool: "hold", input: { item: "book" } }]),
+          new Error("socket hang up"),
+        ),
+      ),
+    async (ctx, ids) => {
+      seen.length = 0;
+      await diesAfter("none", args).run(
+        ctx,
+        ids,
+        scripted(
+          toolStep([{ id: "h2", tool: "hold", input: { item: "pen" } }]),
+          "Done.",
+        ),
+      );
+    },
+  );
+  const s = await sent(custom);
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  expect({ seen, last: (await s.rows()).at(-1) }).toEqual({
+    seen: [
+      [
+        {
+          tokens: 2,
+          finishReason: "tool-calls",
+          results: [["h1", "placed book"]],
+        },
+        {
+          tokens: 2,
+          finishReason: "tool-calls",
+          results: [["h2", "placed pen"]],
+        },
+      ],
+    ],
+    last: ["assistant", "success", "Done."],
+  });
+});
+
+test("on a retry, stopWhen gets a saved step's tool result whole, though its value was moved to file storage", async () => {
+  const lengths: number[][][] = [];
+  const args = {
+    tools: {
+      ...tools,
+      manual: createTool({
+        inputSchema: z.object({}),
+        execute: async () => "x".repeat(MAX_INLINE_TOOL_OUTPUT + 1),
+      }),
+    },
+    stopWhen: ({
+      steps,
+    }: {
+      steps: { toolResults: { output: unknown }[] }[];
+    }) => {
+      lengths.push(
+        steps.map((step) =>
+          step.toolResults.map((result) => String(result.output).length),
+        ),
+      );
+      return steps.length >= 6;
+    },
+  };
+  job.push(
+    (ctx, ids) =>
+      diesAfter("none", args).run(
+        ctx,
+        ids,
+        scripted(
+          toolStep([{ id: "m1", tool: "manual" }]),
+          new Error("socket hang up"),
+        ),
+      ),
+    async (ctx, ids) => {
+      lengths.length = 0;
+      await diesAfter("none", args).run(
+        ctx,
+        ids,
+        scripted(toolStep([{ id: "l1", tool: "lookup" }]), "Done."),
+      );
+    },
+  );
+  const s = await sent(custom);
+  // loadStoredToolOutputs in mapping.ts downloads the stored value from its
+  // URL, which here is served from the test's file storage by its sha256.
+  const fetched = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async (input) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const sha256 = decodeURIComponent(url.split("/api/storage/")[1] ?? "");
+      const bytes = await s.t.run(async (ctx) => {
+        const files = await ctx.db.system.query("_storage").collect();
+        const file = files.find((f) => f.sha256 === sha256);
+        return file && (await (await ctx.storage.get(file._id))?.arrayBuffer());
+      });
+      return bytes
+        ? new Response(new Uint8Array(bytes))
+        : new Response(null, { status: 404 });
+    });
+  try {
+    await s.drain();
+    await s.retry();
+    await s.drain();
+  } finally {
+    fetched.mockRestore();
+  }
+  expect({ lengths, last: (await s.rows()).at(-1) }).toEqual({
+    lengths: [[[MAX_INLINE_TOOL_OUTPUT + 1], ["found".length]]],
+    last: ["assistant", "success", "Done."],
+  });
 });

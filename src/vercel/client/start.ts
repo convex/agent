@@ -1,9 +1,5 @@
-import type {
-  ReasoningPart,
-  TextPart,
-  ToolCallPart,
-} from "@ai-sdk/provider-utils";
-import { docsToModelMessages } from "../mapping.js";
+import { docsToModelMessages, loadStoredToolOutputs } from "../mapping.js";
+import { inlineMessagesFiles } from "./files.js";
 import {
   asSchema,
   isStepCount,
@@ -159,58 +155,78 @@ function reemitted(replay: Resume["replay"]) {
   );
 }
 /**
- * A step an earlier attempt saved, as the app's stopWhen and
- * prepareStep see it: its content, calls, results and text, rebuilt from its
- * saved rows. The AI SDK never ran it in this call.
+ * A step an earlier attempt saved, shaped as the AI SDK's StepResult for the
+ * app's stopWhen and prepareStep, from the rows `saveStep` wrote. The usage,
+ * finish reason, warnings and provider metadata come from the assistant row,
+ * where `serializeStepMessages` in mapping.ts puts them. The rows keep each
+ * tool result as the model read it, so `output` is that value: for a tool
+ * with `toModelOutput` it is what that returned, and a failed call is a
+ * `tool-error` part.
  */
-function savedStepOf(messages: MessageDoc[]) {
-  type Part = { type: string; text?: string };
-  const content = docsToModelMessages(messages).flatMap((m): Part[] =>
-    typeof m.content === "string"
-      ? [{ type: "text", text: m.content }]
-      : (m.content as Part[]),
-  );
+function savedStepOf(rows: MessageDoc[]) {
+  const assistant = rows.find((row) => row.message?.role === "assistant");
+  const messages = docsToModelMessages(rows);
+  const inputs = new Map<string, unknown>();
+  const content = messages.flatMap((message) => {
+    if (typeof message.content === "string") {
+      return message.content
+        ? [{ type: "text" as const, text: message.content }]
+        : [];
+    }
+    return message.content.map((part) => {
+      const { providerOptions: providerMetadata, ...rest } =
+        part as typeof part & {
+          providerOptions?: unknown;
+        };
+      if (rest.type === "tool-call") inputs.set(rest.toolCallId, rest.input);
+      if (rest.type !== "tool-result") {
+        return providerMetadata ? { ...rest, providerMetadata } : rest;
+      }
+      const { output, ...result } = rest;
+      const input = inputs.get(rest.toolCallId);
+      return output.type === "error-text" || output.type === "error-json"
+        ? { ...result, type: "tool-error" as const, input, error: output.value }
+        : {
+            ...result,
+            input,
+            output: "value" in output ? output.value : output,
+          };
+    });
+  });
+  const textOf = (type: "text" | "reasoning") =>
+    content.flatMap((part) => (part.type === type ? [part.text] : [])).join("");
+  const usage = assistant?.usage;
   return {
     content,
+    text: textOf("text"),
+    reasoningText: textOf("reasoning") || undefined,
     toolCalls: content.filter((part) => part.type === "tool-call"),
     toolResults: content.filter((part) => part.type === "tool-result"),
-    text: content
-      .filter((part) => part.type === "text")
-      .map((part) => part.text ?? "")
-      .join(""),
+    finishReason:
+      assistant?.finishReason ??
+      (content.some((part) => part.type === "tool-call")
+        ? "tool-calls"
+        : "stop"),
+    // serializeUsage in mapping.ts, the other way.
+    usage: {
+      inputTokens: usage?.promptTokens,
+      inputTokenDetails: {
+        noCacheTokens: usage?.nonCachedInputTokens,
+        cacheReadTokens: usage?.cachedInputTokens,
+        cacheWriteTokens: usage?.cacheWriteInputTokens,
+      },
+      outputTokens: usage?.completionTokens,
+      outputTokenDetails: {
+        textTokens: usage?.textOutputTokens,
+        reasoningTokens: usage?.reasoningTokens,
+      },
+      totalTokens: usage?.totalTokens,
+      raw: usage?.raw,
+    },
+    warnings: assistant?.warnings,
+    providerMetadata: assistant?.providerMetadata,
+    response: { messages },
   };
-}
-/**
- * An open step's recorded model output as the assistant message
- * the thread would hold for it. Only text, reasoning and the model's own tool
- * calls convert: anything else (a file, a provider-executed call) returns
- * undefined, and the step replays through the stand-in model as before.
- */
-function recordedOutputOf(content: LanguageModelV4Content[] | undefined) {
-  if (!content?.some((part) => part.type === "tool-call")) return undefined;
-  const parts: (TextPart | ReasoningPart | ToolCallPart)[] = [];
-  for (const part of content) {
-    if (part.type === "text") {
-      parts.push({ type: "text", text: part.text });
-    } else if (part.type === "reasoning") {
-      parts.push({
-        type: "reasoning",
-        text: part.text,
-        providerOptions: part.providerMetadata,
-      });
-    } else if (part.type === "tool-call" && !part.providerExecuted) {
-      parts.push({
-        type: "tool-call",
-        toolCallId: part.toolCallId,
-        toolName: part.toolName,
-        input: JSON.parse(part.input || "{}"),
-        providerOptions: part.providerMetadata,
-      });
-    } else {
-      return undefined;
-    }
-  }
-  return { role: "assistant" as const, content: parts };
 }
 export async function startGeneration<
   T,
@@ -632,16 +648,22 @@ export async function startTurnGeneration<
   // The generation holding a turn's handle replays what an earlier attempt of
   // it did, and records what its mutation tools commit.
   let plan: ReturnType<typeof replayPlan> | undefined;
-  // A turn's retry with a step open reads
-  // the steps its earlier attempts saved as history, through contextFor, and
-  // starts at the open step. Only the open step's recorded model output still
-  // goes through replayPlan. A plain generation's finished reply, and a turn
-  // with no step open, replay as before.
+  // A turn's retry with a step open sends the model the steps its earlier
+  // attempts saved as history, and starts at the open step. Only the open
+  // step's recorded model output still goes through replayPlan. A plain
+  // generation's finished reply, and a turn with no step open, replay as
+  // before.
   const resumesFromMessages =
     turnHandle !== undefined && !!resume && resume.steps !== undefined;
-  const earlierSteps = resumesFromMessages
-    ? resume!.replay.map(({ messages }) => savedStepOf(messages))
-    : [];
+  // Those saved steps' rows. contextFor leaves them out and they are added
+  // after it below, so neither contextOptions nor the app's contextHandler
+  // can drop a step: a model that does not see a call's result calls again.
+  const savedSteps = resumesFromMessages
+    ? reemitted(resume!.replay)
+    : undefined;
+  // Each saved step's rows, with the tool results `storeLargeToolOutput` in
+  // mapping.ts moved to file storage read back into them.
+  let savedRows: MessageDoc[][] = [];
   const replay = resumesFromMessages ? [] : (resume?.replay ?? []);
   if (resume) {
     generationId = resume.generationId;
@@ -660,23 +682,34 @@ export async function startTurnGeneration<
     // a decided approval last instead, the AI SDK would run the approved call
     // again.
     if (!resume.done) {
-      fetched = await contextFor(
-        resume.promptMessageId,
-        resumesFromMessages ? undefined : reemitted(replay),
-      ).catch(async (error: unknown) => {
-        // Its begin opened the generation, so it reports this failure as it
-        // does a model's.
-        await ctx.runMutation(component.messages.finalizeGeneration, {
-          threadId: threadId!,
-          order: resume.order,
-          generationId,
-          generation: resume.generation,
-          result: { status: "failed", error: errorToString(error) },
-          onSaveMessages,
-          failure: failureOf(error),
+      fetched = await Promise.all([
+        contextFor(resume.promptMessageId, savedSteps ?? reemitted(replay)),
+        Promise.all(
+          resumesFromMessages
+            ? resume.replay.map(({ messages }) =>
+                loadStoredToolOutputs(messages),
+              )
+            : [],
+        ),
+      ])
+        .then(([context, rows]) => {
+          savedRows = rows;
+          return context;
+        })
+        .catch(async (error: unknown) => {
+          // Its begin opened the generation, so it reports this failure as it
+          // does a model's.
+          await ctx.runMutation(component.messages.finalizeGeneration, {
+            threadId: threadId!,
+            order: resume.order,
+            generationId,
+            generation: resume.generation,
+            result: { status: "failed", error: errorToString(error) },
+            onSaveMessages,
+            failure: failureOf(error),
+          });
+          throw error;
         });
-        throw error;
-      });
     }
   }
   fetched ??= await contextFor(args.promptMessageId).catch(
@@ -693,53 +726,20 @@ export async function startTurnGeneration<
     },
   );
   const { savedCalls, decisions, ...context } = fetched;
-  // The open step's recorded model output
-  // goes to the AI SDK as history, each of its calls marked approved. The SDK
-  // runs approved calls before its first model call, so it runs these as it
-  // runs an approval continuation's, and no stand-in model replays the step.
-  // `resumedOutput` is saved with the step: the thread has no row for it yet.
-  let resumedOutput: ModelMessage[] = [];
-  const recorded = resumesFromMessages
-    ? recordedOutputOf(plan!.steps[0]?.content)
-    : undefined;
-  if (recorded) {
-    plan!.steps = [];
-    const approvalIdOf = (toolCallId: string) => `resume:${toolCallId}`;
-    const calls = recorded.content.filter((part) => part.type === "tool-call");
+  const earlierSteps = savedRows.map(savedStepOf);
+  if (savedSteps) {
+    const saved = docsToModelMessages(
+      savedRows.flat().filter((row) => savedSteps.has(row._id)),
+    );
+    // fetchPromptContext does the same for the messages it returns: a file
+    // URL on localhost is no use to a model provider.
     context.messages = [
       ...context.messages,
-      {
-        role: "assistant",
-        content: [
-          ...recorded.content,
-          ...calls.map((call) => ({
-            type: "tool-approval-request" as const,
-            approvalId: approvalIdOf(call.toolCallId),
-            toolCallId: call.toolCallId,
-          })),
-        ],
-      },
-      {
-        role: "tool",
-        content: calls.map((call) => ({
-          type: "tool-approval-response" as const,
-          approvalId: approvalIdOf(call.toolCallId),
-          approved: true,
-        })),
-      },
+      ...(process.env.CONVEX_CLOUD_URL?.startsWith("http://127.0.0.1")
+        ? await inlineMessagesFiles(saved)
+        : saved),
     ];
-    resumedOutput = [recorded];
   }
-  // The results of the resumed step's calls, for a caller that runs the AI
-  // SDK itself (agent.start) and saves through `save`. The SDK's first
-  // prepareStep gets them as responseMessages.
-  let resumedResults: ModelMessage[] = [];
-  /** The resumed step's recorded output, once: its first save carries it. */
-  const takeResumedOutput = () => {
-    const output = resumedOutput;
-    resumedOutput = [];
-    return output;
-  };
   // The turn's step of each step of the generation's one AI SDK call, by its
   // stepNumber: the saved steps begin listed, replaying, then its open step,
   // then each the component opens with the save before it, in order.
@@ -913,9 +913,6 @@ export async function startTurnGeneration<
     repairs: new Map(),
     ran: new Set(),
     known: plan?.known[0] ?? new Map(),
-    // The SDK runs the open step's approved calls before prepareStep names
-    // the step, and runMutation keys each call by it.
-    step: recorded ? resume!.steps![0].step : undefined,
   };
   // The SDK's verdict on each repair: a call it refused is invalid.
   const contentOf = (step: StepResult<ToolSet, RUNTIME_CONTEXT>) =>
@@ -1004,10 +1001,6 @@ export async function startTurnGeneration<
       await claims.answer(step);
     }
     if (unsaved) throw unsaved.error;
-    if (at === 0 && recorded) {
-      resumedResults =
-        (step as { responseMessages?: ModelMessage[] }).responseMessages ?? [];
-    }
     if (resume) {
       steps[at] ??=
         queue.shift() ??
@@ -1294,7 +1287,6 @@ export async function startTurnGeneration<
         held = {
           step,
           responseMessages: [
-            ...takeResumedOutput(),
             ...initialResponseMessages,
             ...step.response.messages,
           ],
@@ -1333,16 +1325,6 @@ export async function startTurnGeneration<
       finishStreamId?: string,
     ) => {
       if (resume?.done || entryOf(toSave)?.replayed) return;
-      if ("step" in toSave && resumedOutput.length > 0) {
-        toSave = {
-          ...toSave,
-          responseMessages: [
-            ...takeResumedOutput(),
-            ...resumedResults,
-            ...(toSave.responseMessages ?? toSave.step.response.messages),
-          ],
-        };
-      }
       // The approved calls' results a job's own prepareStep kept from answer
       // are saved with its step. A caller may save a plain step again, but
       // not those results, nor a turn's step.
