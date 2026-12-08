@@ -37,6 +37,7 @@ import {
 } from "../index.js";
 import type { MessageDoc } from "../../validators.js";
 import type { ActionCtx } from "./types.js";
+import { MAX_INLINE_TOOL_OUTPUT } from "./files.js";
 import {
   failureOf,
   GENERATION,
@@ -3685,3 +3686,142 @@ test.each([
     });
   },
 );
+
+test("on a retry, stopWhen gets each saved step with its usage, finish reason and its tool results as the tools returned them", async () => {
+  const seen: unknown[] = [];
+  const args = {
+    stopWhen: ({
+      steps,
+    }: {
+      steps: {
+        usage: { totalTokens?: number };
+        finishReason: string;
+        toolResults: { toolCallId: string; output: unknown }[];
+      }[];
+    }) => {
+      seen.push(
+        steps.map((step) => ({
+          tokens: step.usage.totalTokens,
+          finishReason: step.finishReason,
+          results: step.toolResults.map((r) => [r.toolCallId, r.output]),
+        })),
+      );
+      return steps.length >= 6;
+    },
+  };
+  job.push(
+    (ctx, ids) =>
+      diesAfter("none", args).run(
+        ctx,
+        ids,
+        scripted(
+          toolStep([{ id: "h1", tool: "hold", input: { item: "book" } }]),
+          new Error("socket hang up"),
+        ),
+      ),
+    async (ctx, ids) => {
+      seen.length = 0;
+      await diesAfter("none", args).run(
+        ctx,
+        ids,
+        scripted(
+          toolStep([{ id: "h2", tool: "hold", input: { item: "pen" } }]),
+          "Done.",
+        ),
+      );
+    },
+  );
+  const s = await sent(custom);
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  expect({ seen, last: (await s.rows()).at(-1) }).toEqual({
+    seen: [
+      [
+        {
+          tokens: 2,
+          finishReason: "tool-calls",
+          results: [["h1", "placed book"]],
+        },
+        {
+          tokens: 2,
+          finishReason: "tool-calls",
+          results: [["h2", "placed pen"]],
+        },
+      ],
+    ],
+    last: ["assistant", "success", "Done."],
+  });
+});
+
+test("on a retry, stopWhen gets a saved step's tool result whole, though its value was moved to file storage", async () => {
+  const lengths: number[][][] = [];
+  const args = {
+    tools: {
+      ...tools,
+      manual: createTool({
+        inputSchema: z.object({}),
+        execute: async () => "x".repeat(MAX_INLINE_TOOL_OUTPUT + 1),
+      }),
+    },
+    stopWhen: ({
+      steps,
+    }: {
+      steps: { toolResults: { output: unknown }[] }[];
+    }) => {
+      lengths.push(
+        steps.map((step) =>
+          step.toolResults.map((result) => String(result.output).length),
+        ),
+      );
+      return steps.length >= 6;
+    },
+  };
+  job.push(
+    (ctx, ids) =>
+      diesAfter("none", args).run(
+        ctx,
+        ids,
+        scripted(
+          toolStep([{ id: "m1", tool: "manual" }]),
+          new Error("socket hang up"),
+        ),
+      ),
+    async (ctx, ids) => {
+      lengths.length = 0;
+      await diesAfter("none", args).run(
+        ctx,
+        ids,
+        scripted(toolStep([{ id: "l1", tool: "lookup" }]), "Done."),
+      );
+    },
+  );
+  const s = await sent(custom);
+  // loadStoredToolOutputs in mapping.ts downloads the stored value from its
+  // URL, which here is served from the test's file storage by its sha256.
+  const fetched = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async (input) => {
+      const url = String(input instanceof Request ? input.url : input);
+      const sha256 = decodeURIComponent(url.split("/api/storage/")[1] ?? "");
+      const bytes = await s.t.run(async (ctx) => {
+        const files = await ctx.db.system.query("_storage").collect();
+        const file = files.find((f) => f.sha256 === sha256);
+        return file && (await (await ctx.storage.get(file._id))?.arrayBuffer());
+      });
+      return bytes
+        ? new Response(new Uint8Array(bytes))
+        : new Response(null, { status: 404 });
+    });
+  try {
+    await s.drain();
+    await s.retry();
+    await s.drain();
+  } finally {
+    fetched.mockRestore();
+  }
+  expect({ lengths, last: (await s.rows()).at(-1) }).toEqual({
+    lengths: [[[MAX_INLINE_TOOL_OUTPUT + 1], ["found".length]]],
+    last: ["assistant", "success", "Done."],
+  });
+});
