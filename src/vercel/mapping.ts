@@ -69,6 +69,7 @@ import {
   isStorableOutput,
   storedChunkMetadata,
   storedEncoding,
+  storedFileRef,
   storedText,
   storedValueUrl,
   toolValueJson,
@@ -211,8 +212,19 @@ export async function storeLargeToolOutput(
   output: unknown,
   budget: InlineBudget = inlineBudget(),
 ): Promise<{ output: unknown; fileRefs: { url: string; fileId: string }[] }> {
-  if (!("runAction" in ctx && "storage" in ctx) || !isRecord(output)) {
-    return { output, fileRefs: [] };
+  if (!isRecord(output)) return { output, fileRefs: [] };
+  // A value already in file storage stays there, and the message being saved
+  // takes a reference to its file: `addMessages` counts each of a message's
+  // `fileIds` on its `files` row, so deleting the message the value was first
+  // saved in doesn't delete the file under this one. A mutation's ctx can
+  // do this too, since it stores nothing.
+  const owned = (
+    output.type === "content" && Array.isArray(output.value)
+      ? (output.value as unknown[])
+      : [output]
+  ).flatMap((item) => storedFileRef(item) ?? []);
+  if (!("runAction" in ctx && "storage" in ctx)) {
+    return { output, fileRefs: owned };
   }
   const store = async (text: string, mediaType: string) => {
     const file = await storeBytes(
@@ -229,6 +241,7 @@ export async function storeLargeToolOutput(
   };
   if (output.type === "content" && Array.isArray(output.value)) {
     const fileRefs: { url: string; fileId: string }[] = [];
+    let moved = false;
     const value = await Promise.all(
       output.value.map(async (part: unknown) => {
         if (
@@ -242,29 +255,30 @@ export async function storeLargeToolOutput(
         }
         const ref = await store(part.text, "text/plain");
         fileRefs.push(ref);
+        moved = true;
         const { value: _, ...stored } = withStoredValue(
           { ...part, type: "text", value: "" },
-          ref.url,
+          ref,
         );
         return { ...stored, text: "" };
       }),
     );
-    return fileRefs.length
-      ? { output: { ...output, value }, fileRefs }
-      : { output, fileRefs };
+    return moved
+      ? { output: { ...output, value }, fileRefs: [...owned, ...fileRefs] }
+      : { output, fileRefs: owned };
   }
   if (
     !isStorableOutput(output) ||
     storedValueUrl(output) !== undefined ||
     keepsInline(output.value)
   ) {
-    return { output, fileRefs: [] };
+    return { output, fileRefs: owned };
   }
   const isText = output.type === "text" || output.type === "error-text";
   const { text, encoding } = storedText(output);
   const ref = await store(text, isText ? "text/plain" : "application/json");
   return {
-    output: withStoredValue(output, ref.url, encoding),
+    output: withStoredValue(output, { ...ref, encoding }),
     fileRefs: [ref],
   };
 }
@@ -327,7 +341,7 @@ export async function storeLargeStreamOutputs<T>(
           providerMetadata: storedChunkMetadata(
             metadata,
             "error-text",
-            moved.fileRefs[0].url,
+            moved.fileRefs[0],
           ),
         };
       }
@@ -355,26 +369,41 @@ export async function storeLargeStreamOutputs<T>(
         budget.bytes -= convexValueSize(files);
       }
       const moved = await storeLargeToolOutput(ctx, component, output, budget);
-      if (!moved.fileRefs.length) return part;
       fileRefs.push(...moved.fileRefs);
+      // Unchanged when nothing was stored now, even if the output already
+      // named a stored file.
+      if (moved.output === output) return part;
       if (!isStorableOutput(output)) return { ...part, output: moved.output };
       return {
         ...part,
         output: emptyValue(output.type),
-        providerMetadata: storedChunkMetadata(
-          metadata,
-          output.type,
-          moved.fileRefs[0].url,
-          storedEncoding(moved.output),
-        ),
+        providerMetadata: storedChunkMetadata(metadata, output.type, {
+          ...moved.fileRefs[0],
+          encoding: storedEncoding(moved.output),
+        }),
       };
     }),
   );
   return { parts: stored, fileRefs };
 }
 
+/**
+ * The text the model reads for a stored value whose file is gone. A file is
+ * deleted when no message's `fileIds` names it, which a row saved with a
+ * reference that has no `storedFileId` can't prevent.
+ */
+export const STORED_VALUE_GONE =
+  "This tool result was kept in file storage and its file has been deleted.";
+
+/**
+ * A stored value's text, or undefined when its file no longer exists. A
+ * missing file (404) can't come back, so the caller gives the model
+ * STORED_VALUE_GONE and the thread keeps working. Any other failure may be
+ * transient, so it throws and the generation fails for a retry.
+ */
 async function readStoredValue(url: string) {
   const response = await fetch(url);
+  if (response.status === 404) return undefined;
   if (!response.ok) {
     throw new Error(`A stored tool result could not be read: ${url}`);
   }
@@ -391,7 +420,7 @@ async function loadStoredToolOutput(output: unknown): Promise<unknown> {
         if (url === undefined || !isRecord(part)) return part;
         const { value: text, ...loaded } = withLoadedValue(
           { ...part, type: "text", value: "" },
-          await readStoredValue(url),
+          (await readStoredValue(url)) ?? STORED_VALUE_GONE,
         );
         return { ...loaded, text };
       }),
@@ -402,10 +431,13 @@ async function loadStoredToolOutput(output: unknown): Promise<unknown> {
   }
   const url = storedValueUrl(output);
   if (url === undefined || typeof output.type !== "string") return output;
-  return withLoadedValue(
-    output as Record<string, unknown> & { type: string },
-    await readStoredValue(url),
-  );
+  const text = await readStoredValue(url);
+  return text === undefined
+    ? withLoadedValue({ ...output, type: "error-text" }, STORED_VALUE_GONE)
+    : withLoadedValue(
+        output as Record<string, unknown> & { type: string },
+        text,
+      );
 }
 
 /**

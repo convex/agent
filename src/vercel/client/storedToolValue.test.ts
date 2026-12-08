@@ -16,6 +16,7 @@ import { convexValueSize } from "../../streaming/valueSize.js";
 import type { MessageDoc, StreamMessage } from "../../validators.js";
 import {
   loadStoredToolOutputs,
+  STORED_VALUE_GONE,
   serializeMessage,
   serializeResponseMessages,
   storeLargeStreamOutputs,
@@ -234,6 +235,78 @@ describe("a tool result too large for a document", () => {
         outputsOf(docs).map((o) => (o as { value: string }).value.length),
       ).toEqual([300_000]);
     });
+  });
+});
+
+describe("a message saved again with a stored tool result in it", () => {
+  const toolMessage = (output: unknown) => ({
+    role: "tool" as const,
+    content: [
+      {
+        type: "tool-result" as const,
+        toolCallId: "c",
+        toolName: "t",
+        output: output as never,
+      },
+    ],
+  });
+
+  test("counts itself on the result's file, from an action or a mutation, so deleting the first message keeps the file", async () => {
+    const t = initConvexTest();
+    const { threadId, saved } = await t.action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const { messages } = await saveMessages(ctx, components.agent, {
+        threadId,
+        messages: [toolMessage({ type: "text", value: big() })],
+      });
+      return { threadId, saved: messages[0] };
+    });
+    // The app copies the message as it read it, without its fileIds.
+    const fromAction = await t.action(async (ctx) => {
+      const { messages } = await saveMessages(ctx, components.agent, {
+        threadId: await createThread(ctx, components.agent, {}),
+        messages: [saved.message!],
+      });
+      return messages[0];
+    });
+    const fromMutation = await t.mutation(async (ctx) => {
+      const { messages } = await saveMessages(ctx, components.agent, {
+        threadId: await createThread(ctx, components.agent, {}),
+        messages: [saved.message!],
+      });
+      return messages[0];
+    });
+    await t.mutation(components.agent.messages.deleteByIds, {
+      messageIds: [saved._id],
+    });
+    const file = await t.query(components.agent.files.get, {
+      fileId: saved.fileIds![0],
+    });
+    expect({
+      owned: [fromAction.fileIds, fromMutation.fileIds],
+      refcount: file?.refcount,
+      threadId: typeof threadId,
+    }).toEqual({
+      owned: [saved.fileIds, saved.fileIds],
+      refcount: 2,
+      threadId: "string",
+    });
+  });
+
+  test("whose file is gone gives the model an error result, and a failed read still throws", async () => {
+    const gone = toolMessage({
+      type: "json",
+      value: null,
+      providerOptions: { convexAgent: { storedValue: "https://files/gone" } },
+    });
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 404 }));
+    expect(outputsOf(await loadStoredToolOutputs([doc(gone)]))).toEqual([
+      { type: "error-text", value: STORED_VALUE_GONE },
+    ]);
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 503 }));
+    await expect(loadStoredToolOutputs([doc(gone)])).rejects.toThrow(
+      "A stored tool result could not be read",
+    );
   });
 });
 

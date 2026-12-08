@@ -45,6 +45,7 @@ import {
   isStorableOutput,
   storedChunkMetadata,
   storedEncoding,
+  storedFileRef,
   storedValueUrl,
 } from "../streaming/storedToolValue.js";
 import { omit, pick } from "convex-helpers";
@@ -726,12 +727,11 @@ function createAssistantUIMessage<
           const savedMetadata = metadataOf(contentPart).providerMetadata;
           const resultProviderMetadata =
             storedUrl !== undefined && isStorableOutput(typedPart.output)
-              ? (storedChunkMetadata(
-                  savedMetadata,
-                  typedPart.output.type,
-                  storedUrl,
-                  storedEncoding(typedPart.output),
-                ) as ProviderOptions)
+              ? (storedChunkMetadata(savedMetadata, typedPart.output.type, {
+                  url: storedUrl,
+                  fileId: storedFileRef(typedPart.output)?.fileId,
+                  encoding: storedEncoding(typedPart.output),
+                }) as ProviderOptions)
               : savedMetadata;
           if (call) {
             if (resultProviderMetadata) {

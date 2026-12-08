@@ -18,6 +18,12 @@ type Output = Record<string, unknown> & { type: string };
  * an infinity has no plain JSON form, so `storedText` writes that one in
  * Convex's JSON encoding (`convexToJson`) and the reference says so with
  * `storedEncoding: "convex"`. A reference without it names a plain JSON file.
+ *
+ * The reference also names the `files` row that owns the file, as
+ * `storedFileId`. A message saved again with the reference in it, such as one
+ * an app copies to another thread, gets that row in its `fileIds` from
+ * `storeLargeToolOutput`, so the file outlives the message it was first saved
+ * in. A reference written before this has no `storedFileId`.
  */
 export type StoredValueType = "text" | "error-text" | "json" | "error-json";
 
@@ -114,6 +120,26 @@ export function storedEncoding(output: unknown): StoredEncoding | undefined {
     : undefined;
 }
 
+/** What a reference to a stored value holds. */
+export type StoredRef = {
+  url: string;
+  fileId?: string;
+  encoding?: StoredEncoding;
+};
+
+/** The file that owns an output's stored value, if its reference names it. */
+export function storedFileRef(
+  output: unknown,
+): { url: string; fileId: string } | undefined {
+  const options = (output as { providerOptions?: Options } | null | undefined)
+    ?.providerOptions;
+  const url = options?.[NAMESPACE]?.storedValue;
+  const fileId = options?.[NAMESPACE]?.storedFileId;
+  return typeof url === "string" && typeof fileId === "string"
+    ? { url, fileId }
+    : undefined;
+}
+
 /** The URL of an output's stored value, if its value is in file storage. */
 export function storedValueUrl(output: unknown): string | undefined {
   const options = (output as { providerOptions?: Options } | null | undefined)
@@ -125,8 +151,7 @@ export function storedValueUrl(output: unknown): string | undefined {
 /** The output with an empty value and the URL of the file that holds it. */
 export function withStoredValue<T extends Output & { type: StoredValueType }>(
   output: T,
-  url: string,
-  encoding?: StoredEncoding,
+  { url, fileId, encoding }: StoredRef,
 ): T {
   const options = (output.providerOptions ?? {}) as Options;
   return {
@@ -137,6 +162,7 @@ export function withStoredValue<T extends Output & { type: StoredValueType }>(
       [NAMESPACE]: {
         ...options[NAMESPACE],
         storedValue: url,
+        ...(fileId ? { storedFileId: fileId } : {}),
         ...(encoding ? { storedEncoding: encoding } : {}),
       },
     },
@@ -148,7 +174,12 @@ export function withLoadedValue<T extends Output>(output: T, text: string): T {
   const { providerOptions, ...bare } = output;
   const { [NAMESPACE]: ours = {}, ...rest } = (providerOptions ??
     {}) as Options;
-  const { storedValue: _, storedEncoding: encoding, ...kept } = ours;
+  const {
+    storedValue: _,
+    storedFileId: __,
+    storedEncoding: encoding,
+    ...kept
+  } = ours;
   const options = {
     ...rest,
     ...(Object.keys(kept).length ? { [NAMESPACE]: kept } : {}),
@@ -173,8 +204,7 @@ export function withLoadedValue<T extends Output>(output: T, text: string): T {
 export function storedChunkMetadata(
   metadata: Options | undefined,
   type: StoredValueType,
-  url: string,
-  encoding?: StoredEncoding,
+  { url, fileId, encoding }: StoredRef,
 ): Options {
   return {
     ...metadata,
@@ -182,6 +212,7 @@ export function storedChunkMetadata(
       ...metadata?.[NAMESPACE],
       storedValue: url,
       storedType: type,
+      ...(fileId ? { storedFileId: fileId } : {}),
       ...(encoding ? { storedEncoding: encoding } : {}),
     },
   };
@@ -206,6 +237,7 @@ export function storedChunkOutput(metadata: Options | undefined):
   const {
     storedValue: _,
     storedType: __,
+    storedFileId: fileId,
     storedEncoding: encoding,
     ...kept
   } = ours!;
@@ -217,8 +249,11 @@ export function storedChunkOutput(metadata: Options | undefined):
   return {
     output: withStoredValue(
       { type: type as StoredValueType, value: null },
-      url,
-      encoding === "convex" ? "convex" : undefined,
+      {
+        url,
+        ...(typeof fileId === "string" ? { fileId } : {}),
+        ...(encoding === "convex" ? { encoding } : {}),
+      },
     ),
     metadata: Object.keys(left).length ? left : undefined,
   };
