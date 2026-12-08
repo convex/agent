@@ -1,9 +1,11 @@
 import { v } from "convex/values";
+// The agent package's own copy of @convex-dev/state-machines, which is not on
+// npm yet. See src/vendor/state-machines/README.md.
 import {
   defineMachine,
   defineMachines,
   type Machines,
-} from "@convex-dev/state-machines";
+} from "../vendor/state-machines/index.js";
 import {
   internalMutation,
   internalQuery,

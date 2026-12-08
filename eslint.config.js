@@ -95,6 +95,8 @@ export default [
       "playground/**/*.config.{js,ts}",
       "playground/bin/agent-playground.cjs",
       "**/_generated/",
+      // Copied unchanged from convex/state-machines, which has its own lint.
+      "src/vendor/**",
     ],
   },
   {
