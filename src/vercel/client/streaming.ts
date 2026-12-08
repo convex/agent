@@ -9,6 +9,8 @@ import {
 import type { PaginationResult } from "convex/server";
 import { v, type VObject } from "convex/values";
 import { errorToString } from "../../errors.js";
+import { toolValueJson } from "../../streaming/storedToolValue.js";
+import { storeLargeStreamOutputs } from "../mapping.js";
 import {
   encodeToolJsonChunks,
   sendToolJson,
@@ -712,15 +714,25 @@ export class DeltaStreamer<T> {
     const start = this.#cursor;
     const pendingParts = this.#nextParts;
     this.#nextParts = [];
-    const materialized = this.config.materialize
+    const files = this.config.materialize
       ? await this.config.materialize(pendingParts)
       : { parts: pendingParts, fileRefs: [] };
-    // `streams.addDelta` saves a delta as one document of at most 1 MiB. The
-    // delta takes parts until their JSON passes MAX_DELTA_CHARS, and the rest
-    // go back to the front of #nextParts for the next write.
+    // `streams.addDelta` saves a delta as one document of at most 1 MiB, so a
+    // tool result too large for it goes to file storage first.
+    const outputs = await storeLargeStreamOutputs(
+      this.ctx,
+      this.component,
+      files.parts,
+    );
+    const materialized = {
+      parts: outputs.parts,
+      fileRefs: [...files.fileRefs, ...outputs.fileRefs],
+    };
+    // The delta takes parts until their JSON passes MAX_DELTA_CHARS, and the
+    // rest go back to the front of #nextParts for the next write.
     let taken = 0;
     for (let chars = 0; taken < materialized.parts.length; taken++) {
-      chars += JSON.stringify(materialized.parts[taken])?.length ?? 0;
+      chars += toolValueJson(materialized.parts[taken]).length;
       if (taken > 0 && chars > MAX_DELTA_CHARS) break;
     }
     this.#nextParts = [...materialized.parts.slice(taken), ...this.#nextParts];
@@ -808,7 +820,12 @@ export class DeltaStreamer<T> {
     if (!this.#abortPromise) {
       this.#stopKeepAlive();
       this.#cancelScheduledFlush();
-      const held = waitForOngoingWrite && this.#nextParts.length > 0;
+      // A write in flight can put parts back in #nextParts: `#createDelta`
+      // returns the ones past a delta's size. So the abort holds for it as it
+      // does for parts already waiting, and writes them before it signals.
+      const held =
+        waitForOngoingWrite &&
+        (this.#nextParts.length > 0 || this.#ongoingWrite !== undefined);
       if (held) this.#stoppedAccepting = true;
       else this.abortController.abort();
       this.#abortPromise = this.#abortCreatedStream(

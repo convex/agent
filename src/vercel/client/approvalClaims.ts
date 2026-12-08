@@ -7,7 +7,11 @@ import type {
   ToolSet,
 } from "ai";
 import { createToolModelOutput } from "ai/internal";
-import { serializeMessage, toModelMessage } from "../mapping.js";
+import {
+  loadStoredToolOutputs,
+  serializeMessage,
+  toModelMessage,
+} from "../mapping.js";
 import {
   resultDetails,
   withToolDetails,
@@ -105,10 +109,11 @@ export function approvalClaims(
       });
     if (claim.kind === "run") return { keyed: claim.keyed };
     if (claim.kind === "refused") throw STARTED_ELSEWHERE;
-    const [part] = toModelMessage({
-      role: "tool",
-      content: [claim.part],
-    }).content as ToolResultPart[];
+    // The saved result may keep its value in file storage.
+    const [saved] = await loadStoredToolOutputs([
+      { message: { role: "tool" as const, content: [claim.part] } },
+    ]);
+    const [part] = toModelMessage(saved.message).content as ToolResultPart[];
     const modelOutput = part.output;
     if (modelOutput.type === "error-text") throw modelOutput.value;
     return {
