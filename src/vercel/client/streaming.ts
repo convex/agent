@@ -9,7 +9,8 @@ import {
 import type { PaginationResult } from "convex/server";
 import { v, type VObject } from "convex/values";
 import { errorToString } from "../../errors.js";
-import { toolValueJson } from "../../streaming/storedToolValue.js";
+import { convexValueSize } from "../../streaming/valueSize.js";
+import { inlineBudget } from "../fileMaterialization.js";
 import { storeLargeStreamOutputs } from "../mapping.js";
 import {
   encodeToolJsonChunks,
@@ -278,6 +279,10 @@ export class DeltaStreamer<T> {
       | null;
   };
   #nextParts: T[] = [];
+  // What the open step's assistant message keeps inline of the results of
+  // tools its provider ran. `storeLargeStreamOutputs` in mapping.ts counts
+  // them here and refills it at each `start-step`.
+  #assistantInline = inlineBudget();
   #latestWrite: number = 0;
   #ongoingWrite: Promise<void> | undefined;
   #flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -723,17 +728,18 @@ export class DeltaStreamer<T> {
       this.ctx,
       this.component,
       files.parts,
+      this.#assistantInline,
     );
     const materialized = {
       parts: outputs.parts,
       fileRefs: [...files.fileRefs, ...outputs.fileRefs],
     };
-    // The delta takes parts until their JSON passes MAX_DELTA_CHARS, and the
+    // The delta takes parts until their size passes MAX_DELTA_BYTES, and the
     // rest go back to the front of #nextParts for the next write.
     let taken = 0;
-    for (let chars = 0; taken < materialized.parts.length; taken++) {
-      chars += toolValueJson(materialized.parts[taken]).length;
-      if (taken > 0 && chars > MAX_DELTA_CHARS) break;
+    for (let bytes = 0; taken < materialized.parts.length; taken++) {
+      bytes += convexValueSize(materialized.parts[taken]);
+      if (taken > 0 && bytes > MAX_DELTA_BYTES) break;
     }
     this.#nextParts = [...materialized.parts.slice(taken), ...this.#nextParts];
     const end = start + taken;
@@ -892,10 +898,13 @@ export class DeltaStreamer<T> {
 }
 
 /**
- * The most JSON characters of parts one stream delta carries. A character is
- * at most 3 bytes of UTF-8 in a document, so a delta stays under 1 MiB.
+ * The most bytes of parts one stream delta carries, as `convexValueSize`
+ * counts them, which is how Convex sizes the delta's document. The part that
+ * would pass this starts the next delta. A delta is over this only when its
+ * first part alone is, and `storeLargeStreamOutputs` keeps a tool result's
+ * part to the 512 KiB of `inlineBudget`, so a delta stays under 1 MiB.
  */
-const MAX_DELTA_CHARS = 320 * 1024;
+const MAX_DELTA_BYTES = 512 * 1024;
 
 /**
  * Compressing parts when streaming to save bandwidth in deltas.

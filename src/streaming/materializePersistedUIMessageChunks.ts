@@ -272,11 +272,23 @@ export function projectPersistedUIMessageChunkParts(
         toolContent.push(toolResult(part, "normal"));
       }
     }
-    if (toolContent.length > 0) {
-      messages.push({
-        message: { role: "tool", content: toolContent },
-        sources: [],
-      });
+    // One tool message per result, as `oneResultPerMessage` in
+    // vercel/mapping.ts saves a step: a step's results together can pass the
+    // 1 MiB of one row, and `getStreamingMessagesWithMetadata` in
+    // component/streams.ts skips the rows a step already saved by counting
+    // them, so recovery has to make the same rows the save does.
+    const results = toolContent.filter((part) => part.type === "tool-result");
+    const groups =
+      results.length < 2
+        ? [toolContent]
+        : [
+            toolContent.filter((part) => part.type !== "tool-result"),
+            ...results.map((result) => [result]),
+          ];
+    for (const content of groups) {
+      if (content.length > 0) {
+        messages.push({ message: { role: "tool", content }, sources: [] });
+      }
     }
   }
 
@@ -399,8 +411,10 @@ function toolResult(
   // A result too large for a delta was streamed with no value and a reference
   // to its file, which `storeLargeStreamOutputs` in vercel/mapping.ts wrote.
   // The saved output is the one a step's own save makes for a stored value.
+  // A failed call's stored error text is an `error-text` value in either mode:
+  // its file holds the text itself, not the JSON an `error-json` value reads.
   const stored =
-    mode === "execution-denied" || part.state === "output-error"
+    mode === "execution-denied"
       ? undefined
       : storedChunkOutput(part.resultProviderMetadata);
   const providerOptions = stored

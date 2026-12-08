@@ -56,6 +56,7 @@ import {
 } from "./client/files.js";
 import {
   inlineBudget,
+  type InlineBudget,
   materializeCanonicalToolResultContentFiles,
   materializeInlineFile,
   storeBytes,
@@ -67,9 +68,11 @@ import {
   storedChunkMetadata,
   storedText,
   storedValueUrl,
+  toolValueJson,
   withLoadedValue,
   withStoredValue,
 } from "../streaming/storedToolValue.js";
+import { convexValueSize } from "../streaming/valueSize.js";
 import {
   decodeToolJsonFields,
   loadInputSchemaInput,
@@ -131,16 +134,20 @@ export async function serializeMessage(
 /**
  * `serializeMessage`, with the files each part of the message stored:
  * `oneResultPerMessage` gives each message it splits off its own files.
+ * `split` says the caller saves through `oneResultPerMessage`, so each result
+ * that gets a message of its own is sized for a document of its own.
  */
 async function serializeMessageParts(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   message: ModelMessage | Message,
+  split = false,
 ) {
   const { content, fileIds, partFileIds } = await serializeContentParts(
     ctx,
     component,
     message.content,
+    split && splitsResults(message),
   );
   return {
     partFileIds,
@@ -178,18 +185,28 @@ export function toModelMessage(
 }
 
 /**
- * Moves a tool result's value to file storage when it is too large for a
- * document, in the form src/streaming/storedToolValue.ts describes, and
- * returns the files it stored. `loadStoredToolOutputs` reads the value back.
- * Storing a file takes an action's ctx, so from a mutation the value stays
- * inline.
+ * Moves a tool result's value to file storage when its document can't keep
+ * it, in the form src/streaming/storedToolValue.ts describes, and returns the
+ * files it stored. `loadStoredToolOutputs` reads the value back.
+ *
+ * A value stays inline when it is at most MAX_INLINE_TOOL_OUTPUT bytes and
+ * fits what `budget` has left, and is then counted against `budget`. The
+ * caller passes one budget for everything saved in the same document: a
+ * message's tool results share it with each other and with the inline files
+ * `materializeInlineFile` counts, so the document stays under Convex's 1 MiB
+ * however many results it holds. Sizes are `convexValueSize` bytes, which is
+ * how Convex measures a document.
+ *
+ * `storeFile` needs `ctx.storage`, which an action has and a mutation or a
+ * workflow step's ctx does not, so there the value stays inline.
  */
 export async function storeLargeToolOutput(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   output: unknown,
+  budget: InlineBudget = inlineBudget(),
 ): Promise<{ output: unknown; fileRefs: { url: string; fileId: string }[] }> {
-  if (!("runAction" in ctx) || !isRecord(output)) {
+  if (!("runAction" in ctx && "storage" in ctx) || !isRecord(output)) {
     return { output, fileRefs: [] };
   }
   const store = async (text: string, mediaType: string) => {
@@ -201,10 +218,15 @@ export async function storeLargeToolOutput(
     );
     return { url: file.url, fileId: file.fileId };
   };
+  // Decided and counted in one synchronous step, so results serialized
+  // concurrently by `serializeContentParts` each see what the others kept.
+  const keepsInline = (value: unknown) => {
+    const size = convexValueSize(value);
+    if (size > MAX_INLINE_TOOL_OUTPUT || size > budget.bytes) return false;
+    budget.bytes -= size;
+    return true;
+  };
   if (output.type === "content" && Array.isArray(output.value)) {
-    // The text parts share the one document, so they keep at most
-    // MAX_INLINE_TOOL_OUTPUT characters inline between them.
-    let inline = MAX_INLINE_TOOL_OUTPUT;
     const fileRefs: { url: string; fileId: string }[] = [];
     const value = await Promise.all(
       output.value.map(async (part: unknown) => {
@@ -212,12 +234,9 @@ export async function storeLargeToolOutput(
           !isRecord(part) ||
           part.type !== "text" ||
           typeof part.text !== "string" ||
-          storedValueUrl(part) !== undefined
+          storedValueUrl(part) !== undefined ||
+          keepsInline(part.text)
         ) {
-          return part;
-        }
-        if (part.text.length <= inline) {
-          inline -= part.text.length;
           return part;
         }
         const ref = await store(part.text, "text/plain");
@@ -233,37 +252,86 @@ export async function storeLargeToolOutput(
       ? { output: { ...output, value }, fileRefs }
       : { output, fileRefs };
   }
-  if (!isStorableOutput(output) || storedValueUrl(output) !== undefined) {
+  if (
+    !isStorableOutput(output) ||
+    storedValueUrl(output) !== undefined ||
+    keepsInline(output.value)
+  ) {
     return { output, fileRefs: [] };
   }
-  const text = storedText(output);
-  if (text.length <= MAX_INLINE_TOOL_OUTPUT) return { output, fileRefs: [] };
   const isText = output.type === "text" || output.type === "error-text";
-  const ref = await store(text, isText ? "text/plain" : "application/json");
+  const ref = await store(
+    storedText(output),
+    isText ? "text/plain" : "application/json",
+  );
   return { output: withStoredValue(output, ref.url), fileRefs: [ref] };
 }
 
 /**
- * Stream parts with each tool result too large for a delta moved to file
+ * Stream parts with each tool result its delta can't keep moved to file
  * storage. A delta is one document, and stream recovery rebuilds a step's
  * messages from its deltas when the step never saves, so the part keeps a
- * reference to the file: an empty `output`, and the URL in the part's
+ * reference to the file: an empty value, and the URL in the part's
  * `providerMetadata` as `storedChunkMetadata` writes it. `toolResult` in
  * streaming/materializePersistedUIMessageChunks.ts turns that into the same
- * saved output `storeLargeToolOutput` makes. The parts are a UI stream's
- * `tool-output-available` chunks or a text stream's `tool-result` parts.
+ * saved output `storeLargeToolOutput` makes.
+ *
+ * The parts are a UI stream's `tool-output-available` and `tool-output-error`
+ * chunks, or a text stream's `tool-result` and `tool-error` parts. A failed
+ * call's error text is stored as an `error-text` value.
+ *
+ * Recovery saves each result of the app's tools as a tool message of its own,
+ * so each gets a budget of its own. It saves the results of tools the
+ * provider ran in the step's one assistant message, so those share
+ * `assistant`, which the caller keeps for the stream and a `start-step` part
+ * refills.
  */
 export async function storeLargeStreamOutputs<T>(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   parts: T[],
+  assistant: InlineBudget = inlineBudget(),
 ): Promise<{ parts: T[]; fileRefs: { url: string; fileId: string }[] }> {
   const fileRefs: { url: string; fileId: string }[] = [];
   const stored = await Promise.all(
     parts.map(async (part): Promise<T> => {
+      if (!isRecord(part)) return part;
+      if (part.type === "start-step") {
+        assistant.bytes = inlineBudget().bytes;
+        return part;
+      }
+      const budget =
+        part.providerExecuted === true ? assistant : inlineBudget();
+      const metadata = part.providerMetadata as
+        | Record<string, Record<string, unknown>>
+        | undefined;
+      if (part.type === "tool-output-error" || part.type === "tool-error") {
+        const field = part.type === "tool-error" ? "error" : "errorText";
+        const raw = part[field];
+        const moved = await storeLargeToolOutput(
+          ctx,
+          component,
+          {
+            type: "error-text",
+            value: typeof raw === "string" ? raw : toolValueJson(raw),
+          },
+          budget,
+        );
+        if (!moved.fileRefs.length) return part;
+        fileRefs.push(...moved.fileRefs);
+        return {
+          ...part,
+          [field]: "",
+          providerMetadata: storedChunkMetadata(
+            metadata,
+            "error-text",
+            moved.fileRefs[0].url,
+          ),
+        };
+      }
       if (
-        !isRecord(part) ||
-        (part.type !== "tool-output-available" && part.type !== "tool-result")
+        part.type !== "tool-output-available" &&
+        part.type !== "tool-result"
       ) {
         return part;
       }
@@ -275,7 +343,16 @@ export async function storeLargeStreamOutputs<T>(
         : typeof raw === "string"
           ? { type: "text" as const, value: raw }
           : { type: "json" as const, value: raw ?? null };
-      const moved = await storeLargeToolOutput(ctx, component, output);
+      // `materializeUIMessageChunkFiles` left these files of a `content`
+      // output inline, with a budget of its own, so they are counted here
+      // before the output's text parts.
+      if (isRecord(output) && output.type === "content") {
+        const files = (output.value as unknown[]).filter(
+          (item) => !isRecord(item) || item.type !== "text",
+        );
+        budget.bytes -= convexValueSize(files);
+      }
+      const moved = await storeLargeToolOutput(ctx, component, output, budget);
       if (!moved.fileRefs.length) return part;
       fileRefs.push(...moved.fileRefs);
       if (!isStorableOutput(output)) return { ...part, output: moved.output };
@@ -283,9 +360,7 @@ export async function storeLargeStreamOutputs<T>(
         ...part,
         output: emptyValue(output.type),
         providerMetadata: storedChunkMetadata(
-          part.providerMetadata as
-            | Record<string, Record<string, unknown>>
-            | undefined,
+          metadata,
           output.type,
           moved.fileRefs[0].url,
         ),
@@ -568,6 +643,7 @@ async function serializeStepMessages<TOOLS extends ToolSet>(
         ctx,
         component,
         msg,
+        true,
       );
       const saved: MessageWithMetadata = parse(vMessageWithMetadata, {
         message,
@@ -594,10 +670,9 @@ function oneResultPerMessage(
   partFileIds: string[][],
 ): MessageWithMetadata[] {
   const { message } = saved;
-  if (message.role !== "tool") return [saved];
+  if (message.role !== "tool" || !splitsResults(message)) return [saved];
   const parts = message.content.map((part, i) => ({ part, i }));
   const results = parts.filter(({ part }) => part.type === "tool-result");
-  if (results.length < 2) return [saved];
   const others = parts.filter(({ part }) => part.type !== "tool-result");
   const { fileIds: _, sources, ...rest } = saved;
   return [...(others.length ? [others] : []), ...results.map((r) => [r])].map(
@@ -610,6 +685,15 @@ function oneResultPerMessage(
         ...(fileIds.length ? { fileIds } : {}),
       } as MessageWithMetadata;
     },
+  );
+}
+
+/** Whether `oneResultPerMessage` saves this message as several. */
+function splitsResults(message: { role: string; content: unknown }) {
+  return (
+    message.role === "tool" &&
+    Array.isArray(message.content) &&
+    message.content.filter((part) => part.type === "tool-result").length > 1
   );
 }
 
@@ -864,6 +948,8 @@ async function serializeContentParts(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   content: Content | Message["content"],
+  /** `oneResultPerMessage` saves each tool result as a message of its own. */
+  resultsSplit = false,
 ): Promise<{
   content: SerializedContent;
   fileIds?: string[];
@@ -873,6 +959,8 @@ async function serializeContentParts(
   if (typeof content === "string") {
     return { content };
   }
+  // What the message's one document keeps inline of its files and its tool
+  // results' values together.
   const budget = inlineBudget();
   const partFileIds: string[][] = [];
   const serialized = await Promise.all(
@@ -969,16 +1057,21 @@ async function serializeContentParts(
             "output" in part && part.output !== undefined
               ? part.output
               : normalizeToolOutput("result" in part ? part.result : undefined);
+          // An assistant message keeps every result of the tools its provider
+          // ran, and a tool message passed to `saveMessages` keeps all of
+          // its results, so they share the message's budget.
+          const resultBudget = resultsSplit ? inlineBudget() : budget;
           const materialized = await materializeCanonicalToolResultContentFiles(
             ctx,
             component,
             output,
-            budget,
+            resultBudget,
           );
           const stored = await storeLargeToolOutput(
             ctx,
             component,
             materialized.output,
+            resultBudget,
           );
           fileIds.push(
             ...[...materialized.fileRefs, ...stored.fileRefs].map(

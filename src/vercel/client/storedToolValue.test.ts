@@ -12,9 +12,11 @@ import {
   storedValueUrl,
   toolValueJson,
 } from "../../streaming/storedToolValue.js";
+import { convexValueSize } from "../../streaming/valueSize.js";
 import type { MessageDoc, StreamMessage } from "../../validators.js";
 import {
   loadStoredToolOutputs,
+  serializeMessage,
   serializeResponseMessages,
   storeLargeStreamOutputs,
   storeLargeToolOutput,
@@ -164,6 +166,121 @@ describe("a tool result too large for a document", () => {
       expect(
         outputsOf(docs).map((o) => (o as { value: string }).value.length),
       ).toEqual([300_000]);
+    });
+  });
+});
+
+const MEBIBYTE = 1024 * 1024;
+// 216,000 bytes as Convex counts them (9 a number) and 48,000 characters of
+// JSON.
+const zeros = () => Array.from({ length: 3 }, () => Array(8_000).fill(0));
+
+describe("a tool result's size", () => {
+  test("is the bytes Convex counts, not its JSON characters", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      // 256,000 characters of JSON, and 1.15 MB in a document.
+      const numbers = Array.from({ length: 16 }, () => Array(8_000).fill(0));
+      expect(toolValueJson(numbers).length).toBeLessThan(256 * 1024);
+      const stored = await Promise.all(
+        [
+          { type: "json", value: numbers },
+          { type: "text", value: "é".repeat(200_000) },
+          {
+            type: "content",
+            value: [{ type: "text", text: "é".repeat(200_000) }],
+          },
+        ].map((output) => storeLargeToolOutput(ctx, components.agent, output)),
+      );
+      expect(stored.map((s) => s.fileRefs.length)).toEqual([1, 1, 1]);
+    });
+  });
+
+  test("counts a content result's text against what its inline files left", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      // Six files of 80,000 base64 characters stay inline, 480 KB of the
+      // message's 512 KiB, so 240 KB of text does not fit with them.
+      const file = {
+        type: "file",
+        mediaType: "application/octet-stream",
+        data: { type: "data", data: "A".repeat(80_000) },
+      };
+      const { message, fileIds } = await serializeMessage(
+        ctx,
+        components.agent,
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "c",
+              toolName: "t",
+              output: {
+                type: "content",
+                value: [
+                  ...Array.from({ length: 6 }, () => file),
+                  { type: "text", text: "é".repeat(120_000) },
+                ],
+              },
+            },
+          ],
+        } as never,
+      );
+      const [{ output }] = message.content as { output: { value: any[] } }[];
+      expect({
+        inlineFiles: output.value.filter((p) => p.data?.type === "data").length,
+        text: output.value.at(-1).text,
+        stored: storedValueUrl(output.value.at(-1)) !== undefined,
+        files: fileIds?.length,
+      }).toEqual({ inlineFiles: 6, text: "", stored: true, files: 1 });
+    });
+  });
+
+  test("stays inline from a ctx with runAction and no storage, as a workflow step's is", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const workflowCtx = {
+        runQuery: ctx.runQuery,
+        runMutation: ctx.runMutation,
+        runAction: ctx.runAction,
+      } as unknown as ActionCtx;
+      const output = { type: "text", value: big() };
+      expect(
+        await storeLargeToolOutput(workflowCtx, components.agent, output),
+      ).toEqual({ output, fileRefs: [] });
+    });
+  });
+});
+
+describe("an assistant message with several provider-executed results", () => {
+  test("keeps what fits one document inline and stores the rest", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const { message, fileIds } = await serializeMessage(
+        ctx,
+        components.agent,
+        {
+          role: "assistant",
+          content: ["a", "b", "c", "d", "e"].map((toolCallId) => ({
+            type: "tool-result",
+            toolCallId,
+            toolName: "search",
+            output: { type: "text", value: big(250_000) },
+          })),
+        } as never,
+      );
+      expect({
+        stored: outputsOf([{ message }]).map(
+          (output) => storedValueUrl(output) !== undefined,
+        ),
+        files: fileIds?.length,
+        fits: convexValueSize(message) < MEBIBYTE,
+      }).toEqual({
+        stored: [false, false, true, true, true],
+        files: 3,
+        fits: true,
+      });
     });
   });
 });
@@ -353,6 +470,307 @@ describe("a stream of large tool results", () => {
       }).toEqual({
         output: chunk.output,
         stored: chunk.providerMetadata.convexAgent,
+      });
+    });
+  });
+
+  test("splits a delta by the bytes Convex counts for its parts", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const streamer = new DeltaStreamer<Record<string, unknown>>(
+        components.agent,
+        ctx,
+        options,
+        { ...metadata, threadId, format: "UIMessageChunk" },
+      );
+      // 240,000 characters of JSON between them, and 1.08 MB in a document.
+      await streamer.addParts(
+        ["a", "b", "c", "d", "e"].map((toolCallId) => ({
+          type: "tool-output-available",
+          toolCallId,
+          output: zeros(),
+        })),
+      );
+      await streamer.finish();
+      const deltas = await ctx.runQuery(components.agent.streams.listDeltas, {
+        threadId,
+        cursors: [{ cursor: 0, streamId: streamer.streamId! }],
+      });
+      expect({
+        calls: deltas.flatMap((d) =>
+          (d.parts as { toolCallId: string }[]).map((p) => p.toolCallId),
+        ),
+        fit: deltas.every((d) => convexValueSize(d) < MEBIBYTE),
+      }).toEqual({ calls: ["a", "b", "c", "d", "e"], fit: true });
+    });
+  });
+
+  test("keeps the results of provider-executed tools in one step to what its assistant message holds", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const streamer = new DeltaStreamer(components.agent, ctx, options, {
+        ...metadata,
+        threadId,
+        format: "UIMessageChunk",
+      });
+      const calls = ["a", "b", "c", "d", "e"];
+      await streamer.addParts([
+        { type: "start" },
+        { type: "start-step" },
+        ...calls.flatMap((toolCallId) => [
+          {
+            type: "tool-input-available",
+            toolCallId,
+            toolName: "search",
+            input: {},
+            providerExecuted: true,
+          },
+          {
+            type: "tool-output-available",
+            toolCallId,
+            output: big(250_000),
+            providerExecuted: true,
+          },
+        ]),
+      ] as never[]);
+      await streamer.finish();
+      const chunks = await deltasOf(ctx, threadId, streamer.streamId!);
+      const [stream] = (await ctx.runQuery(components.agent.streams.list, {
+        threadId,
+        statuses: ["finished"],
+      })) as StreamMessage[];
+      const recovered = projectPersistedUIMessageChunks(stream, chunks, {
+        status: "failed",
+      });
+      expect({
+        roles: recovered.map((m) => m.message.role),
+        stored: outputsOf(recovered).map(
+          (output) => storedValueUrl(output) !== undefined,
+        ),
+        fits: convexValueSize(recovered[0].message) < MEBIBYTE,
+      }).toEqual({
+        roles: ["assistant"],
+        stored: [false, false, true, true, true],
+        fits: true,
+      });
+    });
+  });
+
+  test("recovers one tool message per result, as a step's own save makes them", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const streamer = new DeltaStreamer(components.agent, ctx, options, {
+        ...metadata,
+        threadId,
+        format: "UIMessageChunk",
+      });
+      const calls = ["a", "b", "c", "d", "e"];
+      await streamer.addParts([
+        { type: "start" },
+        { type: "start-step" },
+        ...calls.flatMap((toolCallId) => [
+          {
+            type: "tool-input-available",
+            toolCallId,
+            toolName: "t",
+            input: {},
+          },
+          { type: "tool-output-available", toolCallId, output: big(250_000) },
+        ]),
+      ] as never[]);
+      await streamer.finish();
+      const [stream] = (await ctx.runQuery(components.agent.streams.list, {
+        threadId,
+        statuses: ["finished"],
+      })) as StreamMessage[];
+      const recovered = projectPersistedUIMessageChunks(
+        stream,
+        await deltasOf(ctx, threadId, streamer.streamId!),
+        { status: "failed" },
+      );
+      // The rows a save of the same step makes, which
+      // getStreamingMessagesWithMetadata in component/streams.ts counts to
+      // skip the ones already saved.
+      const messages: ModelMessage[] = [
+        {
+          role: "assistant",
+          content: calls.map((toolCallId) => ({
+            type: "tool-call" as const,
+            toolCallId,
+            toolName: "t",
+            input: {},
+          })),
+        },
+        {
+          role: "tool",
+          content: calls.map((toolCallId) => ({
+            type: "tool-result" as const,
+            toolCallId,
+            toolName: "t",
+            output: { type: "text" as const, value: big(250_000) },
+          })),
+        },
+      ];
+      const saved = await serializeResponseMessages(
+        ctx,
+        components.agent,
+        {
+          content: [],
+          text: "",
+          sources: [],
+          usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+          finishReason: "tool-calls",
+          response: { id: "r", timestamp: new Date(), modelId: "m", messages },
+        } as unknown as StepResult<ToolSet>,
+        undefined,
+        messages,
+      );
+      const rows = (docs: { message: MessageDoc["message"] }[]) =>
+        docs.map((m) => ({
+          role: m.message!.role,
+          calls: (m.message!.content as { toolCallId: string }[]).map(
+            (p) => p.toolCallId,
+          ),
+        }));
+      expect(rows(recovered)).toEqual(rows(saved.messages));
+      expect(rows(recovered).slice(1)).toEqual(
+        calls.map((id) => ({ role: "tool", calls: [id] })),
+      );
+      expect(
+        recovered.every((m) => convexValueSize(m.message) < MEBIBYTE),
+      ).toBe(true);
+    });
+  });
+
+  test("keeps a failed call's error text over a delta's size in file storage, and recovery saves it as a stored error", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      fetchFromStorage(ctx);
+      const threadId = await createThread(ctx, components.agent, {});
+      const streamer = new DeltaStreamer(components.agent, ctx, options, {
+        ...metadata,
+        threadId,
+        format: "UIMessageChunk",
+      });
+      await streamer.addParts([
+        { type: "start" },
+        { type: "start-step" },
+        {
+          type: "tool-input-available",
+          toolCallId: "c",
+          toolName: "t",
+          input: {},
+        },
+        {
+          type: "tool-output-error",
+          toolCallId: "c",
+          errorText: big(1_200_000),
+        },
+      ] as never[]);
+      await streamer.finish();
+      const chunks = await deltasOf(ctx, threadId, streamer.streamId!);
+      const chunk = chunks.find((p) => p.type === "tool-output-error")!;
+      const [stream] = (await ctx.runQuery(components.agent.streams.list, {
+        threadId,
+        statuses: ["finished"],
+      })) as StreamMessage[];
+      const recovered = projectPersistedUIMessageChunks(stream, chunks, {
+        status: "failed",
+      });
+      const tool = recovered.find((m) => m.message.role === "tool")!;
+      const [saved] = outputsOf([tool]) as { type: string; value: string }[];
+      expect({
+        streamed: chunk.errorText,
+        type: chunk.providerMetadata?.convexAgent.storedType,
+        saved: { type: saved.type, value: saved.value },
+        stored: storedValueUrl(saved) !== undefined,
+      }).toEqual({
+        streamed: "",
+        type: "error-text",
+        saved: { type: "error-text", value: "" },
+        stored: true,
+      });
+      const [loaded] = await loadStoredToolOutputs([tool]);
+      expect(outputsOf([loaded])).toEqual([
+        { type: "error-text", value: big(1_200_000) },
+      ]);
+    });
+  });
+
+  test("in the text stream format stores a tool-error part over a delta's size", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const streamer = new DeltaStreamer<Record<string, unknown>>(
+        components.agent,
+        ctx,
+        options,
+        { ...metadata, threadId, format: undefined },
+      );
+      await streamer.addParts([
+        {
+          type: "tool-error",
+          toolCallId: "c",
+          toolName: "t",
+          input: {},
+          error: big(1_200_000),
+        },
+      ]);
+      await streamer.finish();
+      const [part] = await deltasOf(ctx, threadId, streamer.streamId!);
+      expect({
+        error: part.error,
+        type: part.providerMetadata?.convexAgent.storedType,
+      }).toEqual({ error: "", type: "error-text" });
+    });
+  });
+
+  test("recovers a small final result, not the stored preliminary one before it", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const streamer = new DeltaStreamer(components.agent, ctx, options, {
+        ...metadata,
+        threadId,
+        format: "UIMessageChunk",
+      });
+      await streamer.addParts([
+        { type: "start" },
+        { type: "start-step" },
+        {
+          type: "tool-input-available",
+          toolCallId: "c",
+          toolName: "t",
+          input: {},
+        },
+        {
+          type: "tool-output-available",
+          toolCallId: "c",
+          output: big(),
+          preliminary: true,
+        },
+        { type: "tool-output-available", toolCallId: "c", output: "final" },
+      ] as never[]);
+      await streamer.finish();
+      const chunks = await deltasOf(ctx, threadId, streamer.streamId!);
+      const [stream] = (await ctx.runQuery(components.agent.streams.list, {
+        threadId,
+        statuses: ["finished"],
+      })) as StreamMessage[];
+      const recovered = projectPersistedUIMessageChunks(stream, chunks, {
+        status: "failed",
+      });
+      expect({
+        preliminary: chunks
+          .filter((p) => p.type === "tool-output-available")
+          .map((p) => p.providerMetadata?.convexAgent.storedType),
+        saved: outputsOf(recovered),
+      }).toEqual({
+        preliminary: ["text", undefined],
+        saved: [{ type: "text", value: "final" }],
       });
     });
   });

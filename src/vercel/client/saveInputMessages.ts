@@ -12,7 +12,6 @@ import type { Message } from "../../validators.js";
 import { assert } from "convex-helpers";
 import type { VectorDimension } from "../../component/vector/tables.js";
 import type { Resume } from "./durable.js";
-import { loadStoredToolOutputs } from "../mapping.js";
 
 export async function saveInputMessages(
   ctx: MutationCtx | ActionCtx,
@@ -132,17 +131,9 @@ export async function saveInputMessages(
           replaceReply: args.replaceReply,
         });
   const resume = saved.resume as Resume | undefined;
-  // The saved steps a retry reads, and the finished reply a repeated call
-  // returns, come back here as rows. A tool result kept in file storage gets
-  // its value back before `startGeneration` in start.ts uses them.
-  if (resume && "runAction" in ctx) {
-    resume.replay = await Promise.all(
-      resume.replay.map(async ({ step, messages }) => ({
-        step,
-        messages: await loadStoredToolOutputs(messages),
-      })),
-    );
-  }
+  // `resume.replay` holds saved rows as they are stored: a tool result kept
+  // in file storage has an empty value until `startGeneration` in start.ts
+  // reads it back with `loadStoredToolOutputs`.
   // A plain generation with a finished reply saves nothing: that reply came
   // back in saved.messages, and replays.
   if (resume?.done) {
