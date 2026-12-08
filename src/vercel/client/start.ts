@@ -159,7 +159,7 @@ function reemitted(replay: Resume["replay"]) {
   );
 }
 /**
- * PROTOTYPE: a step an earlier attempt saved, as the app's stopWhen and
+ * A step an earlier attempt saved, as the app's stopWhen and
  * prepareStep see it: its content, calls, results and text, rebuilt from its
  * saved rows. The AI SDK never ran it in this call.
  */
@@ -181,7 +181,7 @@ function savedStepOf(messages: MessageDoc[]) {
   };
 }
 /**
- * PROTOTYPE: an open step's recorded model output as the assistant message
+ * An open step's recorded model output as the assistant message
  * the thread would hold for it. Only text, reasoning and the model's own tool
  * calls convert: anything else (a file, a provider-executed call) returns
  * undefined, and the step replays through the stand-in model as before.
@@ -632,7 +632,7 @@ export async function startTurnGeneration<
   // The generation holding a turn's handle replays what an earlier attempt of
   // it did, and records what its mutation tools commit.
   let plan: ReturnType<typeof replayPlan> | undefined;
-  // PROTOTYPE (resume from messages): a turn's retry with a step open reads
+  // A turn's retry with a step open reads
   // the steps its earlier attempts saved as history, through contextFor, and
   // starts at the open step. Only the open step's recorded model output still
   // goes through replayPlan. A plain generation's finished reply, and a turn
@@ -693,7 +693,7 @@ export async function startTurnGeneration<
     },
   );
   const { savedCalls, decisions, ...context } = fetched;
-  // PROTOTYPE (resume from messages): the open step's recorded model output
+  // The open step's recorded model output
   // goes to the AI SDK as history, each of its calls marked approved. The SDK
   // runs approved calls before its first model call, so it runs these as it
   // runs an approval continuation's, and no stand-in model replays the step.

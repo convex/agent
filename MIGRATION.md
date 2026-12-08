@@ -1,3 +1,109 @@
+# Upgrading a durable beta: 0.7.12-beta.0 to 0.7.12-beta.1
+
+These steps are written for a coding agent to follow. They apply only to an app
+that runs `@convex-dev/agent@0.7.12-beta.0` and has used durable generations,
+where `saveMessage` is called with `generate`. An app on 0.7.11 or earlier has
+no `turns` rows and can skip to step 3.
+
+A turn is the durable reply to one prompt. 0.7.12-beta.0 saved each turn as a
+row in the component's `turns` table with a `status` field. 0.7.12-beta.1 keeps
+the lifecycle in a `state` field. Convex checks existing rows against the new
+schema on deploy, so a deploy over beta.0 rows fails with:
+
+```
+Schema validation failed in component "agent".
+Document with ID "..." in table "turns" does not match the schema:
+Object is missing the required field `state`.
+```
+
+The fix is to empty the component's `turns` table before the deploy. Messages
+and threads are kept. Clearing the table has these effects on replies that
+beta.0 started:
+
+- A reply still running when the table is cleared can't save its next step.
+  Wait for running replies to finish before clearing the table.
+- A reply waiting for a tool approval, or a failed reply waiting for
+  `retryGeneration`, can't continue. `retryGeneration` returns `false` for it.
+  Send the prompt again, or regenerate it.
+- Finished replies are unaffected, and their threads take new prompts.
+
+## 1. Find the component's name
+
+Read `convex/convex.config.ts`. `app.use(agent)` installs the component as
+`agent`. `app.use(agent, { name: "support" })` installs it as `support`. Use
+that name wherever a command below says `agent`.
+
+## 2. Empty the `turns` table in every deployment
+
+Do this before deploying the new version, once per deployment that has run
+beta.0: each developer's dev deployment, preview deployments and production. Ask
+the user before running the production command.
+
+```bash
+: > empty.jsonl
+npx convex import --table turns --replace --component agent -y empty.jsonl
+# Production:
+npx convex import --table turns --replace --component agent -y --prod empty.jsonl
+```
+
+Check that it is empty:
+
+```bash
+npx convex data turns --component agent
+# There are no documents in this table.
+```
+
+In production, deploy soon after: a durable reply that beta.0 starts between the
+two commands writes a new `turns` row, and the deploy fails again until the
+table is emptied again.
+
+## 3. Install and deploy
+
+```bash
+npm install @convex-dev/agent@0.7.12-beta.1
+npx convex dev --once   # or: npx convex deploy
+```
+
+`convex` 1.48 or newer and `convex-helpers` 0.1.128 or newer are required: the
+component stores large tool results from a mutation, which older `convex`
+versions don't allow. No application code changes: `saveMessage`,
+`generateAction`, `retryGeneration`, `createTool` and the React hooks keep their
+signatures.
+
+## 4. Optional: empty the old `records` table
+
+beta.0 saved each mutation tool call's result in a `records` table. beta.1
+doesn't have the table, and the old rows are never read. To free their storage,
+after the deploy:
+
+```bash
+npx convex import --table records --replace --component agent -y empty.jsonl
+rm empty.jsonl
+```
+
+## 5. Verify
+
+Send a prompt on a thread that existed before the upgrade and on a new one, and
+check that both replies finish. Then check that new turn rows carry `state`:
+
+```bash
+npx convex data turns --component agent --limit 1
+```
+
+## Behavior that changed
+
+- A tool result over 256 KiB of JSON is kept in file storage. In the saved tool
+  message the result's `value` is empty and
+  `providerOptions.convexAgent.storedValue` holds the file's URL. The model
+  still receives the full result. UI code that reads a tool result's value from
+  a message sees the empty value for these results.
+- A step's tool results are saved as one tool message each, unless one of them
+  is kept in file storage. beta.0 saved a step's results together in one tool
+  message.
+- While a reply streams, a tool result over 256 KiB arrives with no value.
+
+---
+
 # Migration Guide: v0.6.x to v0.7.0 (AI SDK v7)
 
 `@convex-dev/agent` v0.7 uses AI SDK 7 at runtime. Existing messages saved by

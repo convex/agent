@@ -845,7 +845,9 @@ test("a retry sends the next step what the model returned in a saved step: a rea
     throw new Error("crashed");
   });
   job.push(async (ctx, ids) => {
-    await (await stream(ctx, ids, next("Found."))).steps;
+    await (
+      await stream(ctx, ids, next("Found."))
+    ).steps;
   });
   const s = await sent(custom);
   await s.drain();

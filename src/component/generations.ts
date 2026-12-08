@@ -665,7 +665,7 @@ function replayOf(rows: Doc<"messages">[], open?: number): Replay {
 }
 
 /**
- * PROTOTYPE: the row that holds a step's record. For the step in progress it
+ * The row that holds a step's record. For the step in progress it
  * is the step's row that is not yet saved, which `begin` reopens. For an
  * approved call it is the saved row whose message made the call. A row that
  * was deleted takes its record with it, and no other row of the step stands
@@ -691,7 +691,7 @@ async function stepRow(
 }
 
 /**
- * PROTOTYPE: adds to a step's record on the step's row. The step's content
+ * Adds to a step's record on the step's row. The step's content
  * only grows, so the content with more parts replaces the one the row holds,
  * and the row's record owns the files that content stores. `ran` is the id of
  * a tool call whose mutation ran in this transaction.
@@ -725,7 +725,7 @@ async function recordOnRow(
 const outputKey = (turnId: Id<"turns">, toolCallId: string) =>
   `${turnId}:${toolCallId}`;
 
-/** PROTOTYPE: the row `recordOutput` wrote for a tool call, if any. */
+/** The row `recordOutput` wrote for a tool call, if any. */
 function recordedOutput(
   ctx: MutationCtx,
   turnId: Id<"turns">,
@@ -740,7 +740,7 @@ function recordedOutput(
 }
 
 /**
- * PROTOTYPE: saves one mutation tool call's result as a row of its own, at
+ * Saves one mutation tool call's result as a row of its own, at
  * the position of the step's row. Each result has its own row so that
  * a step with many results is not held to the 1 MiB one row can store. The
  * row is a pending tool message with no content: lists of saved messages and
@@ -784,7 +784,7 @@ async function recordOutput(
  */
 const MAX_INLINE_OUTPUT = 256 * 1024;
 
-/** PROTOTYPE: the mutation return value that `recordOutput` saved on a row. */
+/** The mutation return value that `recordOutput` saved on a row. */
 async function outputOf(ctx: MutationCtx, row: Doc<"messages">) {
   const { output, storageId } = row.toolOutput!;
   const blob = storageId && (await ctx.storage.get(storageId));
@@ -793,7 +793,7 @@ async function outputOf(ctx: MutationCtx, row: Doc<"messages">) {
 }
 
 /**
- * PROTOTYPE: deletes a tool call's result row once a saved message holds the
+ * Deletes a tool call's result row once a saved message holds the
  * result. `saveStep` calls it for a step's own tool messages, and
  * `answerApprovals` in messages.ts for an approved call's result.
  */

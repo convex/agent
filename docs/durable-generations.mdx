@@ -149,9 +149,9 @@ On a retry, the steps the generation finished are replayed from what was saved,
 with no model call and no tool run again. A step that was cut off runs again on
 the same reply message. A model error the provider marks as not retryable (for
 example a 400) ends the turn instead of being retried. On a retry,
-`prepareStep`'s `steps` holds the replayed steps rebuilt from saved messages and
-records: same content, no request bodies, and zero usage for a step rebuilt from
-records.
+`prepareStep`'s `steps` holds the finished steps rebuilt from saved messages:
+their content, tool calls, tool results and text, with no request bodies or
+usage.
 
 `abortStream` with the prompt's `order` stops the turn: its queued job never
 starts, and its reply ends failed with the reason, keeping what it streamed. A
@@ -297,6 +297,9 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
   stopped or refused) stay out of the thread's history.
 - A turn's start reads every message at its prompt's order, so plain messages
   saved at a durable prompt's order count toward the transaction read limit.
-- A mutation tool's record holds its mutation's result and its step's model
-  output so far, generated files included, in one document: together they must
-  fit Convex's 1 MiB document limit.
+- A tool result over 256 KiB of JSON is kept in file storage. Its saved tool
+  message has an empty value and the file's URL in
+  `providerOptions.convexAgent.storedValue`; the model still receives the full
+  result.
+- A step's model output so far is kept on the step's message row while a
+  mutation tool runs, so it must fit Convex's 1 MiB document limit.

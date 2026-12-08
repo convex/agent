@@ -438,7 +438,7 @@ describe("threads", () => {
         firstStep: 0,
       });
       for (let i = 0; i < 30; i++) {
-await ctx.db.insert("messages", {
+        await ctx.db.insert("messages", {
           threadId,
           order: 0,
           stepOrder: 1,
@@ -497,7 +497,7 @@ await ctx.db.insert("messages", {
         firstStep: 0,
       });
       for (const n of [0, 1]) {
-await ctx.db.insert("messages", {
+        await ctx.db.insert("messages", {
           threadId,
           order: 0,
           stepOrder: 1,
@@ -574,7 +574,7 @@ await ctx.db.insert("messages", {
       await t.run(async (ctx) => {
         for (let i = 0; i < 10; i++) {
           const n = batch * 10 + i;
-  await ctx.db.insert("messages", {
+          await ctx.db.insert("messages", {
             threadId,
             order: 0,
             stepOrder: 1,

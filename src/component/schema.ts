@@ -173,7 +173,7 @@ export const schema = defineSchema({
     // A durable turn's row: its turn, and its step in that turn.
     turnId: v.optional(v.id("turns")),
     step: v.optional(v.number()),
-    // PROTOTYPE: on the first row of a turn's step, the model's output as far
+    // On the first row of a turn's step, the model's output as far
     // as the latest recording tool call had read it. A retry of the step
     // gives the AI SDK that output again. A save that fills the row drops the
     // record unless the save failed the step.
@@ -188,7 +188,7 @@ export const schema = defineSchema({
         fileIds: v.optional(v.array(v.id("files"))),
       }),
     ),
-    // PROTOTYPE: set on a row that holds one mutation tool call's result
+    // Set on a row that holds one mutation tool call's result
     // until its step is saved. `runMutation` in generations.ts inserts the
     // row in the transaction that runs the tool's mutation, so a retry of
     // the step finds the result by `key` and does not run the mutation
