@@ -1,4 +1,8 @@
-import type { JSONObject } from "@ai-sdk/provider";
+import type {
+  JSONObject,
+  JSONValue,
+  LanguageModelV4Content,
+} from "@ai-sdk/provider";
 import type {
   Context,
   Experimental_SandboxSession,
@@ -11,7 +15,7 @@ import type {
   ToolExecutionOptions,
   ToolSet,
 } from "ai";
-import { tool } from "ai";
+import { jsonSchema, tool } from "ai";
 import type {
   DefaultFunctionArgs,
   FunctionReference,
@@ -584,6 +588,23 @@ function keyOf(
   };
 }
 
+/**
+ * A replayed step's call gives the model what it gave it, errors included: an
+ * error rethrows its recorded text, which the SDK sends as it is. A replayed
+ * call whose saved result was deleted ran too: it doesn't run again. A crashed
+ * step's unrecorded calls run again.
+ */
+function replayed(generation: GenerationState, toolCallId: string) {
+  const known = generation.known.get(toolCallId);
+  if (known?.type === "error-text" || known?.type === "error-json") {
+    throw known.value;
+  }
+  if (!known && generation.replaying) {
+    throw new Error("The saved result of this call was deleted");
+  }
+  return known && { output: "value" in known ? known.value : undefined };
+}
+
 export function wrapTools(
   ctx: ToolCtx,
   generation: GenerationState,
@@ -606,17 +627,7 @@ export function wrapTools(
       }
       const out: Tool = { ...own };
       const reruns = !(MUTATION in tool);
-      // A replayed step's calls give the model what they gave it, errors
-      // included, with toModelOutput applied once; a crashed step's
-      // unrecorded calls run again. An error rethrows its recorded text, which
-      // the SDK sends as it is.
-      const replayed = (toolCallId: string) => {
-        const known = generation.known.get(toolCallId);
-        if (known?.type === "error-text" || known?.type === "error-json") {
-          throw known.value;
-        }
-        return known && { output: "value" in known ? known.value : undefined };
-      };
+      // A replayed call's toModelOutput is applied once.
       out.execute = (
         yieldsOutputs(execute)
           ? async function* (
@@ -624,7 +635,7 @@ export function wrapTools(
               options: ToolExecutionOptions<any>,
             ) {
               generation.ran.add(options.toolCallId);
-              const known = replayed(options.toolCallId);
+              const known = replayed(generation, options.toolCallId);
               if (known) {
                 yield known.output;
                 return;
@@ -639,7 +650,7 @@ export function wrapTools(
           : function (input: unknown, options: ToolExecutionOptions<any>) {
               generation.ran.add(options.toolCallId);
               try {
-                const known = replayed(options.toolCallId);
+                const known = replayed(generation, options.toolCallId);
                 if (known) return Promise.resolve(known.output);
               } catch (error) {
                 return Promise.reject(error);
@@ -648,6 +659,15 @@ export function wrapTools(
               return execute.call(out, input, options);
             }
       ) as typeof execute;
+      // A replayed call ran: what its needsApproval says now, after its own
+      // effect, isn't asked.
+      const needsApproval = tool.needsApproval;
+      if (needsApproval) {
+        out.needsApproval = (input: unknown, options: { toolCallId: string }) =>
+          !alreadyRan(generation, options.toolCallId) &&
+          (typeof needsApproval !== "function" ||
+            needsApproval.call(out, input, options as never));
+      }
       // Without toModelOutput, the SDK's default turns the value execute
       // returned for a replayed call back into the output it recorded.
       const toModelOutput = tool.toModelOutput;
@@ -664,4 +684,149 @@ export function wrapTools(
     }
   }
   return output;
+}
+
+/** The running step's call ran: its step saved it, or its mutation recorded it. */
+function alreadyRan(generation: GenerationState, toolCallId: string) {
+  return (
+    generation.known.has(toolCallId) ||
+    recordedAt(generation, toolCallId) !== undefined
+  );
+}
+
+function recordedAt(generation: GenerationState, toolCallId: string) {
+  const { recorded, step } = generation;
+  if (recorded?.step !== step) return undefined;
+  return recorded?.outputs.get(toolCallId);
+}
+
+/** The current tool's toModelOutput, for a tool that lost its execute. */
+function formatter(tools: ToolSet, name: string) {
+  return Object.hasOwn(tools, name) ? tools[name].toModelOutput : undefined;
+}
+
+/** What the call's mutation returned in the open step, if it ran. */
+async function recordedOutput(
+  ctx: ToolCtx,
+  generation: GenerationState,
+  toolCallId: string,
+  step = generation.step,
+) {
+  const { component, threadId, turn } = generation;
+  if (!turn || step === undefined) return null;
+  return ctx.runQuery(component.generations.recordedOutput, {
+    threadId,
+    turn: turn.handle,
+    generation: turn.generation,
+    step,
+    toolCallId,
+  });
+}
+
+/**
+ * Tools for the calls an earlier attempt made that this call's tools can't
+ * replay: to a tool it lacks, or to one that lost its execute, for a call
+ * with a saved result or, in the open step, a recorded one. Each gives the
+ * model what its call gave it, or what the open step's mutation recorded, and
+ * never runs. `open` names the ones the open step replays.
+ */
+export async function replayOnlyTools(
+  ctx: ToolCtx,
+  generation: GenerationState,
+  plan: {
+    steps: { content: LanguageModelV4Content[] }[];
+    known: Map<string, unknown>[];
+  },
+  tools: ToolSet,
+  openStep: number | undefined,
+): Promise<{ tools: ToolSet; open: Set<string> }> {
+  const names = new Set<string>();
+  const open = new Set<string>();
+  const recorded = new Map<string, { output: unknown }>();
+  for (const [at, { content }] of plan.steps.entries()) {
+    const saved = plan.known[at];
+    for (const part of content) {
+      if (part.type !== "tool-call" || part.providerExecuted) continue;
+      const current = Object.hasOwn(tools, part.toolName)
+        ? tools[part.toolName]
+        : undefined;
+      if (current?.execute) continue;
+      if (saved) {
+        if (!current || saved.has(part.toolCallId)) names.add(part.toolName);
+        continue;
+      }
+      const output = await recordedOutput(
+        ctx,
+        generation,
+        part.toolCallId,
+        openStep,
+      );
+      if (output) recorded.set(part.toolCallId, output);
+      if (!current || output) {
+        names.add(part.toolName);
+        open.add(part.toolName);
+      }
+    }
+  }
+  if (openStep !== undefined) {
+    generation.recorded = { step: openStep, outputs: recorded };
+  }
+  const replayOnly = Object.fromEntries(
+    [...names].map((name) => [
+      name,
+      tool({
+        inputSchema: jsonSchema({}),
+        execute: async (_input: unknown, { toolCallId }) => {
+          generation.ran.add(toolCallId);
+          const known =
+            replayed(generation, toolCallId) ??
+            recordedAt(generation, toolCallId) ??
+            (await recordedOutput(ctx, generation, toolCallId));
+          if (!known) {
+            throw new Error(`The tool ${name} is no longer available`);
+          }
+          return known.output;
+        },
+        // A removed tool's formatting is gone and a cut-off step saved none.
+        toModelOutput: (options) =>
+          generation.known.get(options.toolCallId) ??
+          formatter(tools, name)?.(options as never) ??
+          (typeof options.output === "string"
+            ? { type: "text", value: options.output }
+            : { type: "json", value: (options.output ?? null) as JSONValue }),
+      }),
+    ]),
+  );
+  return { tools: replayOnly, open };
+}
+
+type ToolApproval = (...args: any[]) => unknown;
+
+/** The call's toolApproval, which never decides a replayed call that ran. */
+export function replayedToolApproval(
+  generation: GenerationState,
+  toolApproval: ToolApproval | Record<string, unknown> | undefined,
+) {
+  if (toolApproval === undefined || toolApproval === null) return toolApproval;
+  if (typeof toolApproval === "function") {
+    return (options: { toolCall: { toolCallId: string } }) =>
+      alreadyRan(generation, options.toolCall.toolCallId)
+        ? "not-applicable"
+        : toolApproval(options);
+  }
+  // An unset entry falls back to the tool's needsApproval, which skips a
+  // replayed call itself.
+  return Object.fromEntries(
+    Object.entries(toolApproval).map(([name, status]) => [
+      name,
+      status == null
+        ? status
+        : (input: unknown, options: { toolCallId: string }) =>
+            alreadyRan(generation, options.toolCallId)
+              ? "not-applicable"
+              : typeof status === "function"
+                ? (status as ToolApproval)(input, options)
+                : status,
+    ]),
+  );
 }

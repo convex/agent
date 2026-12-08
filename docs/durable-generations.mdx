@@ -107,11 +107,13 @@ until then. These are left to `retryGeneration` instead:
 
 A job that crashed without recording its return is noticed when its reply's
 stream times out, about 10 minutes after the stream's last heartbeat, even if it
-crashed before its first write. Only some crashes then run again by themselves:
-one after an `execute` tool in its step started, an approved `execute` call's
-included, or in a job that set `retryFailures: false`, waits for
-`retryGeneration`. A crash before any tool ran calls the model again but runs no
-tool twice, since no tool runs before the model streams its call.
+crashed before its first write, or at the thread's next send with `generate`,
+which also notices a job that crashed with no stream left to time out: before
+its reply began, or after its generation ended. Only some crashes then run again
+by themselves: one after an `execute` tool in its step started, an approved
+`execute` call's included, or in a job that set `retryFailures: false`, waits
+for `retryGeneration`. A crash before any tool ran calls the model again but
+runs no tool twice, since no tool runs before the model streams its call.
 
 The delays count every time the turn ran again, `retryGeneration`'s included: a
 first failure waits 2 seconds, one after the turn ran again once waits 10, and
@@ -137,13 +139,14 @@ await abortStream(ctx, components.agent, {
 });
 ```
 
-`retryGeneration` runs the thread's newest turn again if its job crashed or
-threw. A turn runs again at most four times, counting automatic retries, and
-four more for each continuation after an approval. Called while an automatic
-retry waits, it runs that retry at once. It returns true when the turn's job
-runs after the call, scheduled again or still running, and false when the turn
-is answered, waiting on an approval, stopped or out of retries. Pass
-`promptMessageId` to retry a specific prompt's turn.
+`retryGeneration` runs the thread's newest turn again if its job crashed, threw,
+or returned with its step still open, like a retry whose `stopWhen` stops before
+the step it left off at. A turn runs again at most four times, counting
+automatic retries, and four more for each continuation after an approval. Called
+while an automatic retry waits, it runs that retry at once. It returns true when
+the turn's job runs after the call, scheduled again or still running, and false
+when the turn is answered, waiting on an approval, stopped or out of retries.
+Pass `promptMessageId` to retry a specific prompt's turn.
 
 On a retry, the steps the generation finished are replayed from what was saved,
 with no model call and no tool run again. A step that was cut off runs again on
@@ -214,7 +217,11 @@ A durable job runs without the caller's `ctx.auth`, and so do its tools'
 mutations: pass the turn's `userId` to the mutation in `mutationArgs`, as above.
 
 A retry whose deploy changed the tool's mutation gets the result the first one
-recorded: the call's effect already ran.
+recorded: the call's effect already ran. A retry whose deploy or `prepareCall`
+removed a tool, or left one of its name without `execute`, still gives the model
+each replayed call's saved result, and a cut-off step's mutation call the result
+its mutation recorded. A new call to a removed tool is one to a tool the call
+doesn't have.
 
 An `execute` tool runs again on a retry if its step was cut off, even after its
 call finished: only `mutation` tools record their runs. For an API that takes an
@@ -286,13 +293,16 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
 - `generate` is typed to take only an action made with `generateAction`. Cast to
   `any`, another action gets past that check. It never records its return, so
   its turn stays live until a retry reads the job's scheduled state, or until
-  its reply's stream times out after the action failed.
+  its reply's stream times out or the thread's next send after the action
+  failed.
 - A crashed job runs again only once its reply's stream times out, 10 minutes
-  after the stream last wrote. A turn's first job that crashed before it created
-  its pending reply has no stream to time out, so it waits for
-  `retryGeneration`.
+  after the stream last wrote, or at the thread's next send with `generate`. A
+  job that crashed with no stream to time out, before its reply began or after
+  its generation ended, waits for that send or for `retryGeneration`.
 - Deleting a finished step in the middle of a failed turn shifts the turn's
-  replay: a retry replays the steps after it in its place.
+  replay: a retry replays the steps after it in its place. A call whose saved
+  result alone was deleted gives the model an error on a retry, and doesn't run
+  again.
 - Mutation calls committed in the step a turn ends with unsaved (out of retries,
   stopped or refused) stay out of the thread's history.
 - A turn's start reads every message at its prompt's order, so plain messages
