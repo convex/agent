@@ -96,25 +96,40 @@ export async function saveInputMessages(
       embeddings.vectors.push(null);
     }
   }
-  const saved = await saveAgentMessages(ctx, component, {
-    threadId,
-    userId,
-    messages: [...toSave, { role: "assistant", content: [] }],
-    metadata: [
-      ...Array.from({ length: toSave.length }, () => ({})),
-      { status: "pending" },
-    ],
-    failPendingSteps: !!args.promptMessageId || args.turn !== undefined,
-    promptMessageId: args.promptMessageId,
-    embeddings,
-    onSaveMessages: args.onSaveMessagesHandle,
-    createStream: args.createStream,
-    generationId: args.generationId,
-    replyKey: args.replyKey,
-    reuseReply: args.reuseReply,
-    replaceReply: args.replaceReply,
-    turn: args.turn,
-  });
+  if (args.turn !== undefined && toSave.length > 0) {
+    throw new Error("A turn's generation saves no new messages");
+  }
+  // A turn's generation begins with its handle, and gets the turn's prompt
+  // and saved steps back. A plain generation saves its input messages.
+  const saved =
+    args.turn !== undefined
+      ? await ctx.runMutation(component.generations.begin, {
+          turn: args.turn,
+          threadId,
+          userId,
+          promptMessageId: args.promptMessageId,
+          failPendingSteps: true,
+          onSaveMessages: args.onSaveMessagesHandle,
+          createStream: args.createStream,
+        })
+      : await saveAgentMessages(ctx, component, {
+          threadId,
+          userId,
+          messages: [...toSave, { role: "assistant", content: [] }],
+          metadata: [
+            ...Array.from({ length: toSave.length }, () => ({})),
+            { status: "pending" },
+          ],
+          failPendingSteps: !!args.promptMessageId,
+          promptMessageId: args.promptMessageId,
+          embeddings,
+          onSaveMessages: args.onSaveMessagesHandle,
+          createStream: args.createStream,
+          generationId: args.generationId,
+          replyKey: args.replyKey,
+          reuseReply: args.reuseReply,
+          replaceReply: args.replaceReply,
+        });
   const resume = saved.resume as Resume | undefined;
   // A plain generation with a finished reply saves nothing: that reply came
   // back in saved.messages, and replays.
