@@ -2044,7 +2044,7 @@ async function turnIn(state: { openStep?: number }) {
       promptMessageId: messages[0]._id as Id<"messages">,
       action: "generate",
       retries: 0,
-      status: "live",
+      state: { kind: "live" },
       attempt: 1,
       job: { generation: 1 },
       generations: 1,
@@ -2059,11 +2059,11 @@ async function turnIn(state: { openStep?: number }) {
   return { t, threadId, turnId, turn: `${turnId}#1`, openStep };
 }
 
-test("the turns schema takes an ended turn only with its outcome, and one 0.7.12-beta.0 ended with its request and continuation left on it", async () => {
+test("the turns schema takes an ended turn only with its outcome, and a waiting turn only with its request", async () => {
   const { t, turnId } = await turnIn({});
-  const end = (fields: object) =>
+  const end = (state: object) =>
     t
-      .run((ctx) => ctx.db.patch("turns", turnId, fields as never))
+      .run((ctx) => ctx.db.patch("turns", turnId, { state } as never))
       .then(
         () => "written",
         () => "rejected",
@@ -2073,19 +2073,16 @@ test("the turns schema takes an ended turn only with its outcome, and one 0.7.12
   ))!._id;
   const outcome = { kind: "answered", reason: "Answered" };
   expect({
-    noOutcome: await end({ status: "ended" }),
-    outcome: await end({ status: "ended", outcome }),
-    beta: await end({
-      status: "ended",
-      outcome,
-      requestMessageId,
-      continuation: { action: "generate" },
-    }),
-    waitingWithoutRequest: await end({ status: "waiting" }),
+    noOutcome: await end({ kind: "ended" }),
+    outcome: await end({ kind: "ended", outcome }),
+    // 0.7.12-beta.0 left an ended turn's request on it. The state union
+    // has no place for it.
+    beta: await end({ kind: "ended", outcome, requestMessageId }),
+    waitingWithoutRequest: await end({ kind: "waiting" }),
   }).toEqual({
     noOutcome: "rejected",
     outcome: "written",
-    beta: "written",
+    beta: "rejected",
     waitingWithoutRequest: "rejected",
   });
 });
@@ -2207,8 +2204,10 @@ test("a thread whose records own many files deletes within a transaction's limit
       promptMessageId: messages[0]._id as Id<"messages">,
       action: "generate",
       retries: 0,
-      status: "ended",
-      outcome: { kind: "answered", reason: "Answered" },
+      state: {
+        kind: "ended",
+        outcome: { kind: "answered", reason: "Answered" },
+      },
       attempt: 1,
       job: { generation: 1 },
       generations: 1,

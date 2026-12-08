@@ -200,7 +200,10 @@ export async function replaceAnswer(
       threadId: prompt.threadId,
     });
     // A failed one too, so no retry runs it again.
-    if (doc && (doc.status !== "ended" || doc.outcome?.kind === "failed")) {
+    if (
+      doc &&
+      (doc.state.kind !== "ended" || doc.state.outcome.kind === "failed")
+    ) {
       await generations.markEnded(
         ctx,
         doc,
@@ -1439,8 +1442,9 @@ export async function endOrphanedReply(
     reply.streamId && (await ctx.db.get("streamingMessages", reply.streamId));
   const turn = await turnOfRow(ctx, reply);
   const hook = reply.turnId
-    ? ((turn?.status === "ended" ? turn.outcome.onSaveMessages : undefined) ??
-      turn?.onSaveMessages)
+    ? ((turn?.state.kind === "ended"
+        ? turn.state.outcome.onSaveMessages
+        : undefined) ?? turn?.onSaveMessages)
     : stream?.onSaveMessages;
   if (!reply.streamId) {
     // A turn's generateText reply has no stream to recover.

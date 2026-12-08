@@ -19,20 +19,20 @@ export async function turnOfRow(ctx: QueryCtx, row: Doc<"messages">) {
  */
 export async function heldFrom(ctx: MutationCtx, row: Doc<"messages">) {
   const turn = await turnOfRow(ctx, row);
-  return turn?.status !== "ended" ? turn : null;
+  return turn?.state.kind !== "ended" ? turn : null;
 }
 
 /** The turns a message began, as their prompt or their continuation's anchor. */
 export async function turnsAt(ctx: QueryCtx, messageId: Id<"messages">) {
   const prompted = await ctx.db
     .query("turns")
-    .withIndex("promptMessageId_status", (q) =>
+    .withIndex("promptMessageId_state", (q) =>
       q.eq("promptMessageId", messageId),
     )
     .collect();
   const anchored = await ctx.db
     .query("turns")
-    .withIndex("anchorMessageId_status", (q) =>
+    .withIndex("anchorMessageId_state", (q) =>
       q.eq("anchorMessageId", messageId),
     )
     .collect();

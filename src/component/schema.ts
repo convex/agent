@@ -40,12 +40,12 @@ const vTurnJob = v.object({
 
 // The job a decision with generate named: the step's last decision continues
 // the turn with it.
-const vContinuation = v.object({
+export const vContinuation = v.object({
   action: v.string(),
   onSaveMessages: v.optional(v.string()),
 });
 
-const vTurnOutcome = v.object({
+export const vTurnOutcome = v.object({
   kind: v.union(
     v.literal("answered"),
     v.literal("failed"),
@@ -86,26 +86,20 @@ const turnFields = {
   job: vTurnJob,
 };
 
-export const vTurn = v.union(
+// A turn's lifecycle, which `turnMachine` in turnMachine.ts moves it through.
+// Each state holds only its own data, so a waiting turn always has its
+// request and an ended turn always has its outcome.
+export const vTurnState = v.union(
   // Its job is queued or running, or failed and may run again.
-  v.object({ ...turnFields, status: v.literal("live") }),
+  v.object({ kind: v.literal("live") }),
   // Its step asked for approvals in the message requestMessageId.
   v.object({
-    ...turnFields,
-    status: v.literal("waiting"),
+    kind: v.literal("waiting"),
     requestMessageId: v.id("messages"),
     continuation: v.optional(vContinuation),
   }),
-  // A turn is answered when its job returns: it ends. markEnded removes the
-  // request and the continuation. They are optional here only for rows
-  // 0.7.12-beta.0 ended, which kept them.
-  v.object({
-    ...turnFields,
-    status: v.literal("ended"),
-    outcome: vTurnOutcome,
-    requestMessageId: v.optional(v.id("messages")),
-    continuation: v.optional(vContinuation),
-  }),
+  // A turn is answered when its job returns: it ends.
+  v.object({ kind: v.literal("ended"), outcome: vTurnOutcome }),
 );
 
 export const schema = defineSchema({
@@ -331,13 +325,13 @@ export const schema = defineSchema({
   // A turn is live while its job runs or is queued, waiting while its step's
   // approval requests are undecided, and ended otherwise. A waiting turn has
   // its request and an ended turn has its outcome: see vTurn.
-  turns: defineTable(vTurn)
+  turns: defineTable({ ...turnFields, state: vTurnState })
     // The thread's newest turn, by creation, whatever its status.
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("threadId", ["threadId"])
-    .index("threadId_status_order", ["threadId", "status", "order"])
-    .index("promptMessageId_status", ["promptMessageId", "status"])
-    .index("anchorMessageId_status", ["anchorMessageId", "status"]),
+    .index("threadId_state_order", ["threadId", "state.kind", "order"])
+    .index("promptMessageId_state", ["promptMessageId", "state.kind"])
+    .index("anchorMessageId_state", ["anchorMessageId", "state.kind"]),
 
   files: defineTable({
     storageId: v.string(),

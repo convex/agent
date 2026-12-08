@@ -1691,7 +1691,7 @@ describe("plain streams with their pending message", () => {
         promptMessageId: prompt._id as Id<"messages">,
         action: "generate",
         retries: 0,
-        status: "live",
+        state: { kind: "live" },
         attempt: 2,
         job: { generation: 2 },
         generations: 2,

@@ -16,6 +16,7 @@ import type * as saveArgs from "../saveArgs.js";
 import type * as stamps from "../stamps.js";
 import type * as streams from "../streams.js";
 import type * as threads from "../threads.js";
+import type * as turnMachine from "../turnMachine.js";
 import type * as users from "../users.js";
 import type * as vector_index from "../vector/index.js";
 import type * as vector_tables from "../vector/tables.js";
@@ -36,6 +37,7 @@ const fullApi: ApiFromModules<{
   stamps: typeof stamps;
   streams: typeof streams;
   threads: typeof threads;
+  turnMachine: typeof turnMachine;
   users: typeof users;
   "vector/index": typeof vector_index;
   "vector/tables": typeof vector_tables;
