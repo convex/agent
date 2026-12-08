@@ -62,9 +62,17 @@ import {
 } from "./fileMaterialization.js";
 import type { Infer } from "convex/values";
 import {
+  emptyValue,
+  isStorableOutput,
+  storedChunkMetadata,
+  storedText,
+  storedValueUrl,
+  withLoadedValue,
+  withStoredValue,
+} from "../streaming/storedToolValue.js";
+import {
   decodeToolJsonFields,
   loadInputSchemaInput,
-  NAMESPACE,
   storeInputSchemaInput,
 } from "../streaming/toolJson.js";
 import {
@@ -112,12 +120,30 @@ export async function serializeMessage(
   component: AgentComponent,
   message: ModelMessage | Message,
 ): Promise<{ message: SerializedMessage; fileIds?: string[] }> {
-  const { content, fileIds } = await serializeContent(
+  const { partFileIds: _, ...serialized } = await serializeMessageParts(
+    ctx,
+    component,
+    message,
+  );
+  return serialized;
+}
+
+/**
+ * `serializeMessage`, with the files each part of the message stored:
+ * `oneResultPerMessage` gives each message it splits off its own files.
+ */
+async function serializeMessageParts(
+  ctx: ActionCtx | MutationCtx,
+  component: AgentComponent,
+  message: ModelMessage | Message,
+) {
+  const { content, fileIds, partFileIds } = await serializeContentParts(
     ctx,
     component,
     message.content,
   );
   return {
+    partFileIds,
     message: {
       role: message.role,
       content,
@@ -152,92 +178,184 @@ export function toModelMessage(
 }
 
 /**
- * Moves a tool result's value to file storage when it is too large
- * for a document. The saved output keeps its type with an empty value, and
- * its providerOptions hold the file's URL under `convexAgent.storedValue`.
- * `loadStoredToolOutputs` reads the value back before a model call. A
- * mutation's ctx cannot call `storeFile`, so there the value stays inline.
+ * Moves a tool result's value to file storage when it is too large for a
+ * document, in the form src/streaming/storedToolValue.ts describes, and
+ * returns the files it stored. `loadStoredToolOutputs` reads the value back.
+ * Storing a file takes an action's ctx, so from a mutation the value stays
+ * inline.
  */
-async function storeLargeToolOutput(
+export async function storeLargeToolOutput(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   output: unknown,
-): Promise<{ output: unknown; fileId?: string }> {
-  if (!("runAction" in ctx) || !isRecord(output)) return { output };
-  const isText = output.type === "text" || output.type === "error-text";
-  const isJson = output.type === "json" || output.type === "error-json";
-  if (!isText && !isJson) return { output };
-  const text = isText ? String(output.value) : JSON.stringify(output.value);
-  if (text.length <= MAX_INLINE_TOOL_OUTPUT) return { output };
-  const file = await storeBytes(
-    ctx,
-    component,
-    new TextEncoder().encode(text),
-    isText ? "text/plain" : "application/json",
-  );
-  const options = (output.providerOptions ?? {}) as Record<
-    string,
-    Record<string, unknown>
-  >;
-  return {
-    fileId: file.fileId,
-    output: {
-      ...output,
-      value: isText ? "" : null,
-      providerOptions: {
-        ...options,
-        [NAMESPACE]: { ...options[NAMESPACE], storedValue: file.url },
-      },
-    },
+): Promise<{ output: unknown; fileRefs: { url: string; fileId: string }[] }> {
+  if (!("runAction" in ctx) || !isRecord(output)) {
+    return { output, fileRefs: [] };
+  }
+  const store = async (text: string, mediaType: string) => {
+    const file = await storeBytes(
+      ctx,
+      component,
+      new TextEncoder().encode(text),
+      mediaType,
+    );
+    return { url: file.url, fileId: file.fileId };
   };
+  if (output.type === "content" && Array.isArray(output.value)) {
+    // The text parts share the one document, so they keep at most
+    // MAX_INLINE_TOOL_OUTPUT characters inline between them.
+    let inline = MAX_INLINE_TOOL_OUTPUT;
+    const fileRefs: { url: string; fileId: string }[] = [];
+    const value = await Promise.all(
+      output.value.map(async (part: unknown) => {
+        if (
+          !isRecord(part) ||
+          part.type !== "text" ||
+          typeof part.text !== "string" ||
+          storedValueUrl(part) !== undefined
+        ) {
+          return part;
+        }
+        if (part.text.length <= inline) {
+          inline -= part.text.length;
+          return part;
+        }
+        const ref = await store(part.text, "text/plain");
+        fileRefs.push(ref);
+        const { value: _, ...stored } = withStoredValue(
+          { ...part, type: "text", value: "" },
+          ref.url,
+        );
+        return { ...stored, text: "" };
+      }),
+    );
+    return fileRefs.length
+      ? { output: { ...output, value }, fileRefs }
+      : { output, fileRefs };
+  }
+  if (!isStorableOutput(output) || storedValueUrl(output) !== undefined) {
+    return { output, fileRefs: [] };
+  }
+  const text = storedText(output);
+  if (text.length <= MAX_INLINE_TOOL_OUTPUT) return { output, fileRefs: [] };
+  const isText = output.type === "text" || output.type === "error-text";
+  const ref = await store(text, isText ? "text/plain" : "application/json");
+  return { output: withStoredValue(output, ref.url), fileRefs: [ref] };
 }
 
 /**
- * Downloads each tool result value that `storeLargeToolOutput`
- * moved to file storage and puts it back in its message, so the model reads
- * the result the tool returned.
+ * Stream parts with each tool result too large for a delta moved to file
+ * storage. A delta is one document, and stream recovery rebuilds a step's
+ * messages from its deltas when the step never saves, so the part keeps a
+ * reference to the file: an empty `output`, and the URL in the part's
+ * `providerMetadata` as `storedChunkMetadata` writes it. `toolResult` in
+ * streaming/materializePersistedUIMessageChunks.ts turns that into the same
+ * saved output `storeLargeToolOutput` makes. The parts are a UI stream's
+ * `tool-output-available` chunks or a text stream's `tool-result` parts.
  */
-export async function loadStoredToolOutputs<T extends MessageDoc>(
-  docs: T[],
-): Promise<T[]> {
+export async function storeLargeStreamOutputs<T>(
+  ctx: ActionCtx | MutationCtx,
+  component: AgentComponent,
+  parts: T[],
+): Promise<{ parts: T[]; fileRefs: { url: string; fileId: string }[] }> {
+  const fileRefs: { url: string; fileId: string }[] = [];
+  const stored = await Promise.all(
+    parts.map(async (part): Promise<T> => {
+      if (
+        !isRecord(part) ||
+        (part.type !== "tool-output-available" && part.type !== "tool-result")
+      ) {
+        return part;
+      }
+      // The output a saved tool message would hold for this raw result, as
+      // `toolResult` derives it.
+      const raw = part.output;
+      const output = validate(vToolResultOutput, raw)
+        ? raw
+        : typeof raw === "string"
+          ? { type: "text" as const, value: raw }
+          : { type: "json" as const, value: raw ?? null };
+      const moved = await storeLargeToolOutput(ctx, component, output);
+      if (!moved.fileRefs.length) return part;
+      fileRefs.push(...moved.fileRefs);
+      if (!isStorableOutput(output)) return { ...part, output: moved.output };
+      return {
+        ...part,
+        output: emptyValue(output.type),
+        providerMetadata: storedChunkMetadata(
+          part.providerMetadata as
+            | Record<string, Record<string, unknown>>
+            | undefined,
+          output.type,
+          moved.fileRefs[0].url,
+        ),
+      };
+    }),
+  );
+  return { parts: stored, fileRefs };
+}
+
+async function readStoredValue(url: string) {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`A stored tool result could not be read: ${url}`);
+  }
+  return response.text();
+}
+
+/** One tool result's output with every value `storeLargeToolOutput` moved. */
+async function loadStoredToolOutput(output: unknown): Promise<unknown> {
+  if (!isRecord(output)) return output;
+  if (output.type === "content" && Array.isArray(output.value)) {
+    const value = await Promise.all(
+      output.value.map(async (part: unknown) => {
+        const url = storedValueUrl(part);
+        if (url === undefined || !isRecord(part)) return part;
+        const { value: text, ...loaded } = withLoadedValue(
+          { ...part, type: "text", value: "" },
+          await readStoredValue(url),
+        );
+        return { ...loaded, text };
+      }),
+    );
+    return value.some((part, i) => part !== (output.value as unknown[])[i])
+      ? { ...output, value }
+      : output;
+  }
+  const url = storedValueUrl(output);
+  if (url === undefined || typeof output.type !== "string") return output;
+  return withLoadedValue(
+    output as Record<string, unknown> & { type: string },
+    await readStoredValue(url),
+  );
+}
+
+/**
+ * Downloads each tool result value that `storeLargeToolOutput` moved to file
+ * storage and puts it back in its message, so the model reads the result the
+ * tool returned. A result is in a tool message, or in an assistant message
+ * when the provider ran the tool.
+ */
+export async function loadStoredToolOutputs<
+  T extends { message?: MessageDoc["message"] },
+>(docs: T[]): Promise<T[]> {
   return Promise.all(
     docs.map(async (doc) => {
       const content = doc.message?.content;
-      if (doc.message?.role !== "tool" || !Array.isArray(content)) return doc;
+      if (!Array.isArray(content)) return doc;
+      let changed = false;
       const loaded = await Promise.all(
         content.map(async (part) => {
-          const output = (part as { output?: Record<string, unknown> }).output;
-          const options = output?.providerOptions as
-            | Record<string, Record<string, unknown>>
-            | undefined;
-          const url = options?.[NAMESPACE]?.storedValue;
-          if (!output || typeof url !== "string") return part;
-          const response = await fetch(url);
-          if (!response.ok) {
-            throw new Error(`A stored tool result could not be read: ${url}`);
-          }
-          const text = await response.text();
-          const { storedValue: _, ...ours } = options![NAMESPACE];
-          const { [NAMESPACE]: __, ...rest } = options!;
-          const providerOptions = {
-            ...rest,
-            ...(Object.keys(ours).length ? { [NAMESPACE]: ours } : {}),
-          };
-          const isText = output.type === "text" || output.type === "error-text";
-          const { providerOptions: ___, ...bare } = output;
-          return {
-            ...part,
-            output: {
-              ...bare,
-              value: isText ? text : JSON.parse(text),
-              ...(Object.keys(providerOptions).length
-                ? { providerOptions }
-                : {}),
-            },
-          };
+          if (part.type !== "tool-result") return part;
+          const output = await loadStoredToolOutput(part.output);
+          if (output === part.output) return part;
+          changed = true;
+          return { ...part, output };
         }),
       );
-      return { ...doc, message: { ...doc.message, content: loaded } } as T;
+      return changed
+        ? ({ ...doc, message: { ...doc.message, content: loaded } } as T)
+        : doc;
     }),
   );
 }
@@ -444,37 +562,54 @@ async function serializeStepMessages<TOOLS extends ToolSet>(
     toolDetails,
   );
 
-  const messages: MessageWithMetadata[] = await Promise.all(
-    toSerialize.map(async (msg): Promise<MessageWithMetadata> => {
-      const { message, fileIds } = await serializeMessage(ctx, component, msg);
-      return parse(vMessageWithMetadata, {
+  const messages = await Promise.all(
+    toSerialize.map(async (msg) => {
+      const { message, fileIds, partFileIds } = await serializeMessageParts(
+        ctx,
+        component,
+        msg,
+      );
+      const saved: MessageWithMetadata = parse(vMessageWithMetadata, {
         message,
         ...(message.role === "tool" ? toolFields : assistantFields),
         text: step.text,
         fileIds,
       });
+      return oneResultPerMessage(saved, partFileIds ?? []);
     }),
   );
-  return { messages: messages.flatMap(oneResultPerMessage) };
+  return { messages: messages.flat() };
 }
 
 /**
- * Splits a step's tool message into one message per tool result,
- * so each result is saved as its own row and a step's results together are
- * not held to the 1 MiB one row can store. Parts that are not results stay
- * together in a message of their own. A message that owns stored files is
- * left whole, as its `fileIds` are not recorded per part.
+ * Splits a step's tool message into one message per tool result, so each
+ * result is saved as its own row and a step's results together are not held
+ * to the 1 MiB one row can store. Parts that are not results stay together in
+ * a message of their own. Each message owns the files its own parts stored,
+ * which `partFileIds` lists per part, and the first message keeps the step's
+ * `sources`.
  */
 function oneResultPerMessage(
   saved: MessageWithMetadata,
+  partFileIds: string[][],
 ): MessageWithMetadata[] {
   const { message } = saved;
-  if (message.role !== "tool" || saved.fileIds?.length) return [saved];
-  const results = message.content.filter((p) => p.type === "tool-result");
+  if (message.role !== "tool") return [saved];
+  const parts = message.content.map((part, i) => ({ part, i }));
+  const results = parts.filter(({ part }) => part.type === "tool-result");
   if (results.length < 2) return [saved];
-  const others = message.content.filter((p) => p.type !== "tool-result");
+  const others = parts.filter(({ part }) => part.type !== "tool-result");
+  const { fileIds: _, sources, ...rest } = saved;
   return [...(others.length ? [others] : []), ...results.map((r) => [r])].map(
-    (content) => ({ ...saved, message: { ...message, content } }),
+    (group, first) => {
+      const fileIds = group.flatMap(({ i }) => partFileIds[i] ?? []);
+      return {
+        ...rest,
+        ...(first === 0 && sources ? { sources } : {}),
+        message: { ...message, content: group.map(({ part }) => part) },
+        ...(fileIds.length ? { fileIds } : {}),
+      } as MessageWithMetadata;
+    },
   );
 }
 
@@ -717,13 +852,32 @@ export async function serializeContent(
   component: AgentComponent,
   content: Content | Message["content"],
 ): Promise<{ content: SerializedContent; fileIds?: string[] }> {
+  const { partFileIds: _, ...serialized } = await serializeContentParts(
+    ctx,
+    component,
+    content,
+  );
+  return serialized;
+}
+
+async function serializeContentParts(
+  ctx: ActionCtx | MutationCtx,
+  component: AgentComponent,
+  content: Content | Message["content"],
+): Promise<{
+  content: SerializedContent;
+  fileIds?: string[];
+  /** The files each part of `content` stored, in the order of its parts. */
+  partFileIds?: string[][];
+}> {
   if (typeof content === "string") {
     return { content };
   }
-  const fileIds: string[] = [];
   const budget = inlineBudget();
+  const partFileIds: string[][] = [];
   const serialized = await Promise.all(
-    content.map(async (part) => {
+    content.map(async (part, index) => {
+      const fileIds: string[] = (partFileIds[index] = []);
       const metadata: {
         providerOptions?: ProviderOptions;
         providerMetadata?: ProviderMetadata;
@@ -821,13 +975,16 @@ export async function serializeContent(
             output,
             budget,
           );
-          fileIds.push(...materialized.fileRefs.map((ref) => ref.fileId));
           const stored = await storeLargeToolOutput(
             ctx,
             component,
             materialized.output,
           );
-          if (stored.fileId) fileIds.push(stored.fileId);
+          fileIds.push(
+            ...[...materialized.fileRefs, ...stored.fileRefs].map(
+              (ref) => ref.fileId,
+            ),
+          );
           return serializeToolResult(
             { ...part, output: stored.output } as ToolResultPart,
             metadata,
@@ -899,9 +1056,14 @@ export async function serializeContent(
       }
     }),
   );
+  const kept = serialized
+    .map((part, index) => ({ part, fileIds: partFileIds[index] }))
+    .filter(({ part }) => part !== null);
+  const fileIds = kept.flatMap((p) => p.fileIds);
   return {
-    content: serialized.filter((p) => p !== null) as SerializedContent,
+    content: kept.map(({ part }) => part) as SerializedContent,
     fileIds: fileIds.length > 0 ? fileIds : undefined,
+    partFileIds: kept.map((p) => p.fileIds),
   };
 }
 
