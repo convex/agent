@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { defineSchema } from "convex/server";
 import { defineTestApp } from "convex-test";
 import { generateText, stepCountIs, streamText, tool } from "ai";
@@ -77,6 +77,16 @@ const agent = new Agent(components.agent, {
       needsApproval: true,
       execute: async function* (_ctx, input) {
         yield* placeInSteps(input);
+      },
+    }),
+    // Its result is past MAX_INLINE_TOOL_OUTPUT, so its value is saved in file
+    // storage.
+    placeBulky: tool({
+      inputSchema: z.object({ item: z.string() }),
+      needsApproval: true,
+      execute: async ({ item }) => {
+        placed.push(item);
+        return item.repeat(100_000);
       },
     }),
     echo: tool({
@@ -283,6 +293,66 @@ test("a continuation whose model fails keeps the call's result, and the retry re
   await continueAt(messageId);
   expect(placed).toEqual(["book"]);
   expect(outputs(await results())).toEqual(placedBook);
+});
+
+test("a continuation that can't read the stored result another one saved fails, and gives the model no error in its place", async () => {
+  const { t, threadId, messageId, settled } = await approved(
+    ["book"],
+    "placeBulky",
+  );
+  // A continuation held at its claim until it is let go. Both start before
+  // either runs the call, so neither's context has its result.
+  const held = (model: ReturnType<typeof mockModel>) => {
+    let claiming!: () => void;
+    const atClaim = new Promise<void>((resolve) => (claiming = resolve));
+    let go!: () => void;
+    const released = new Promise<void>((resolve) => (go = resolve));
+    const done = settled(
+      t.action(async (ctx) => {
+        const runMutation = (async (ref: never, args: object) => {
+          if ("approvalId" in args && "generationId" in args) {
+            claiming();
+            await released;
+          }
+          return ctx.runMutation(ref, args as never);
+        }) as typeof ctx.runMutation;
+        await agent.generateText(
+          { ...ctx, runMutation },
+          { threadId },
+          { promptMessageId: messageId, model },
+        );
+      }),
+    );
+    return { atClaim, go, done };
+  };
+  const runner = held(textModel("Ran."));
+  await runner.atClaim;
+  const model = textModel("Done.");
+  const reuser = held(model);
+  await reuser.atClaim;
+  // The runner's 400 KB result goes to file storage, so the reuser's claim
+  // returns a reference to read. That read fails, as a transient storage
+  // error would.
+  runner.go();
+  await runner.done;
+  let reads = 0;
+  vi.stubGlobal("fetch", async () => {
+    reads++;
+    return new Response(null, { status: 503 });
+  });
+  reuser.go();
+  try {
+    expect(await reuser.done).toContain(
+      "A stored tool result could not be read",
+    );
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  expect({ placed, reads, given: givenResults(model) }).toEqual({
+    placed: ["book"],
+    reads: 1,
+    given: [],
+  });
 });
 
 test("a streamText continuation whose model fails keeps the call's result, and the retry reuses it", async () => {

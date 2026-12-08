@@ -45,6 +45,12 @@ export function projectPersistedUIMessageChunks(
   chunks: readonly unknown[],
   metadata: PersistedStreamMetadata,
   fileRefs: readonly { url: string; fileId: string }[] = [],
+  /**
+   * False for a stream an earlier client started, whose step saves put a
+   * step's tool results in one row: see `toolResultRows` in
+   * component/schema.ts.
+   */
+  resultPerRow = true,
 ): MessageWithMetadataInternal[] {
   if (stream.format !== "UIMessageChunk") {
     throw new Error(
@@ -71,6 +77,7 @@ export function projectPersistedUIMessageChunks(
     stream,
     metadata,
     fileRefs,
+    resultPerRow,
   );
 }
 
@@ -104,6 +111,7 @@ export function projectPersistedUIMessageChunkParts(
   stream: StreamMessage,
   metadata: PersistedStreamMetadata,
   fileRefs: readonly { url: string; fileId: string }[] = [],
+  resultPerRow = true,
 ): MessageWithMetadataInternal[] {
   const blocks: PersistedUIMessagePart[][] = [];
   let block: PersistedUIMessagePart[] = [];
@@ -276,10 +284,11 @@ export function projectPersistedUIMessageChunkParts(
     // vercel/mapping.ts saves a step: a step's results together can pass the
     // 1 MiB of one row, and `getStreamingMessagesWithMetadata` in
     // component/streams.ts skips the rows a step already saved by counting
-    // them, so recovery has to make the same rows the save does.
+    // them, so recovery has to make the same rows the save does. An earlier
+    // client's save made one tool row per step, so its stream recovers that.
     const results = toolContent.filter((part) => part.type === "tool-result");
     const groups =
-      results.length < 2
+      !resultPerRow || results.length < 2
         ? [toolContent]
         : [
             toolContent.filter((part) => part.type !== "tool-result"),

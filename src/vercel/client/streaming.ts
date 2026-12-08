@@ -279,6 +279,16 @@ export class DeltaStreamer<T> {
       | null;
   };
   #nextParts: T[] = [];
+  // Parts `#createDelta` already ran through `config.materialize` and
+  // `storeLargeStreamOutputs` and could not fit in its delta. They go out
+  // first in the next delta as they are: running them through again would
+  // count them against `#assistantInline` twice, and would store the empty
+  // value of a result that is already in file storage over its reference.
+  #readyParts: T[] = [];
+  // Whether any part waits for a delta, in either queue.
+  get #hasPendingParts() {
+    return this.#nextParts.length > 0 || this.#readyParts.length > 0;
+  }
   // What the open step's assistant message keeps inline of the results of
   // tools its provider ran. `storeLargeStreamOutputs` in mapping.ts counts
   // them here and refills it at each `start-step`.
@@ -347,6 +357,7 @@ export class DeltaStreamer<T> {
     this.#keepAliveStopped = !("runAction" in ctx);
     this.#keepAlive();
     this.#nextParts = [];
+    this.#readyParts = [];
     this.abortController = new AbortController();
     this.abortController.signal.addEventListener("abort", () =>
       this.#progress?.(),
@@ -382,7 +393,10 @@ export class DeltaStreamer<T> {
       if (!this.#creatingStreamIdPromise) {
         this.#creatingStreamIdPromise = this.ctx.runMutation(
           this.component.streams.create,
-          this.metadata,
+          // This client's step saves put each tool result in a row of its
+          // own (`oneResultPerMessage` in ../mapping.ts), which recovery in
+          // component/streams.ts has to match.
+          { ...this.metadata, toolResultRows: "perResult" },
         );
       }
       this.streamId = await this.#creatingStreamIdPromise;
@@ -432,7 +446,7 @@ export class DeltaStreamer<T> {
       this.#flushTimer = undefined;
       if (
         this.#ongoingWrite ||
-        this.#nextParts.length === 0 ||
+        !this.#hasPendingParts ||
         this.#stoppedAccepting ||
         this.abortController.signal.aborted
       ) {
@@ -563,7 +577,7 @@ export class DeltaStreamer<T> {
 
   /**
    * Drain everything currently buffered or in flight, so that after this
-   * resolves no delta write is outstanding and #nextParts is empty.
+   * resolves no delta write is outstanding and no part waits for a delta.
    */
   async #flushPendingParts(): Promise<void> {
     while (!this.abortController.signal.aborted) {
@@ -574,7 +588,7 @@ export class DeltaStreamer<T> {
       if (this.#ongoingWrite !== inFlight) {
         continue;
       }
-      if (this.#nextParts.length === 0) {
+      if (!this.#hasPendingParts) {
         break;
       }
       this.#startWrite();
@@ -679,7 +693,7 @@ export class DeltaStreamer<T> {
     this.#keepAlive();
     // Now that we've sent the delta, check if we need to send another one.
     if (
-      this.#nextParts.length > 0 &&
+      this.#hasPendingParts &&
       Date.now() - this.#latestWrite >= this.config.throttleMs
     ) {
       // We send again immediately with the accumulated deltas.
@@ -688,7 +702,7 @@ export class DeltaStreamer<T> {
       this.#ongoingWrite = undefined;
       // Whatever is still buffered has just lost its owner: this write is
       // over and no arrival is guaranteed to follow. Hand it to the timer.
-      if (this.#nextParts.length > 0) {
+      if (this.#hasPendingParts) {
         this.#scheduleFlush();
       }
     }
@@ -713,7 +727,7 @@ export class DeltaStreamer<T> {
     | (StreamDelta & { fileRefs?: Array<{ url: string; fileId: string }> })
     | undefined
   > {
-    if (this.#nextParts.length === 0) {
+    if (!this.#hasPendingParts) {
       return undefined;
     }
     const start = this.#cursor;
@@ -735,16 +749,17 @@ export class DeltaStreamer<T> {
       fileRefs: [...files.fileRefs, ...outputs.fileRefs],
     };
     // The delta takes parts until their size passes MAX_DELTA_BYTES, and the
-    // rest go back to the front of #nextParts for the next write.
+    // rest wait in #readyParts for the next write.
+    const ready = [...this.#readyParts, ...materialized.parts];
     let taken = 0;
-    for (let bytes = 0; taken < materialized.parts.length; taken++) {
-      bytes += convexValueSize(materialized.parts[taken]);
+    for (let bytes = 0; taken < ready.length; taken++) {
+      bytes += convexValueSize(ready[taken]);
       if (taken > 0 && bytes > MAX_DELTA_BYTES) break;
     }
-    this.#nextParts = [...materialized.parts.slice(taken), ...this.#nextParts];
+    this.#readyParts = ready.slice(taken);
     const end = start + taken;
     this.#cursor = end;
-    const sent = materialized.parts.slice(0, taken);
+    const sent = ready.slice(0, taken);
     const parts = this.config.compress ? this.config.compress(sent) : sent;
     if (!this.streamId) {
       throw new Error("Creating a delta before the stream is created");
@@ -826,12 +841,13 @@ export class DeltaStreamer<T> {
     if (!this.#abortPromise) {
       this.#stopKeepAlive();
       this.#cancelScheduledFlush();
-      // A write in flight can put parts back in #nextParts: `#createDelta`
-      // returns the ones past a delta's size. So the abort holds for it as it
-      // does for parts already waiting, and writes them before it signals.
+      // A write in flight can leave parts in #readyParts: `#createDelta`
+      // keeps the ones past a delta's size there. So the abort holds for it
+      // as it does for parts already waiting, and writes them before it
+      // signals.
       const held =
         waitForOngoingWrite &&
-        (this.#nextParts.length > 0 || this.#ongoingWrite !== undefined);
+        (this.#hasPendingParts || this.#ongoingWrite !== undefined);
       if (held) this.#stoppedAccepting = true;
       else this.abortController.abort();
       this.#abortPromise = this.#abortCreatedStream(

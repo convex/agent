@@ -1187,6 +1187,7 @@ export async function getStreamingMessagesWithMetadata(
           parts,
           metadata,
           streamingMessage.fileRefs,
+          streamingMessage.toolResultRows === "perResult",
         ).slice(numToSkip),
       );
       streamsToRelease.push(streamingMessage._id);

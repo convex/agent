@@ -109,10 +109,16 @@ export function approvalClaims(
       });
     if (claim.kind === "run") return { keyed: claim.keyed };
     if (claim.kind === "refused") throw STARTED_ELSEWHERE;
-    // The saved result may keep its value in file storage.
+    // The saved result may keep its value in file storage. A failed read of
+    // that file is not the tool's error: recorded in `failed`, it fails the
+    // AI SDK call, where the execute wrapper's catch would save it as the
+    // call's result and give it to the model.
     const [saved] = await loadStoredToolOutputs([
       { message: { role: "tool" as const, content: [claim.part] } },
-    ]);
+    ]).catch((error: unknown) => {
+      failed.set(toolCallId, error);
+      throw error;
+    });
     const [part] = toModelMessage(saved.message).content as ToolResultPart[];
     const modelOutput = part.output;
     if (modelOutput.type === "error-text") throw modelOutput.value;

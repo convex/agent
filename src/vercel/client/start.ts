@@ -568,6 +568,10 @@ export async function startTurnGeneration<
           turn: turnHandle,
           createStream: opts.createStream && {
             ...opts.createStream,
+            // `serializeStepMessages` in ../mapping.ts saves each tool result
+            // as a row of its own, which recovery in component/streams.ts
+            // has to match.
+            toolResultRows: "perResult" as const,
             agentName: opts.agentName,
             model: getModelName(model),
             provider: getProviderName(model),
