@@ -19,6 +19,13 @@ import type { StorageReader } from "convex/server";
 
 export const MAX_FILE_SIZE = 1024 * 64;
 
+/**
+ * A tool result whose JSON text is longer than this many characters is kept in
+ * file storage. A character is at most 3 bytes of UTF-8 in a document, so a
+ * result kept inline stays under the 1 MiB a document holds.
+ */
+export const MAX_INLINE_TOOL_OUTPUT = 256 * 1024;
+
 type File = {
   url: string;
   fileId: string;

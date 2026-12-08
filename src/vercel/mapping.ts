@@ -49,7 +49,11 @@ import {
 } from "../validators.js";
 import type { ActionCtx, AgentComponent } from "./client/types.js";
 import type { MutationCtx } from "./client/types.js";
-import { MAX_FILE_SIZE, storeFile } from "./client/files.js";
+import {
+  MAX_FILE_SIZE,
+  MAX_INLINE_TOOL_OUTPUT,
+  storeFile,
+} from "./client/files.js";
 import {
   inlineBudget,
   materializeCanonicalToolResultContentFiles,
@@ -148,14 +152,7 @@ export function toModelMessage(
 }
 
 /**
- * A tool result whose text is longer than this many characters is kept in
- * file storage. A character is at most 3 bytes of UTF-8 in a document, so a
- * result kept inline stays under the 1 MiB a document holds.
- */
-export const MAX_INLINE_TOOL_OUTPUT = 256 * 1024;
-
-/**
- * PROTOTYPE: moves a tool result's value to file storage when it is too large
+ * Moves a tool result's value to file storage when it is too large
  * for a document. The saved output keeps its type with an empty value, and
  * its providerOptions hold the file's URL under `convexAgent.storedValue`.
  * `loadStoredToolOutputs` reads the value back before a model call. A
@@ -196,7 +193,7 @@ async function storeLargeToolOutput(
 }
 
 /**
- * PROTOTYPE: downloads each tool result value that `storeLargeToolOutput`
+ * Downloads each tool result value that `storeLargeToolOutput`
  * moved to file storage and puts it back in its message, so the model reads
  * the result the tool returned.
  */
@@ -462,7 +459,7 @@ async function serializeStepMessages<TOOLS extends ToolSet>(
 }
 
 /**
- * PROTOTYPE: splits a step's tool message into one message per tool result,
+ * Splits a step's tool message into one message per tool result,
  * so each result is saved as its own row and a step's results together are
  * not held to the 1 MiB one row can store. Parts that are not results stay
  * together in a message of their own. A message that owns stored files is

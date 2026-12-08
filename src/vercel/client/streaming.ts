@@ -711,15 +711,23 @@ export class DeltaStreamer<T> {
     }
     const start = this.#cursor;
     const pendingParts = this.#nextParts;
-    const end = start + pendingParts.length;
-    this.#cursor = end;
     this.#nextParts = [];
     const materialized = this.config.materialize
       ? await this.config.materialize(pendingParts)
       : { parts: pendingParts, fileRefs: [] };
-    const parts = this.config.compress
-      ? this.config.compress(materialized.parts)
-      : materialized.parts;
+    // `streams.addDelta` saves a delta as one document of at most 1 MiB. The
+    // delta takes parts until their JSON passes MAX_DELTA_CHARS, and the rest
+    // go back to the front of #nextParts for the next write.
+    let taken = 0;
+    for (let chars = 0; taken < materialized.parts.length; taken++) {
+      chars += JSON.stringify(materialized.parts[taken])?.length ?? 0;
+      if (taken > 0 && chars > MAX_DELTA_CHARS) break;
+    }
+    this.#nextParts = [...materialized.parts.slice(taken), ...this.#nextParts];
+    const end = start + taken;
+    this.#cursor = end;
+    const sent = materialized.parts.slice(0, taken);
+    const parts = this.config.compress ? this.config.compress(sent) : sent;
     if (!this.streamId) {
       throw new Error("Creating a delta before the stream is created");
     }
@@ -865,6 +873,12 @@ export class DeltaStreamer<T> {
     if (abortFailure) throw abortFailure.error;
   }
 }
+
+/**
+ * The most JSON characters of parts one stream delta carries. A character is
+ * at most 3 bytes of UTF-8 in a document, so a delta stays under 1 MiB.
+ */
+const MAX_DELTA_CHARS = 320 * 1024;
 
 /**
  * Compressing parts when streaming to save bandwidth in deltas.

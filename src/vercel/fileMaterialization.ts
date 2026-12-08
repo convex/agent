@@ -1,5 +1,9 @@
 import type { UIMessageChunk } from "ai";
-import { MAX_FILE_SIZE, storeFile } from "./client/files.js";
+import {
+  MAX_FILE_SIZE,
+  MAX_INLINE_TOOL_OUTPUT,
+  storeFile,
+} from "./client/files.js";
 import type { ActionCtx, AgentComponent, MutationCtx } from "./client/types.js";
 
 export type MaterializedFileRef = { url: string; fileId: string };
@@ -34,7 +38,15 @@ export async function materializeUIMessageChunkFiles(
           budget,
         );
         fileRefs.push(...result.fileRefs);
-        return { ...part, output: result.output };
+        // A stream delta is one document, so a tool result too large to keep
+        // inline is streamed with no value. The step's saved tool message
+        // holds the result's file, as `storeLargeToolOutput` in mapping.ts
+        // wrote it.
+        const size = JSON.stringify(result.output)?.length ?? 0;
+        return {
+          ...part,
+          output: size > MAX_INLINE_TOOL_OUTPUT ? null : result.output,
+        };
       }
       if (part.type !== "file" && part.type !== "reasoning-file") {
         return { ...part };

@@ -10,6 +10,7 @@ import {
   mergeTransforms,
 } from "./streaming.js";
 import { deriveUIMessagesFromDeltas } from "../deltas.js";
+import { materializeUIMessageChunkFiles } from "../fileMaterialization.js";
 import { collectContiguousStreamParts } from "../../streaming/persistedUIMessageChunks.js";
 import type { TestConvex } from "convex-test";
 import type { StreamDelta, StreamMessage } from "../../validators.js";
@@ -1142,5 +1143,60 @@ describe("Compression", () => {
     ];
     const compressed = compressUIMessageChunks(parts as any);
     expect(compressed).toHaveLength(3); // start, merged text, finish
+  });
+});
+
+describe("stream deltas with large tool results", () => {
+  test("parts that together pass a document's size are saved as several deltas, in order", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const streamer = new DeltaStreamer(
+        components.agent,
+        ctx,
+        { ...defaultTestOptions },
+        { ...testMetadata, threadId },
+      );
+      // Ten results of 200,000 characters: 2 MB in one write, where
+      // `streams.addDelta` saves a delta as one document of at most 1 MiB.
+      const outputs = Array.from({ length: 10 }, (_, i) => ({
+        type: "tool-output-available" as const,
+        toolCallId: `c${i}`,
+        output: "x".repeat(200_000),
+      }));
+      await streamer.addParts(outputs);
+      await streamer.finish();
+      const deltas = await ctx.runQuery(components.agent.streams.listDeltas, {
+        threadId,
+        cursors: [{ cursor: 0, streamId: streamer.streamId! }],
+      });
+      const { parts } = collectContiguousStreamParts(deltas);
+      expect({
+        deltas: deltas.length > 1,
+        calls: parts.map((p: any) => p.toolCallId),
+      }).toEqual({
+        deltas: true,
+        calls: outputs.map((p) => p.toolCallId),
+      });
+    });
+  });
+
+  test("a tool result too large to keep inline is streamed with no value", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const { parts } = await materializeUIMessageChunkFiles(
+        ctx,
+        components.agent,
+        [
+          {
+            type: "tool-output-available",
+            toolCallId: "big",
+            output: "x".repeat(900_000),
+          },
+          { type: "tool-output-available", toolCallId: "small", output: "ok" },
+        ],
+      );
+      expect(parts.map((p: any) => p.output)).toEqual([null, "ok"]);
+    });
   });
 });
