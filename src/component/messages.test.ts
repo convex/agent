@@ -1156,6 +1156,96 @@ describe("agent", () => {
     return { t, streamIds, addText, finalize, recoveredTexts };
   }
 
+  test.each([
+    ["an earlier client's stream, whose step saved one tool row", undefined],
+    ["this client's stream, whose step saved a row per result", "perResult"],
+  ] as const)(
+    "recovering %s saves no tool result twice",
+    async (_, toolResultRows) => {
+      const t = convexTest({ schema, modules });
+      const thread = await t.mutation(api.threads.createThread, {});
+      const threadId = thread._id as Id<"threads">;
+      const call = (toolCallId: string) => ({
+        type: "tool-call" as const,
+        toolCallId,
+        toolName: "t",
+        input: {},
+      });
+      const result = (toolCallId: string) => ({
+        type: "tool-result" as const,
+        toolCallId,
+        toolName: "t",
+        output: { type: "text" as const, value: toolCallId },
+      });
+      const tool = (...ids: string[]) => ({
+        message: { role: "tool" as const, content: ids.map(result) },
+      });
+      // The first step is saved, in the layout its client uses, and the
+      // second is still pending when its stream is recovered.
+      const { messages } = await t.mutation(api.messages.addMessages, {
+        threadId,
+        messages: [
+          { message: { role: "user", content: "Go." } },
+          { message: { role: "assistant", content: [call("a"), call("b")] } },
+          ...(toolResultRows ? [tool("a"), tool("b")] : [tool("a", "b")]),
+          { message: { role: "assistant", content: [] }, status: "pending" },
+        ],
+      });
+      const pending = messages.at(-1)!;
+      await t.run(async (ctx) => {
+        const streamId = await ctx.db.insert("streamingMessages", {
+          threadId,
+          order: pending.order,
+          stepOrder: messages[1].stepOrder,
+          format: "UIMessageChunk",
+          ...(toolResultRows ? { toolResultRows } : {}),
+          state: { kind: "aborted", reason: "interrupted" },
+        });
+        await ctx.db.insert("streamDeltas", {
+          streamId,
+          start: 0,
+          end: 1,
+          parts: [
+            { type: "start" },
+            { type: "start-step" },
+            ...["a", "b"].flatMap((toolCallId) => [
+              {
+                type: "tool-input-available",
+                toolCallId,
+                toolName: "t",
+                input: {},
+              },
+              { type: "tool-output-available", toolCallId, output: toolCallId },
+            ]),
+            { type: "finish-step" },
+            { type: "start-step" },
+            { type: "text-start", id: "text" },
+            { type: "text-delta", id: "text", delta: "Half an answer" },
+          ],
+        });
+      });
+      await t.mutation(api.messages.finalizeMessage, {
+        messageId: pending._id as Id<"messages">,
+        result: { status: "failed", error: "cut off" },
+      });
+      const { page } = await t.query(api.messages.listMessagesByThreadId, {
+        threadId,
+        order: "asc",
+      });
+      const results = page.flatMap((m) =>
+        Array.isArray(m.message?.content)
+          ? m.message.content.flatMap((p) =>
+              p.type === "tool-result" ? [p.toolCallId] : [],
+            )
+          : [],
+      );
+      expect({ results, text: page.at(-1)?.text }).toEqual({
+        results: ["a", "b"],
+        text: "Half an answer",
+      });
+    },
+  );
+
   const fill = (count: number, size: number) =>
     Array.from({ length: count }, () => "x".repeat(size));
   const largeDelta = Math.floor(MAX_MATERIALIZATION_BYTES / 9);

@@ -152,6 +152,13 @@ export const schema = defineSchema({
     format: v.optional(
       v.union(v.literal("UIMessageChunk"), v.literal("TextStreamPart")),
     ),
+    // Set by a client that saves each of a step's tool results as a row of
+    // its own, as `oneResultPerMessage` in vercel/mapping.ts does. A stream
+    // without it was started by an earlier client, whose step saves put a
+    // step's results in one row: `getStreamingMessagesWithMetadata` in
+    // streams.ts recovers that layout for it, since it skips the rows a step
+    // already saved by counting them.
+    toolResultRows: v.optional(v.literal("perResult")),
 
     threadId: v.id("threads"),
     order: v.number(),

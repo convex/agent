@@ -382,7 +382,10 @@ export class DeltaStreamer<T> {
       if (!this.#creatingStreamIdPromise) {
         this.#creatingStreamIdPromise = this.ctx.runMutation(
           this.component.streams.create,
-          this.metadata,
+          // This client's step saves put each tool result in a row of its
+          // own (`oneResultPerMessage` in ../mapping.ts), which recovery in
+          // component/streams.ts has to match.
+          { ...this.metadata, toolResultRows: "perResult" },
         );
       }
       this.streamId = await this.#creatingStreamIdPromise;

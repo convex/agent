@@ -601,6 +601,7 @@ const addMessagesArgs = {
         "model",
         "provider",
         "providerOptions",
+        "toolResultRows",
       ]),
     ),
   ),
