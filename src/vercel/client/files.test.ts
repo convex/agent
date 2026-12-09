@@ -186,11 +186,20 @@ describe("storeFile", () => {
   });
 
   test("stores a blob after an identical one failed", async () => {
+    // The first save takes 5 ms to fail. The second save must start after
+    // that, and must still run.
+    const events: string[] = [];
     let calls = 0;
     const ctx = {
       runAction: async () => null,
       runMutation: async () => {
-        if (calls++ === 0) throw new Error("first save failed");
+        const call = calls++;
+        events.push(`start ${call}`);
+        if (call === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          events.push("fail 0");
+          throw new Error("first save failed");
+        }
         return { fileId: "file", storageId: "storage" };
       },
       storage: { getUrl: async () => "https://files.test/storage" },
@@ -198,10 +207,15 @@ describe("storeFile", () => {
     const component = {
       files: { useExistingFile: {}, addFile: {} },
     } as unknown as Parameters<typeof storeFile>[1];
-    const [first, second] = await Promise.allSettled([
+    const saves = await Promise.allSettled([
       storeFile(ctx, component, new Blob(["same"])),
       storeFile(ctx, component, new Blob(["same"])),
     ]);
-    expect([first.status, second.status]).toEqual(["rejected", "fulfilled"]);
+    expect(events).toEqual(["start 0", "fail 0", "start 1"]);
+    // Either call may finish hashing first, so either may be the one to fail.
+    expect(saves.map((save) => save.status).sort()).toEqual([
+      "fulfilled",
+      "rejected",
+    ]);
   });
 });
