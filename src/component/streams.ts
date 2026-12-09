@@ -1,3 +1,4 @@
+import { convexValueSize } from "../streaming/valueSize.js";
 import { assert, omit, pick } from "convex-helpers";
 import { v } from "convex/values";
 import {
@@ -45,28 +46,6 @@ const MAX_DELTAS_PER_STREAM = 100;
 export const MAX_MATERIALIZATION_BYTES = 8 * 1024 * 1024;
 export const MAX_MATERIALIZATION_ROWS = 16_000;
 export const MAX_MATERIALIZATION_STREAMS = 10;
-
-// Mirrors convex/values size.js; getConvexSize is newer than the oldest
-// convex this package supports.
-export function convexValueSize(value: unknown): number {
-  if (value === undefined) return 0;
-  if (value === null || typeof value === "boolean") return 1;
-  if (typeof value === "number" || typeof value === "bigint") return 9;
-  if (typeof value === "string") return 2 + utf8Length(value);
-  if (value instanceof ArrayBuffer) return 2 + value.byteLength;
-  if (Array.isArray(value)) {
-    return value.reduce<number>((size, v) => size + convexValueSize(v), 2);
-  }
-  let size = 2;
-  for (const [key, v] of Object.entries(value as object)) {
-    if (v !== undefined) size += utf8Length(key) + 1 + convexValueSize(v);
-  }
-  return size;
-}
-
-function utf8Length(text: string): number {
-  return new TextEncoder().encode(text).length;
-}
 
 // Convex logs a warning once a transaction passes 80% of a limit, so batches
 // stop there. That also leaves room for the work after them, and for a step
@@ -1263,6 +1242,7 @@ export async function getStreamingMessagesWithMetadata(
           parts,
           metadata,
           streamingMessage.fileRefs,
+          streamingMessage.toolResultRows === "perResult",
         ).slice(numToSkip),
       );
       streamsToRelease.push(streamingMessage._id);

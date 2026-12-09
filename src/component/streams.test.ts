@@ -6,7 +6,7 @@ import { createFunctionHandle, type FunctionArgs } from "convex/server";
 import { getConvexSize } from "convex/values";
 import { defineSchema, defineTable } from "convex/server";
 import { omit } from "convex-helpers";
-import { convexValueSize } from "./streams.js";
+import { convexValueSize } from "../streaming/valueSize.js";
 import { api, internal } from "./_generated/api.js";
 import type { Id } from "./_generated/dataModel.js";
 import schema from "./schema.js";

@@ -1,9 +1,16 @@
 import { v, type Infer, type ObjectType } from "convex/values";
+import {
+  decodeStoredValue,
+  encodeStoredValue,
+} from "../streaming/storedToolValue.js";
+import {
+  convexValueSize,
+  MAX_RECORD_INLINE_BYTES,
+} from "../streaming/valueSize.js";
 import type { FunctionHandle } from "convex/server";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
   mutation,
-  query,
   type MutationCtx,
   type QueryCtx,
 } from "./_generated/server.js";
@@ -1200,6 +1207,9 @@ export async function deleteTurnsOf(
       .query("records")
       .withIndex("turnId_step_contentParts", (q) => q.eq("turnId", turn._id))) {
       const files = await changeRefcount(ctx, record.fileIds ?? [], []);
+      if (record.storedOutput !== undefined) {
+        await ctx.storage.delete(record.storedOutput.storageId);
+      }
       await ctx.db.delete("records", record._id);
       const spent = [record, ...files].map((doc) => spend(budget, doc));
       if (spent.includes(false)) return false;
@@ -1337,11 +1347,33 @@ export async function respond(
   return { messageId };
 }
 
-/** A call's record, which owns the files its step's content stores. */
+/** The mutation return value that `insertRecord` saved for a call. */
+async function outputOfRecord(ctx: MutationCtx, record: Doc<"records">) {
+  if (record.storedOutput === undefined) return record.output;
+  const blob = await ctx.storage.get(record.storedOutput.storageId);
+  if (!blob) {
+    throw new Error(`The recorded output of ${record.key} is missing its file`);
+  }
+  return decodeStoredValue(await blob.text(), record.storedOutput.encoding);
+}
+
+/**
+ * A call's record, which owns the files its step's content stores. A record
+ * also holds its step's model content, and a thread's deletion reads every
+ * record of a turn, so an output over MAX_RECORD_INLINE_BYTES goes to file
+ * storage, with `ctx.storage.store`, which a mutation has from convex 1.48.
+ */
 async function insertRecord(
   ctx: MutationCtx,
-  record: Omit<Doc<"records">, "_id" | "_creationTime" | "contentParts">,
+  record: Omit<
+    Doc<"records">,
+    "_id" | "_creationTime" | "contentParts" | "storedOutput"
+  >,
 ) {
+  const stored =
+    convexValueSize(record.output) > MAX_RECORD_INLINE_BYTES
+      ? { output: null, storedOutput: await storeOutput(ctx, record.output) }
+      : {};
   const parts: { fileId?: Id<"files"> }[] = Array.isArray(record.content)
     ? record.content
     : [];
@@ -1351,9 +1383,15 @@ async function insertRecord(
   await changeRefcount(ctx, [], fileIds);
   await ctx.db.insert("records", {
     ...record,
+    ...stored,
     contentParts: parts.length,
     ...(fileIds.length ? { fileIds } : {}),
   });
+}
+
+async function storeOutput(ctx: MutationCtx, output: unknown) {
+  const { text, encoding } = encodeStoredValue(output);
+  return { storageId: await ctx.storage.store(new Blob([text])), encoding };
 }
 
 /**
@@ -1455,7 +1493,7 @@ async function recordAt(
  * What a call's mutation returned, if it ran, wherever it was recorded: a
  * retry replays it for a call whose tool it no longer has.
  */
-export const recordedOutput = query({
+export const recordedOutput = mutation({
   args: vCallAt,
   returns: v.union(v.null(), v.object({ output: v.any() })),
   handler: async (ctx, args) => {
@@ -1466,7 +1504,7 @@ export const recordedOutput = query({
           .query("records")
           .withIndex("key", (q) => q.eq("key", at.key))
           .first();
-        return record && { output: record.output };
+        return record && { output: await outputOfRecord(ctx, record) };
       }
       case "claimed":
       case "refused":
@@ -1506,7 +1544,7 @@ export const runMutation = mutation({
           .first();
         // A deploy between attempts may change the call's mutation: the
         // key's effect already ran, so its record answers.
-        if (record) return record.output;
+        if (record) return await outputOfRecord(ctx, record);
         const output = await ctx.runMutation(
           args.mutation as FunctionHandle<"mutation">,
           args.args,

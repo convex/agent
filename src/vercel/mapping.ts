@@ -52,10 +52,33 @@ import type { MutationCtx } from "./client/types.js";
 import { MAX_FILE_SIZE, storeFile } from "./client/files.js";
 import {
   inlineBudget,
+  type InlineBudget,
+  keepInline,
+  type MaterializedFileRef,
   materializeCanonicalToolResultContentFiles,
   materializeInlineFile,
+  storeBytes,
 } from "./fileMaterialization.js";
 import type { Infer } from "convex/values";
+import {
+  chunkMetadataWithRef,
+  decodeStoredValue,
+  emptyValue,
+  encodeStoredValue,
+  isStorableOutput,
+  optionsWithoutRef,
+  optionsWithRef,
+  savedValueOf,
+  storedRefsOf,
+  toolRows,
+  type StoredRef,
+} from "../streaming/storedToolValue.js";
+import {
+  convexValueSize,
+  MAX_STEP_INLINE_BYTES,
+  MAX_STREAMED_DELTA_RESULT_BYTES,
+  MAX_STREAMED_STEP_RESULT_BYTES,
+} from "../streaming/valueSize.js";
 import {
   decodeToolJsonFields,
   loadInputSchemaInput,
@@ -105,11 +128,13 @@ export async function serializeMessage(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   message: ModelMessage | Message,
+  budget: InlineBudget = inlineBudget(),
 ): Promise<{ message: SerializedMessage; fileIds?: string[] }> {
   const { content, fileIds } = await serializeContent(
     ctx,
     component,
     message.content,
+    budget,
   );
   return {
     message: {
@@ -143,6 +168,270 @@ export function toModelMessage(
     ...message,
     content: toModelMessageContent(message.content),
   } as ModelMessage;
+}
+
+/**
+ * A tool result's output with each value its document can't keep moved to
+ * file storage, in the form src/streaming/storedToolValue.ts describes.
+ * `budget` is what the document still keeps inline: a value stays inline when
+ * it fits, and is then counted against it. Only an action can store a file,
+ * so from a mutation or a workflow step's ctx the output stays as it is.
+ */
+export async function storeLargeToolOutput(
+  ctx: ActionCtx | MutationCtx,
+  component: AgentComponent,
+  output: unknown,
+  budget: InlineBudget,
+): Promise<unknown> {
+  if (!("runAction" in ctx && "storage" in ctx)) return output;
+  if (isContentOutput(output)) {
+    const value = await Promise.all(
+      output.value.map((part) =>
+        storeLargeContentText(ctx, component, part, budget),
+      ),
+    );
+    return { ...output, value };
+  }
+  if (!isStorableOutput(output)) return output;
+  if (savedValueOf(output).kind === "stored") return output;
+  // Checked before the first await, so outputs stored concurrently against
+  // one budget each see what the others kept.
+  if (keepInline(budget, convexValueSize(output.value))) return output;
+  const ref = await storeValue(ctx, component, output.value);
+  return {
+    ...output,
+    value: emptyValue(output.type),
+    providerOptions: optionsWithRef(output.providerOptions, ref),
+  };
+}
+
+async function storeLargeContentText(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  part: unknown,
+  budget: InlineBudget,
+): Promise<unknown> {
+  if (!isRecord(part) || part.type !== "text") return part;
+  if (savedValueOf(part).kind === "stored") return part;
+  if (keepInline(budget, convexValueSize(part.text))) return part;
+  const ref = await storeValue(ctx, component, part.text);
+  return {
+    ...part,
+    text: "",
+    providerOptions: optionsWithRef(part.providerOptions, ref),
+  };
+}
+
+async function storeValue(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  value: unknown,
+): Promise<StoredRef> {
+  const { text, encoding } = encodeStoredValue(value);
+  const mediaType = encoding === "text" ? "text/plain" : "application/json";
+  const file = await storeBytes(
+    ctx,
+    component,
+    new TextEncoder().encode(text),
+    mediaType,
+  );
+  return { url: file.url, fileId: file.fileId, encoding };
+}
+
+/** A stream part's tool result: the field that holds it, and its output. */
+type StreamedResult = {
+  field: "output" | "errorText" | "error";
+  output: unknown;
+};
+
+/**
+ * A UI stream's `tool-output-available` and `tool-output-error` chunks, and a
+ * text stream's `tool-result` and `tool-error` parts, hold a tool result. A
+ * failed call's error is its `error-text` output.
+ */
+function streamedResultOf(
+  part: Record<string, unknown>,
+): StreamedResult | undefined {
+  switch (part.type) {
+    case "tool-output-available":
+    case "tool-result":
+      return {
+        field: "output",
+        output: normalizeToolOutput(part.output as JSONValue),
+      };
+    case "tool-output-error":
+      return {
+        field: "errorText",
+        output: { type: "error-text", value: String(part.errorText) },
+      };
+    case "tool-error":
+      return {
+        field: "error",
+        output: { type: "error-text", value: String(part.error) },
+      };
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Stream parts with each tool result `step` can't keep moved to file
+ * storage. The part keeps an empty value, and the reference with the output's
+ * type in its `providerMetadata`, from which stream recovery saves the output
+ * a step's own save makes for a stored value. `step` is what the stream's
+ * open step still keeps inline of its results: each `start-step` part refills
+ * it.
+ */
+export async function storeLargeStreamOutputs<T>(
+  ctx: ActionCtx | MutationCtx,
+  component: AgentComponent,
+  parts: T[],
+  step: InlineBudget,
+): Promise<{ parts: T[]; fileRefs: MaterializedFileRef[] }> {
+  const fileRefs: MaterializedFileRef[] = [];
+  // `parts` is one delta. `keepInline` counts a result against the delta and
+  // against `step`, so a `start-step` refilling `step` doesn't let the delta
+  // keep more than MAX_STREAMED_DELTA_RESULT_BYTES.
+  const delta: InlineBudget = { bytes: MAX_STREAMED_DELTA_RESULT_BYTES, step };
+  const storeLarge = async (part: T): Promise<T> => {
+    if (!isRecord(part)) return part;
+    if (part.type === "start-step") {
+      step.bytes = MAX_STREAMED_STEP_RESULT_BYTES;
+      return part;
+    }
+    const result = streamedResultOf(part);
+    if (result === undefined) return part;
+    const saved = await storeLargeToolOutput(
+      ctx,
+      component,
+      result.output,
+      delta,
+    );
+    for (const ref of storedRefsOf(saved)) {
+      fileRefs.push({ url: ref.url, fileId: ref.fileId });
+    }
+    // A `content` output's stored text parts carry their own references.
+    if (isContentOutput(saved)) return { ...part, output: saved };
+    if (!isStorableOutput(saved)) return part;
+    const where = savedValueOf(saved);
+    if (where.kind === "inline") return part;
+    return {
+      ...part,
+      [result.field]: emptyValue(saved.type),
+      providerMetadata: chunkMetadataWithRef(
+        part.providerMetadata,
+        where.ref,
+        saved.type,
+      ),
+    };
+  };
+  return { parts: await Promise.all(parts.map(storeLarge)), fileRefs };
+}
+
+/** The text the model reads for a stored value whose file was deleted. */
+export const STORED_VALUE_GONE =
+  "This tool result was kept in file storage and its file has been deleted.";
+
+/**
+ * The documents with each tool result value kept in file storage read back
+ * into its message, so the model reads the result the tool returned.
+ */
+export async function loadStoredToolOutputs<
+  T extends { message?: MessageDoc["message"] },
+>(ctx: ActionCtx, component: AgentComponent, docs: T[]): Promise<T[]> {
+  const load = async (doc: T): Promise<T> => {
+    const content = doc.message?.content;
+    if (!Array.isArray(content)) return doc;
+    const loaded = await Promise.all(
+      content.map(async (part) => {
+        if (part.type !== "tool-result") return part;
+        const output = await loadOutput(ctx, component, part.output);
+        return { ...part, output: output as typeof part.output };
+      }),
+    );
+    return { ...doc, message: { ...doc.message, content: loaded } };
+  };
+  return Promise.all(docs.map(load));
+}
+
+async function loadOutput(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  output: unknown,
+): Promise<unknown> {
+  if (isContentOutput(output)) {
+    const value = await Promise.all(
+      output.value.map((part) => loadContentText(ctx, component, part)),
+    );
+    return { ...output, value };
+  }
+  if (!isStorableOutput(output)) return output;
+  const where = savedValueOf(output);
+  if (where.kind === "inline") return output;
+  const read = await readStoredValue(ctx, component, where.ref);
+  const options = optionsWithoutRef(output.providerOptions);
+  switch (read.kind) {
+    case "found":
+      return withProviderOptions({ ...output, value: read.value }, options);
+    case "deleted":
+      return withProviderOptions(
+        { type: "error-text", value: STORED_VALUE_GONE },
+        options,
+      );
+  }
+}
+
+async function loadContentText(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  part: unknown,
+): Promise<unknown> {
+  if (!isRecord(part)) return part;
+  const where = savedValueOf(part);
+  if (where.kind === "inline") return part;
+  const read = await readStoredValue(ctx, component, where.ref);
+  const text = read.kind === "found" ? read.value : STORED_VALUE_GONE;
+  return withProviderOptions(
+    { ...part, text },
+    optionsWithoutRef(part.providerOptions),
+  );
+}
+
+type StoredRead = { kind: "found"; value: unknown } | { kind: "deleted" };
+
+/**
+ * Reads a stored value through its `files` row. A file deleted with its last
+ * message can't come back, so the caller gives the model STORED_VALUE_GONE;
+ * any other failure throws, and the generation fails for a retry.
+ */
+async function readStoredValue(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  ref: StoredRef,
+): Promise<StoredRead> {
+  const file = await ctx.runQuery(component.files.get, { fileId: ref.fileId });
+  if (file === null) return { kind: "deleted" };
+  const blob = await ctx.storage.get(file.storageId);
+  if (blob === null) return { kind: "deleted" };
+  const value = decodeStoredValue(await blob.text(), ref.encoding);
+  return { kind: "found", value };
+}
+
+function withProviderOptions(
+  item: Record<string, unknown>,
+  options: Record<string, Record<string, unknown>> | undefined,
+): Record<string, unknown> {
+  const { providerOptions: _, ...rest } = item;
+  if (options === undefined) return rest;
+  return { ...rest, providerOptions: options };
+}
+
+function isContentOutput(
+  output: unknown,
+): output is { type: "content"; value: unknown[] } {
+  return (
+    isRecord(output) && output.type === "content" && Array.isArray(output.value)
+  );
 }
 
 export function docsToModelMessages(messages: MessageDoc[]): ModelMessage[] {
@@ -347,15 +636,27 @@ async function serializeStepMessages<TOOLS extends ToolSet>(
     toolDetails,
   );
 
-  const messages: MessageWithMetadata[] = await Promise.all(
-    toSerialize.map(async (msg): Promise<MessageWithMetadata> => {
-      const { message, fileIds } = await serializeMessage(ctx, component, msg);
-      return parse(vMessageWithMetadata, {
+  // The step's text and sources are saved once, on its first tool row.
+  const rows = toSerialize.flatMap(
+    (message): { message: ModelMessage; fields: object }[] =>
+      message.role === "tool"
+        ? toolRows(message.content).map((content, i) => ({
+            message: { ...message, content },
+            fields: i === 0 ? { ...toolFields, text: step.text } : {},
+          }))
+        : [{ message, fields: { ...assistantFields, text: step.text } }],
+  );
+  // `saveStep` writes all of these rows in one mutation.
+  const stepBudget = { bytes: MAX_STEP_INLINE_BYTES };
+  const messages = await Promise.all(
+    rows.map(async ({ message, fields }) => {
+      const serialized = await serializeMessage(
+        ctx,
+        component,
         message,
-        ...(message.role === "tool" ? toolFields : assistantFields),
-        text: step.text,
-        fileIds,
-      });
+        inlineBudget(stepBudget),
+      );
+      return parse(vMessageWithMetadata, { ...serialized, ...fields });
     }),
   );
   return { messages };
@@ -599,12 +900,12 @@ export async function serializeContent(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   content: Content | Message["content"],
+  budget: InlineBudget = inlineBudget(),
 ): Promise<{ content: SerializedContent; fileIds?: string[] }> {
   if (typeof content === "string") {
     return { content };
   }
   const fileIds: string[] = [];
-  const budget = inlineBudget();
   const serialized = await Promise.all(
     content.map(async (part) => {
       const metadata: {
@@ -704,9 +1005,18 @@ export async function serializeContent(
             output,
             budget,
           );
-          fileIds.push(...materialized.fileRefs.map((ref) => ref.fileId));
+          const stored = await storeLargeToolOutput(
+            ctx,
+            component,
+            materialized.output,
+            budget,
+          );
+          fileIds.push(
+            ...materialized.fileRefs.map((ref) => ref.fileId),
+            ...storedRefsOf(stored).map((ref) => ref.fileId),
+          );
           return serializeToolResult(
-            { ...part, output: materialized.output } as ToolResultPart,
+            { ...part, output: stored } as ToolResultPart,
             metadata,
           );
         }

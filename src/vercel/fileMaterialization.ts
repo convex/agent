@@ -1,16 +1,36 @@
 import type { UIMessageChunk } from "ai";
 import { MAX_FILE_SIZE, storeFile } from "./client/files.js";
 import type { ActionCtx, AgentComponent, MutationCtx } from "./client/types.js";
+import { convexValueSize, MAX_INLINE_BYTES } from "../streaming/valueSize.js";
 
 export type MaterializedFileRef = { url: string; fileId: string };
 
-/** What a document still keeps inline of its files' data. */
-export type InlineBudget = { bytes: number };
 /**
- * A document's files keep at most this inline in all, so with the rest of it
- * the document stays well under Convex's 1 MiB.
+ * What a document still keeps inline of its files' data and its tool results'
+ * values, and what its step's one save still keeps inline across all of its
+ * documents.
  */
-export const inlineBudget = (): InlineBudget => ({ bytes: 512 * 1024 });
+export type InlineBudget = { bytes: number; step?: { bytes: number } };
+
+export const inlineBudget = (step?: { bytes: number }): InlineBudget => ({
+  bytes: MAX_INLINE_BYTES,
+  ...(step ? { step } : {}),
+});
+
+/**
+ * Whether a value of `size` bytes stays inline: it does when it fits what its
+ * document's budget and its step's budget have left, and it is then counted
+ * against both. It checks and counts in one synchronous step, so parts
+ * serialized concurrently each see what the others kept.
+ */
+export function keepInline(budget: InlineBudget, size: number): boolean {
+  if (size > budget.bytes || (budget.step && size > budget.step.bytes)) {
+    return false;
+  }
+  budget.bytes -= size;
+  if (budget.step) budget.step.bytes -= size;
+  return true;
+}
 
 /**
  * Replaces oversized inline files in persisted UI chunks with storage URLs.
@@ -72,6 +92,20 @@ export async function materializeCanonicalToolResultContentFiles(
   const fileRefs: MaterializedFileRef[] = [];
   const value = await Promise.all(
     output.value.map(async (part): Promise<unknown> => {
+      if (isDeprecatedInlineFile(part)) {
+        const file = await materializeInlineFile(
+          ctx,
+          component,
+          part.data,
+          part.mediaType,
+          budget,
+          typeof part.filename === "string" ? part.filename : undefined,
+        );
+        if (!file) return part;
+        fileRefs.push({ url: file.url, fileId: file.fileId });
+        const { type: _, data: __, ...rest } = part;
+        return { ...rest, type: "file", data: { type: "url", url: file.url } };
+      }
       if (!isCanonicalToolResultFile(part)) return part;
       const file = await materializeInlineFile(
         ctx,
@@ -125,9 +159,10 @@ export function bytesToStore(
   if (!("runAction" in ctx && "storage" in ctx)) return undefined;
   const bytes = decodeInlineFileData(data);
   if (!bytes) return undefined;
-  const size = typeof data === "string" ? data.length : bytes.byteLength;
-  if (bytes.byteLength <= MAX_FILE_SIZE && size <= budget.bytes) {
-    budget.bytes -= size;
+  if (
+    bytes.byteLength <= MAX_FILE_SIZE &&
+    keepInline(budget, convexValueSize(data))
+  ) {
     return undefined;
   }
   return bytes;
@@ -180,6 +215,25 @@ function isCanonicalToolResultFile(value: unknown): value is {
     ((value.data.type === "url" && typeof value.data.url === "string") ||
       value.data.type === "data" ||
       (value.data.type === "text" && typeof value.data.text === "string"))
+  );
+}
+
+/**
+ * A `media`, `file-data` or `image-data` part of a tool result's content: the
+ * AI SDK deprecates each for a `file` part, and still accepts them. Its base64
+ * `data` is stored as a `file` part's is, and the part saved as a `file` part
+ * with the stored file's URL.
+ */
+function isDeprecatedInlineFile(
+  value: unknown,
+): value is Record<string, unknown> & { data: string; mediaType: string } {
+  return (
+    isRecord(value) &&
+    (value.type === "media" ||
+      value.type === "file-data" ||
+      value.type === "image-data") &&
+    typeof value.data === "string" &&
+    typeof value.mediaType === "string"
   );
 }
 
