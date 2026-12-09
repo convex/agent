@@ -68,14 +68,18 @@ export function isStorableOutput(output: unknown): output is StorableOutput {
   }
 }
 
-/** The value a stored output of this type shows in place of its own. */
+/**
+ * The value a stored output of this type shows in place of its own. A UI
+ * tool part shows an error as its `errorText`, so a stored error of either
+ * type is empty text there, as its streamed chunk is.
+ */
 export function emptyValue(type: StoredValueType): "" | null {
   switch (type) {
     case "text":
     case "error-text":
+    case "error-json":
       return "";
     case "json":
-    case "error-json":
       return null;
   }
 }

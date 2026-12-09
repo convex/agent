@@ -637,12 +637,25 @@ describe("a stream of large tool results", () => {
     });
   });
 
-  test("keeps a result over a delta's size in file storage, and recovery saves the same output a step's own save does", async () => {
+  test("keeps a result over a delta's size in file storage, and recovery saves the same output a step's own save does, owning its file", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
       const threadId = await createThread(ctx, components.agent, {});
+      const { messages: pending } = await ctx.runMutation(
+        components.agent.messages.addMessages,
+        {
+          threadId,
+          messages: [
+            { message: { role: "user", content: "Go." } },
+            { message: { role: "assistant", content: [] }, status: "pending" },
+          ],
+        },
+      );
+      const reply = pending[1]!;
       const streamer = new DeltaStreamer(components.agent, ctx, options, {
         ...metadata,
+        order: reply.order,
+        stepOrder: reply.stepOrder,
         threadId,
         format: "UIMessageChunk",
       });
@@ -661,18 +674,21 @@ describe("a stream of large tool results", () => {
       await streamer.finish();
       const chunks = await deltasOf(ctx, threadId, streamer.streamId!);
       const chunk = chunks.find((p) => p.type === "tool-output-available")!;
-      const url = chunk.providerMetadata.convexAgent.storedValue as string;
-      const [stream] = (await ctx.runQuery(components.agent.streams.list, {
-        threadId,
-        statuses: ["finished"],
-      })) as StreamMessage[];
-      const recovered = projectPersistedUIMessageChunks(
-        stream,
-        chunks,
-        { status: "success" },
-        [{ url, fileId: "file" }],
+      const fileId = chunk.providerMetadata.convexAgent.storedFileId as string;
+      await ctx.runMutation(components.agent.messages.finalizeMessage, {
+        messageId: reply._id,
+        result: { status: "success" },
+      });
+      const { page } = await ctx.runQuery(
+        components.agent.messages.listMessagesByThreadId,
+        {
+          threadId,
+          order: "asc",
+          paginationOpts: { cursor: null, numItems: 10 },
+        },
       );
-      const tool = recovered.find((m) => m.message.role === "tool")!;
+      const tool = page.find((m) => m.message?.role === "tool")!;
+      const file = await ctx.runQuery(components.agent.files.get, { fileId });
       const direct = await storeLargeToolOutput(
         ctx,
         components.agent,
@@ -683,10 +699,12 @@ describe("a stream of large tool results", () => {
         streamed: chunk.output,
         saved: outputsOf([tool]),
         owns: tool.fileIds,
+        refcount: file?.refcount,
       }).toEqual({
         streamed: null,
         saved: [direct],
-        owns: ["file"],
+        owns: [fileId],
+        refcount: 1,
       });
       const [loaded] = await loadStoredToolOutputs(ctx, components.agent, [
         tool,
@@ -984,6 +1002,59 @@ describe("a stream of large tool results", () => {
     });
   });
 
+  test("shows a saved error result kept in file storage with an empty errorText, as its streamed chunk does", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const errors = [
+        { type: "error-text", value: big() },
+        { type: "error-json", value: { rows: big() } },
+      ];
+      const parts = await Promise.all(
+        errors.map(async (output, i) => {
+          const { message } = await serializeMessage(ctx, components.agent, {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: `c${i}`,
+                toolName: "t",
+                output,
+              },
+            ],
+          } as never);
+          const [ui] = toUIMessages([
+            {
+              _id: `m${i}`,
+              _creationTime: 0,
+              order: 0,
+              stepOrder: i,
+              status: "success",
+              threadId: "t",
+              tool: true,
+              message,
+            } as never,
+          ]);
+          const part = ui.parts.find((p) => "toolCallId" in p) as Record<
+            string,
+            any
+          >;
+          return {
+            state: part.state,
+            errorText: part.errorText,
+            stored: typeof part.resultProviderMetadata.convexAgent.storedValue,
+          };
+        }),
+      );
+      expect(parts).toEqual(
+        errors.map(() => ({
+          state: "output-error",
+          errorText: "",
+          stored: "string",
+        })),
+      );
+    });
+  });
+
   test("in the text stream format stores a tool-error part over a delta's size", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
@@ -1118,13 +1189,21 @@ test("a retry of a failed reply sends the model its saved step's stored tool res
   ];
   let calls = 0;
   let ran = 0;
-  // The characters of tool messages in the latest model call's prompt.
-  let seen = 0;
+  // The tool results in the latest model call's prompt.
+  let seen: unknown[] = [];
   const agent = new Agent(components.agent, {
     name: "a",
     languageModel: mockModel({
       doGenerate: async ({ prompt }) => {
-        seen = JSON.stringify(prompt.filter((m) => m.role === "tool")).length;
+        seen = prompt.flatMap((m) =>
+          m.role === "tool"
+            ? m.content.map((p) =>
+                p.type === "tool-result"
+                  ? { toolCallId: p.toolCallId, output: p.output }
+                  : p,
+              )
+            : [],
+        );
         const content = outputs[calls++];
         if (content instanceof Error) throw content;
         return {
@@ -1158,8 +1237,8 @@ test("a retry of a failed reply sends the model its saved step's stored tool res
       agent.generateText(ctx, { threadId }, { promptMessageId });
     await generate().catch(() => {});
     const result = await generate();
-    expect({ read: seen > 300_000, ran, text: result.text }).toEqual({
-      read: true,
+    expect({ seen, ran, text: result.text }).toEqual({
+      seen: [{ toolCallId: "c1", output: { type: "text", value: big() } }],
       ran: 1,
       text: "Done",
     });
