@@ -213,10 +213,13 @@ describe("a tool result too large for a document", () => {
     });
   });
 
-  test("with a field name Convex refuses is stored as plain JSON", async () => {
+  test("with a field name Convex refuses, and a bigint, loads back unchanged", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
-      const output = { type: "json", value: { $ref: "#/a", rows: big() } };
+      const output = {
+        type: "json",
+        value: { $ref: "#/a", count: 2n ** 60n, rows: big() },
+      };
       const stored = await storeLargeToolOutput(
         ctx,
         components.agent,

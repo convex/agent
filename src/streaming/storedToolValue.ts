@@ -4,7 +4,6 @@ import {
   v,
   type Infer,
   type JSONValue,
-  type Value,
 } from "convex/values";
 import { NAMESPACE } from "./toolJson.js";
 
@@ -36,14 +35,11 @@ export type SavedValue =
 
 /**
  * A string is stored as its text. Anything else is stored as Convex's JSON
- * encoding, which keeps bytes, int64s, NaN and the infinities, or as plain
- * JSON when Convex can't hold it, as with a field named "$ref".
+ * encoding, which keeps bytes, int64s, NaN and the infinities. `convexToJson`
+ * and `jsonToConvex` refuse a field Convex can't hold, such as one named
+ * "$ref", so they encode each value inside the object, not the whole of it.
  */
-export const vStoredEncoding = v.union(
-  v.literal("text"),
-  v.literal("convex"),
-  v.literal("json"),
-);
+export const vStoredEncoding = v.union(v.literal("text"), v.literal("convex"));
 export type StoredEncoding = Infer<typeof vStoredEncoding>;
 
 /** The output types whose `value` can be kept in file storage. */
@@ -91,13 +87,12 @@ export function encodeStoredValue(value: unknown): {
   if (typeof value === "string") {
     return { text: value, encoding: "text" };
   }
-  let json: JSONValue;
-  try {
-    json = convexToJson(value as Value);
-  } catch {
-    return { text: JSON.stringify(value) ?? "null", encoding: "json" };
-  }
-  return { text: JSON.stringify(json), encoding: "convex" };
+  const text = JSON.stringify(value, (_key, v: unknown) =>
+    typeof v === "bigint" || typeof v === "number" || v instanceof ArrayBuffer
+      ? convexToJson(v)
+      : v,
+  );
+  return { text: text ?? "null", encoding: "convex" };
 }
 
 export function decodeStoredValue(
@@ -108,9 +103,9 @@ export function decodeStoredValue(
     case "text":
       return text;
     case "convex":
-      return jsonToConvex(JSON.parse(text) as JSONValue);
-    case "json":
-      return JSON.parse(text) as unknown;
+      return JSON.parse(text, (_key, v: unknown) =>
+        isEncodedValue(v) ? jsonToConvex(v) : v,
+      ) as unknown;
   }
 }
 
@@ -243,7 +238,17 @@ function readRef(ours: Record<string, unknown> | undefined): SavedValue {
 }
 
 function isStoredEncoding(value: unknown): value is StoredEncoding {
-  return value === "text" || value === "convex" || value === "json";
+  return value === "text" || value === "convex";
+}
+
+function isEncodedValue(value: unknown): value is JSONValue {
+  if (!isRecord(value) || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  return (
+    keys.length === 1 &&
+    (keys[0] === "$integer" || keys[0] === "$bytes" || keys[0] === "$float") &&
+    typeof value[keys[0]] === "string"
+  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
