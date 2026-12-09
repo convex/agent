@@ -1,8 +1,4 @@
-import type {
-  JSONObject,
-  JSONValue,
-  LanguageModelV4Content,
-} from "@ai-sdk/provider";
+import type { JSONObject, LanguageModelV4Content } from "@ai-sdk/provider";
 import type {
   Context,
   Experimental_SandboxSession,
@@ -17,7 +13,7 @@ import type {
   ToolSet,
 } from "ai";
 import { jsonSchema, tool } from "ai";
-import { resolveToolApproval } from "ai/internal";
+import { createToolModelOutput, resolveToolApproval } from "ai/internal";
 import type {
   DefaultFunctionArgs,
   FunctionReference,
@@ -747,20 +743,17 @@ export function wrapTools(
               return execute.call(out, input, options);
             }
       ) as typeof execute;
-      // Without toModelOutput, the SDK's default turns the value execute
-      // returned for a replayed call back into the output it recorded.
+      // A saved output is given as it was saved: execute's return can't
+      // carry every output type, such as `content`, back through formatting.
       const toModelOutput = tool.toModelOutput;
-      if (toModelOutput) {
-        out.toModelOutput = (options: {
-          toolCallId: string;
-          input: unknown;
-          output: unknown;
-        }) => {
-          const replay = callReplay(generation, options.toolCallId);
-          if (replay.kind === "saved") return replay.output;
+      out.toModelOutput = (options: ModelOutputOptions) => {
+        const replay = callReplay(generation, options.toolCallId);
+        if (replay.kind === "saved") return replay.output;
+        if (toModelOutput !== undefined) {
           return toModelOutput.call(out, options as never);
-        };
-      }
+        }
+        return defaultModelOutput(options);
+      };
       output[name] = out;
     }
   }
@@ -776,10 +769,19 @@ function formatter(tools: ToolSet, name: string) {
   return tools[name].toModelOutput?.bind(tools[name]);
 }
 
-/** A result's model output when no tool formats it. */
-function unformatted(output: unknown): ToolResultOutput {
-  if (typeof output === "string") return { type: "text", value: output };
-  return { type: "json", value: (output ?? null) as JSONValue };
+type ModelOutputOptions = {
+  toolCallId: string;
+  input: unknown;
+  output: unknown;
+};
+
+/** The AI SDK's model output for a tool without toModelOutput. */
+function defaultModelOutput(options: ModelOutputOptions) {
+  return createToolModelOutput({
+    ...options,
+    tool: undefined,
+    errorMode: "none",
+  });
 }
 
 type ReplayPlan = {
@@ -869,7 +871,7 @@ export function standInTools(
         // A removed tool's formatting is gone and a cut-off step saved none.
         const format = formatter(tools, name);
         if (format !== undefined) return format(options as never);
-        return unformatted(options.output);
+        return defaultModelOutput(options);
       },
     });
   }

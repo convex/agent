@@ -637,3 +637,37 @@ test("a retry asks approval for its cut-off step's unrecorded call, and replays 
     [expect.objectContaining({ type: "tool-result", toolCallId: "order" })],
   ]);
 });
+
+test("a retry's tool without toModelOutput gives the model a saved content output as it was saved", async () => {
+  firstTools = {
+    lookup: createTool({
+      inputSchema: z.object({}),
+      execute: async () => {
+        lookups++;
+        return "found";
+      },
+      toModelOutput: (_ctx, { output }) => ({
+        type: "content",
+        value: [{ type: "text", text: `${output} it` }],
+      }),
+    }),
+  };
+  retryTools = { lookup };
+  steps = [
+    callLookup("first"),
+    new Error("socket hang up"),
+    [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "Done." },
+      { type: "text-end", id: "t" },
+      finish("stop"),
+    ],
+  ];
+  await answer("research");
+  expect(lookups).toBe(1);
+  expect(resultsOf(prompts[2]).first).toEqual({
+    type: "content",
+    value: [{ type: "text", text: "found it" }],
+  });
+});
