@@ -8,8 +8,10 @@ import {
   MAX_RECORD_INLINE_BYTES,
 } from "../streaming/valueSize.js";
 import type { FunctionHandle } from "convex/server";
+import { internal } from "./_generated/api.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
+  internalMutation,
   mutation,
   type MutationCtx,
   type QueryCtx,
@@ -78,6 +80,12 @@ const CRASHED = "Crashed";
 const MAX_RETRIES = 4;
 // The delay before each automatic run again: one run per delay.
 const RETRY_DELAYS_MS = [2_000, 10_000];
+// When `watchJob` checks a job after it was due to start: at 10, 30 and 60
+// seconds, then each minute while the job is queued or running. An action in
+// the Convex runtime may run 30 minutes, so the checks stop after an hour.
+const WATCH_DELAYS_MS = [10_000, 20_000, 30_000];
+const WATCH_EVERY_MS = 60_000;
+const MAX_WATCH_CHECKS = 60;
 
 type Args = ObjectType<typeof addMessagesArgs>;
 type Turn = Doc<"turns">;
@@ -215,7 +223,7 @@ export async function requestStepOf(
     : undefined;
 }
 
-function schedule(
+async function schedule(
   ctx: MutationCtx,
   turn: Pick<Turn, "threadId" | "action" | "promptMessageId" | "userId"> & {
     anchorMessageId?: Id<"messages">;
@@ -225,7 +233,7 @@ function schedule(
   delayMs = 0,
 ): Promise<Id<"_scheduled_functions">> {
   // The app's generateAction: it records its own return (returned).
-  return ctx.scheduler.runAfter(
+  const job = await ctx.scheduler.runAfter(
     delayMs,
     turn.action as FunctionHandle<"action">,
     {
@@ -235,6 +243,15 @@ function schedule(
       userId: turn.userId,
     },
   );
+  // A job that dies without throwing, as one out of memory does, never calls
+  // `returned`. `watchJob` reads the job's state, so its turn doesn't wait for
+  // the reply's stream to time out.
+  await ctx.scheduler.runAfter(
+    delayMs + WATCH_DELAYS_MS[0],
+    internal.generations.watchJob,
+    { turnId, job, check: 0 },
+  );
+  return job;
 }
 
 /**
@@ -395,6 +412,37 @@ export async function crashed(ctx: MutationCtx, turn: Turn) {
   await jobOver(ctx, turn, kind, job.state.error || CRASHED, false);
   return true;
 }
+
+/**
+ * Checks a turn's job while the turn is live and the job is the turn's
+ * current one. A job that failed without recording its return is handled as
+ * `crashed` handles it: the turn runs again or ends. A job still queued or
+ * running is checked again: after the next of WATCH_DELAYS_MS, then every
+ * WATCH_EVERY_MS.
+ */
+export const watchJob = internalMutation({
+  args: {
+    turnId: v.id("turns"),
+    job: v.id("_scheduled_functions"),
+    check: v.number(),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const turn = await ctx.db.get("turns", args.turnId);
+    if (turn?.status !== "live" || turn.job.id !== args.job) return null;
+    if (await crashed(ctx, turn)) return null;
+    const job = await ctx.db.system.get("_scheduled_functions", args.job);
+    const running =
+      job?.state.kind === "pending" || job?.state.kind === "inProgress";
+    if (!running || args.check >= MAX_WATCH_CHECKS) return null;
+    const delayMs = WATCH_DELAYS_MS[args.check + 1] ?? WATCH_EVERY_MS;
+    await ctx.scheduler.runAfter(delayMs, internal.generations.watchJob, {
+      ...args,
+      check: args.check + 1,
+    });
+    return null;
+  },
+});
 
 /**
  * Leaves a crash of the turn's job to retryGeneration: the job calls this as

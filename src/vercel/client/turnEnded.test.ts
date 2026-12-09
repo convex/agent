@@ -363,7 +363,7 @@ test("a job that died after its last save, before recording its return, ends its
   const restore = crashing();
   await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
   restore();
-  await s.drain();
+  // Not drained: `watchJob` would notice the dead job before the send does.
   const before = endings();
   steps.push(answer("Next."), answer("Hello."));
   const next = await s.send("Next?");
@@ -385,7 +385,7 @@ test("a job that died after a transient failure, before recording its return, ru
   const restore = crashing();
   await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
   restore();
-  await s.drain();
+  // Not drained: `watchJob` would notice the dead job before the send does.
   const before = endings();
   steps.push(answer("Next."), answer("Hello."));
   const next = await s.send("Next?");
@@ -403,14 +403,32 @@ test("a job that died after a transient failure, before recording its return, ru
   });
 });
 
+test("a job that died after a transient failure, before recording its return, runs again by itself when its job is checked", async () => {
+  const s = await sent();
+  steps.push(new Error("socket hang up"));
+  const restore = crashing();
+  await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
+  restore();
+  const before = endings();
+  steps.push(answer("Hello."));
+  // No send follows: `watchJob` reads the job's failed state 10 seconds
+  // after it was due, and the turn runs again.
+  await s.drain();
+  expect({ before, after: endings().map((e) => e.outcome) }).toEqual({
+    before: [],
+    after: ["answered"],
+  });
+});
+
 test("a continuation's job that crashed before its begin runs again at the thread's next send", async () => {
   const s = await sent();
   steps.push(refund);
   await s.drain();
   const restore = crashing({ generations: ["begin"] });
   await s.decide(true);
-  await s.drain();
+  await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
   restore();
+  // Not drained: `watchJob` would notice the dead job before the send does.
   const before = endings();
   steps.push(answer("Next."), answer("Refunded."));
   const next = await s.send("Next?");
