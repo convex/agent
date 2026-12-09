@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test } from "vitest";
 import { createThread } from "../../client/threads.js";
 import type { GenericSchema, SchemaDefinition } from "convex/server";
 import { streamText } from "ai";
+import { getConvexSize } from "convex/values";
 import { components, initConvexTest } from "./setup.test.js";
 import { mockModel } from "./mockModel.js";
 import {
@@ -1146,7 +1147,7 @@ describe("Compression", () => {
 });
 
 describe("stream deltas with large tool results", () => {
-  test("parts that together pass a document's size are saved as several deltas, in order", async () => {
+  test("ten 200 KB results in one write stream in order, each delta under a document's size", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
       const threadId = await createThread(ctx, components.agent, {});
@@ -1156,8 +1157,6 @@ describe("stream deltas with large tool results", () => {
         { ...defaultTestOptions },
         { ...testMetadata, threadId },
       );
-      // Ten results of 200,000 characters: 2 MB in one write, where
-      // `streams.addDelta` saves a delta as one document of at most 1 MiB.
       const outputs = Array.from({ length: 10 }, (_, i) => ({
         type: "tool-output-available" as const,
         toolCallId: `c${i}`,
@@ -1170,13 +1169,11 @@ describe("stream deltas with large tool results", () => {
         cursors: [{ cursor: 0, streamId: streamer.streamId! }],
       });
       const { parts } = collectContiguousStreamParts(deltas);
-      expect({
-        deltas: deltas.length > 1,
-        calls: parts.map((p: any) => p.toolCallId),
-      }).toEqual({
-        deltas: true,
-        calls: outputs.map((p) => p.toolCallId),
-      });
+      const largestDelta = Math.max(...deltas.map((d) => getConvexSize(d)));
+      expect(largestDelta).toBeLessThan(1024 * 1024);
+      expect(parts.map((p: any) => p.toolCallId)).toEqual(
+        outputs.map((p) => p.toolCallId),
+      );
     });
   });
 });

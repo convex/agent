@@ -1,260 +1,247 @@
-import { convexToJson, jsonToConvex, type Value } from "convex/values";
+import {
+  convexToJson,
+  jsonToConvex,
+  v,
+  type Infer,
+  type JSONValue,
+  type Value,
+} from "convex/values";
 import { NAMESPACE } from "./toolJson.js";
 
 type Options = Record<string, Record<string, unknown>>;
-type Output = Record<string, unknown> & { type: string };
 
 /**
- * A tool result too large for a document keeps its value in file storage.
- * Its saved output keeps its `type` with an empty `value`, and the file's URL
- * in `providerOptions.convexAgent.storedValue`. `storeLargeToolOutput` in
- * vercel/mapping.ts writes this form and `loadStoredToolOutputs` there reads
- * it back. A stream chunk for the same result carries an empty output and the
- * URL in its `providerMetadata`, as `storedChunkMetadata` writes it. An output
- * of type `content` has no options of its own, so each long text part in it
- * is stored the same way, with the reference in that part's providerOptions.
+ * A tool result too large for its document keeps its value in file storage.
+ * Its saved output keeps its `type` with an empty `value`, and the reference
+ * in `providerOptions.convexAgent`: the file's URL as `storedValue`, the
+ * `files` row that owns it as `storedFileId`, and how the file's text holds
+ * the value as `storedEncoding`. An output of type `content` has no options
+ * of its own, so each long text part in it holds its own reference. A stream
+ * chunk for a stored result carries an empty output, and the reference with
+ * the output's type, `storedType`, in its `providerMetadata`.
  *
- * The file holds the value's JSON text. A value with bytes, an int64, NaN or
- * an infinity has no plain JSON form, so `storedText` writes that one in
- * Convex's JSON encoding (`convexToJson`) and the reference says so with
- * `storedEncoding: "convex"`. A reference without it names a plain JSON file.
- *
- * The reference also names the `files` row that owns the file, as
- * `storedFileId`. A message saved again with the reference in it, such as one
- * an app copies to another thread, gets that row in its `fileIds` from
- * `storeLargeToolOutput`, so the file outlives the message it was first saved
- * in. A reference written before this has no `storedFileId`.
+ * A message saved again with a reference in it counts itself on the file's
+ * row, so the file outlives the message it was first saved in.
  */
+export type StoredRef = {
+  url: string;
+  fileId: string;
+  encoding: StoredEncoding;
+};
+
+/** Where a saved tool value is: in its document, or in file storage. */
+export type SavedValue =
+  | { kind: "inline" }
+  | { kind: "stored"; ref: StoredRef };
+
+/**
+ * A string is stored as its text. Anything else is stored as Convex's JSON
+ * encoding, which keeps bytes, int64s, NaN and the infinities, or as plain
+ * JSON when Convex can't hold it, as with a field named "$ref".
+ */
+export const vStoredEncoding = v.union(
+  v.literal("text"),
+  v.literal("convex"),
+  v.literal("json"),
+);
+export type StoredEncoding = Infer<typeof vStoredEncoding>;
+
+/** The output types whose `value` can be kept in file storage. */
 export type StoredValueType = "text" | "error-text" | "json" | "error-json";
 
-const STORED_TYPES: readonly string[] = [
-  "text",
-  "error-text",
-  "json",
-  "error-json",
-];
+export type StorableOutput = {
+  type: StoredValueType;
+  value: unknown;
+  providerOptions?: unknown;
+};
 
-export function isStorableOutput(
-  output: unknown,
-): output is Output & { type: StoredValueType } {
-  return (
-    typeof output === "object" &&
-    output !== null &&
-    STORED_TYPES.includes((output as Output).type)
-  );
+export function isStorableOutput(output: unknown): output is StorableOutput {
+  if (!isRecord(output)) return false;
+  switch (output.type) {
+    case "text":
+    case "error-text":
+    case "json":
+    case "error-json":
+      return true;
+    default:
+      return false;
+  }
 }
 
 /** The value a stored output of this type shows in place of its own. */
-export function emptyValue(type: StoredValueType) {
-  return type === "text" || type === "error-text" ? "" : null;
-}
-
-/**
- * JSON text for sizing or storing a tool value. A Convex value can hold a
- * bigint, which `JSON.stringify` throws on, so one is written as a number
- * when it is a safe integer and as its decimal text otherwise.
- */
-export function toolValueJson(value: unknown): string {
-  return (
-    JSON.stringify(value, (_key, item: unknown) =>
-      typeof item !== "bigint"
-        ? item
-        : item >= BigInt(Number.MIN_SAFE_INTEGER) &&
-            item <= BigInt(Number.MAX_SAFE_INTEGER)
-          ? Number(item)
-          : item.toString(),
-    ) ?? "null"
-  );
-}
-
-/** How a stored file's text encodes its value, when it isn't plain JSON. */
-export type StoredEncoding = "convex";
-
-/**
- * Whether a value holds something plain JSON text changes: an ArrayBuffer
- * becomes `{}`, NaN and the infinities become null, -0 becomes 0, and a
- * bigint has no JSON form at all.
- */
-function holdsConvexOnlyValue(value: unknown): boolean {
-  if (typeof value === "bigint" || value instanceof ArrayBuffer) return true;
-  if (typeof value === "number") {
-    return !Number.isFinite(value) || Object.is(value, -0);
+export function emptyValue(type: StoredValueType): "" | null {
+  switch (type) {
+    case "text":
+    case "error-text":
+      return "";
+    case "json":
+    case "error-json":
+      return null;
   }
-  if (typeof value !== "object" || value === null) return false;
-  const items = Array.isArray(value) ? value : Object.values(value);
-  return items.some(holdsConvexOnlyValue);
 }
 
-/**
- * The text of an output's value that goes to file storage, and its encoding
- * when that isn't plain JSON. `convexToJson` throws on a value Convex can't
- * hold, such as one with a field named "$ref". That value is written as
- * plain JSON, as `encodeToolJsonFields` in toolJson.ts saves it inline.
- */
-export function storedText(output: Output & { type: StoredValueType }): {
+export function encodeStoredValue(value: unknown): {
   text: string;
-  encoding?: StoredEncoding;
+  encoding: StoredEncoding;
 } {
-  if (output.type === "text" || output.type === "error-text") {
-    return { text: String(output.value) };
+  if (typeof value === "string") {
+    return { text: value, encoding: "text" };
   }
-  if (holdsConvexOnlyValue(output.value)) {
-    try {
-      return {
-        text: JSON.stringify(convexToJson(output.value as Value)),
-        encoding: "convex",
-      };
-    } catch {
-      // Falls through to plain JSON.
-    }
+  let json: JSONValue;
+  try {
+    json = convexToJson(value as Value);
+  } catch {
+    return { text: JSON.stringify(value) ?? "null", encoding: "json" };
   }
-  return { text: toolValueJson(output.value) };
+  return { text: JSON.stringify(json), encoding: "convex" };
 }
 
-/** The encoding of an output's stored value, if `storedText` gave it one. */
-export function storedEncoding(output: unknown): StoredEncoding | undefined {
-  const options = (output as { providerOptions?: Options } | null | undefined)
-    ?.providerOptions;
-  return options?.[NAMESPACE]?.storedEncoding === "convex"
-    ? "convex"
+export function decodeStoredValue(
+  text: string,
+  encoding: StoredEncoding,
+): unknown {
+  switch (encoding) {
+    case "text":
+      return text;
+    case "convex":
+      return jsonToConvex(JSON.parse(text) as JSONValue);
+    case "json":
+      return JSON.parse(text) as unknown;
+  }
+}
+
+/** Where the value of a saved output, or of a `content` output's part, is. */
+export function savedValueOf(item: unknown): SavedValue {
+  const ours = isRecord(item)
+    ? (item.providerOptions as Options | undefined)?.[NAMESPACE]
     : undefined;
+  return readRef(ours);
 }
 
-/** What a reference to a stored value holds. */
-export type StoredRef = {
-  url: string;
-  fileId?: string;
-  encoding?: StoredEncoding;
-};
-
-/** The file that owns an output's stored value, if its reference names it. */
-export function storedFileRef(
-  output: unknown,
-): { url: string; fileId: string } | undefined {
-  const options = (output as { providerOptions?: Options } | null | undefined)
-    ?.providerOptions;
-  const url = options?.[NAMESPACE]?.storedValue;
-  const fileId = options?.[NAMESPACE]?.storedFileId;
-  return typeof url === "string" && typeof fileId === "string"
-    ? { url, fileId }
-    : undefined;
+/** The references to stored values in a tool result's output. */
+export function storedRefsOf(output: unknown): StoredRef[] {
+  const items =
+    isRecord(output) && output.type === "content" && Array.isArray(output.value)
+      ? output.value
+      : [output];
+  const refs: StoredRef[] = [];
+  for (const item of items) {
+    const saved = savedValueOf(item);
+    if (saved.kind === "stored") refs.push(saved.ref);
+  }
+  return refs;
 }
 
-/** The URL of an output's stored value, if its value is in file storage. */
-export function storedValueUrl(output: unknown): string | undefined {
-  const options = (output as { providerOptions?: Options } | null | undefined)
-    ?.providerOptions;
-  const url = options?.[NAMESPACE]?.storedValue;
-  return typeof url === "string" ? url : undefined;
-}
-
-/** The output with an empty value and the URL of the file that holds it. */
-export function withStoredValue<T extends Output & { type: StoredValueType }>(
-  output: T,
-  { url, fileId, encoding }: StoredRef,
-): T {
-  const options = (output.providerOptions ?? {}) as Options;
+/** Provider options naming a stored value, kept beside the ones given. */
+export function optionsWithRef(options: unknown, ref: StoredRef): Options {
+  const given = options as Options | undefined;
   return {
-    ...output,
-    value: emptyValue(output.type),
-    providerOptions: {
-      ...options,
-      [NAMESPACE]: {
-        ...options[NAMESPACE],
-        storedValue: url,
-        ...(fileId ? { storedFileId: fileId } : {}),
-        ...(encoding ? { storedEncoding: encoding } : {}),
-      },
-    },
+    ...given,
+    [NAMESPACE]: { ...given?.[NAMESPACE], ...refFields(ref) },
   };
 }
 
-/** The output with the value read from its file, and no reference to it. */
-export function withLoadedValue<T extends Output>(output: T, text: string): T {
-  const { providerOptions, ...bare } = output;
-  const { [NAMESPACE]: ours = {}, ...rest } = (providerOptions ??
-    {}) as Options;
+/** Provider options without a stored value's reference. */
+export function optionsWithoutRef(options: unknown): Options | undefined {
+  const given = options as Options | undefined;
+  if (given === undefined) return undefined;
   const {
-    storedValue: _,
-    storedFileId: __,
-    storedEncoding: encoding,
-    ...kept
-  } = ours;
-  const options = {
-    ...rest,
-    ...(Object.keys(kept).length ? { [NAMESPACE]: kept } : {}),
-  };
-  const isText = output.type === "text" || output.type === "error-text";
-  return {
-    ...bare,
-    value: isText
-      ? text
-      : encoding === "convex"
-        ? jsonToConvex(JSON.parse(text))
-        : JSON.parse(text),
-    ...(Object.keys(options).length ? { providerOptions: options } : {}),
-  } as unknown as T;
+    storedValue: _url,
+    storedFileId: _fileId,
+    storedEncoding: _encoding,
+    storedType: _type,
+    ...ours
+  } = given[NAMESPACE] ?? {};
+  const { [NAMESPACE]: _ours, ...others } = given;
+  const kept: Options =
+    Object.keys(ours).length > 0 ? { ...others, [NAMESPACE]: ours } : others;
+  return Object.keys(kept).length > 0 ? kept : undefined;
 }
 
 /**
- * A stream chunk's provider metadata naming the file that holds its tool
- * result, with the output type the result is saved as. The chunk's own
- * `output` is the empty value, so a delta stays small.
+ * A stream chunk's provider metadata naming the stored value of its result,
+ * with the type its saved output has.
  */
-export function storedChunkMetadata(
-  metadata: Options | undefined,
+export function chunkMetadataWithRef(
+  metadata: unknown,
+  ref: StoredRef,
   type: StoredValueType,
-  { url, fileId, encoding }: StoredRef,
 ): Options {
+  const given = metadata as Options | undefined;
   return {
-    ...metadata,
+    ...given,
     [NAMESPACE]: {
-      ...metadata?.[NAMESPACE],
-      storedValue: url,
+      ...given?.[NAMESPACE],
+      ...refFields(ref),
       storedType: type,
-      ...(fileId ? { storedFileId: fileId } : {}),
-      ...(encoding ? { storedEncoding: encoding } : {}),
     },
   };
 }
 
 /**
- * Reads what `storedChunkMetadata` wrote: the saved output for the chunk's
- * result, and the chunk's metadata without the reference.
+ * For a stream chunk whose metadata `chunkMetadataWithRef` wrote, the output
+ * its result is saved as, and the metadata without the reference.
  */
-export function storedChunkOutput(metadata: Options | undefined):
+export function storedChunkOutput(metadata: unknown):
   | {
-      output: Output & { type: StoredValueType };
+      output: StorableOutput;
       metadata: Options | undefined;
     }
   | undefined {
-  const ours = metadata?.[NAMESPACE];
-  const url = ours?.storedValue;
-  const type = ours?.storedType;
-  if (typeof url !== "string" || !STORED_TYPES.includes(type as string)) {
-    return undefined;
-  }
-  const {
-    storedValue: _,
-    storedType: __,
-    storedFileId: fileId,
-    storedEncoding: encoding,
-    ...kept
-  } = ours!;
-  const { [NAMESPACE]: ___, ...rest } = metadata!;
-  const left = {
-    ...rest,
-    ...(Object.keys(kept).length ? { [NAMESPACE]: kept } : {}),
-  };
+  const ours = (metadata as Options | undefined)?.[NAMESPACE];
+  if (ours === undefined) return undefined;
+  const saved = readRef(ours);
+  if (saved.kind === "inline") return undefined;
+  const type = ours.storedType as StoredValueType;
   return {
-    output: withStoredValue(
-      { type: type as StoredValueType, value: null },
-      {
-        url,
-        ...(typeof fileId === "string" ? { fileId } : {}),
-        ...(encoding === "convex" ? { encoding } : {}),
-      },
-    ),
-    metadata: Object.keys(left).length ? left : undefined,
+    output: {
+      type,
+      value: emptyValue(type),
+      providerOptions: optionsWithRef(undefined, saved.ref),
+    },
+    metadata: optionsWithoutRef(metadata),
   };
+}
+
+/**
+ * A tool message's content as the rows a step saves. A message with several
+ * results saves each in a row of its own, after a row of its other parts, so
+ * a step's results together are not held to the 1 MiB of one row.
+ */
+export function toolRows<P extends { type: string }>(content: P[]): P[][] {
+  const results = content.filter((part) => part.type === "tool-result");
+  if (results.length <= 1) return [content];
+  const others = content.filter((part) => part.type !== "tool-result");
+  const resultRows = results.map((result) => [result]);
+  return others.length > 0 ? [others, ...resultRows] : resultRows;
+}
+
+function refFields(ref: StoredRef) {
+  return {
+    storedValue: ref.url,
+    storedFileId: ref.fileId,
+    storedEncoding: ref.encoding,
+  };
+}
+
+function readRef(ours: Record<string, unknown> | undefined): SavedValue {
+  const url = ours?.storedValue;
+  const fileId = ours?.storedFileId;
+  const encoding = ours?.storedEncoding;
+  if (
+    typeof url !== "string" ||
+    typeof fileId !== "string" ||
+    !isStoredEncoding(encoding)
+  ) {
+    return { kind: "inline" };
+  }
+  return { kind: "stored", ref: { url, fileId, encoding } };
+}
+
+function isStoredEncoding(value: unknown): value is StoredEncoding {
+  return value === "text" || value === "convex" || value === "json";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
 }

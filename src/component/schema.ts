@@ -13,6 +13,7 @@ import {
   vReasoningDetails,
 } from "../validators.js";
 import { typedV } from "convex-helpers/validators";
+import { vStoredEncoding } from "../streaming/storedToolValue.js";
 import vectorTables, { vVectorId } from "./vector/tables.js";
 
 // A turn generation's failure: a transient one runs the job again by itself, a
@@ -152,12 +153,10 @@ export const schema = defineSchema({
     format: v.optional(
       v.union(v.literal("UIMessageChunk"), v.literal("TextStreamPart")),
     ),
-    // Set by a client that saves each of a step's tool results as a row of
-    // its own, as `oneResultPerMessage` in vercel/mapping.ts does. A stream
-    // without it was started by an earlier client, whose step saves put a
-    // step's results in one row: `getStreamingMessagesWithMetadata` in
-    // streams.ts recovers that layout for it, since it skips the rows a step
-    // already saved by counting them.
+    // Set by a client whose step saves put each tool result in a row of its
+    // own. Recovery skips the rows a step already saved by counting them, so
+    // a stream without it, from an earlier client, recovers one tool row per
+    // step.
     toolResultRows: v.optional(v.literal("perResult")),
 
     threadId: v.id("threads"),
@@ -297,9 +296,10 @@ export const schema = defineSchema({
     turnId: v.id("turns"),
     step: v.number(),
     output: v.any(),
-    // Set when `insertRecord` in generations.ts kept the output in file
-    // storage: `output` is then null, and `recordedOutput` reads the file.
-    storageId: v.optional(v.id("_storage")),
+    // Set when the output is kept in file storage, and `output` is null.
+    storedOutput: v.optional(
+      v.object({ storageId: v.id("_storage"), encoding: vStoredEncoding }),
+    ),
     // The step's model content as far as the client had read it.
     content: v.optional(v.any()),
     // Its parts: a step's content only grows, so the step's record with the

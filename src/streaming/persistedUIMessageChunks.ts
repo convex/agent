@@ -686,11 +686,9 @@ function providerMetadata(value: unknown): ProviderMetadata | undefined {
 
 /**
  * A tool part's result metadata after a chunk that sets its result. A chunk
- * without metadata keeps the part's own, less any reference to a stored value
- * that `storedChunkMetadata` wrote for an earlier result: a preliminary result
- * in file storage followed by a small final one would otherwise recover as
- * the preliminary value, since `toolResult` in
- * materializePersistedUIMessageChunks.ts reads the reference before `output`.
+ * without metadata keeps the part's own, less any reference to an earlier
+ * result's stored value: a stored preliminary result followed by a small
+ * final one would otherwise recover as the preliminary value.
  */
 function resultMetadata(
   chunk: PersistedUIMessageChunkRecord,
@@ -700,7 +698,8 @@ function resultMetadata(
   if (own) return own;
   const earlier = part.resultProviderMetadata;
   const stored = storedChunkOutput(earlier);
-  return stored ? (stored.metadata as ProviderMetadata | undefined) : earlier;
+  if (stored === undefined) return earlier;
+  return stored.metadata as ProviderMetadata | undefined;
 }
 
 function isToolPart(part: PersistedUIMessagePart): part is PersistedToolPart {

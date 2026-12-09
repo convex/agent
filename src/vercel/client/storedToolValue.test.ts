@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { describe, expect, test } from "vitest";
 import { isStepCount } from "ai";
 import type { ModelMessage, StepResult, ToolSet } from "ai";
 import type { LanguageModelV4Content } from "@ai-sdk/provider";
@@ -8,10 +8,7 @@ import { mockModel } from "./mockModel.js";
 import { createThread } from "../../client/threads.js";
 import { projectPersistedUIMessageChunks } from "../../streaming/materializePersistedUIMessageChunks.js";
 import { collectContiguousStreamParts } from "../../streaming/persistedUIMessageChunks.js";
-import {
-  storedValueUrl,
-  toolValueJson,
-} from "../../streaming/storedToolValue.js";
+import { savedValueOf } from "../../streaming/storedToolValue.js";
 import { convexValueSize } from "../../streaming/valueSize.js";
 import type { MessageDoc, StreamMessage } from "../../validators.js";
 import {
@@ -22,6 +19,7 @@ import {
   storeLargeStreamOutputs,
   storeLargeToolOutput,
 } from "../mapping.js";
+import { inlineBudget } from "../fileMaterialization.js";
 import { toUIMessages } from "../UIMessages.js";
 import { fetchContextMessages } from "./search.js";
 import { saveMessages } from "./messages.js";
@@ -29,30 +27,9 @@ import { components, initConvexTest } from "./setup.test.js";
 import { DeltaStreamer } from "./streaming.js";
 import type { ActionCtx } from "./types.js";
 
-const big = (n = 300_000) => "x".repeat(n);
+const big = (n = 600_000) => "x".repeat(n);
 
-/**
- * Serves `fetch` of a stored file's URL from the test's own file storage.
- * convex-test's URLs name no real host, so the stub remembers the storage id
- * behind each URL that `storeFile` in files.ts asks `ctx.storage.getUrl` for.
- */
-function fetchFromStorage(ctx: ActionCtx) {
-  const ids = new Map<string, string>();
-  const getUrl = ctx.storage.getUrl.bind(ctx.storage);
-  ctx.storage.getUrl = (async (id: string) => {
-    const url = await getUrl(id as never);
-    if (url) ids.set(url, id);
-    return url;
-  }) as typeof ctx.storage.getUrl;
-  vi.stubGlobal("fetch", async (url: string) => {
-    const id = ids.get(url);
-    const blob = id ? await ctx.storage.get(id as never) : null;
-    return blob ? new Response(blob) : new Response(null, { status: 404 });
-  });
-}
-afterEach(() => {
-  vi.unstubAllGlobals();
-});
+const isStored = (item: unknown) => savedValueOf(item).kind === "stored";
 
 const doc = (message: MessageDoc["message"]) => ({ message }) as MessageDoc;
 const outputsOf = (docs: { message?: MessageDoc["message"] }[]) =>
@@ -68,7 +45,6 @@ describe("a tool result too large for a document", () => {
   test("of type content keeps each long text part in file storage, and loads it back", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
-      fetchFromStorage(ctx);
       const output = {
         type: "content",
         value: [
@@ -76,20 +52,23 @@ describe("a tool result too large for a document", () => {
           { type: "text", text: big(1_200_000) },
         ],
       };
-      const stored = await storeLargeToolOutput(ctx, components.agent, output);
-      const [short, long] = (stored.output as typeof output).value;
+      const stored = await storeLargeToolOutput(
+        ctx,
+        components.agent,
+        output,
+        inlineBudget(),
+      );
+      const [short, long] = (stored as typeof output).value;
       expect({
-        files: stored.fileRefs.length,
         short,
         longText: long.text,
-        longStored: storedValueUrl(long) === stored.fileRefs[0].url,
+        longStored: isStored(long),
       }).toEqual({
-        files: 1,
         short: { type: "text", text: "short" },
         longText: "",
         longStored: true,
       });
-      const [loaded] = await loadStoredToolOutputs([
+      const [loaded] = await loadStoredToolOutputs(ctx, components.agent, [
         doc({
           role: "tool",
           content: [
@@ -97,7 +76,7 @@ describe("a tool result too large for a document", () => {
               type: "tool-result",
               toolCallId: "c",
               toolName: "t",
-              output: stored.output as never,
+              output: stored as never,
             },
           ],
         }),
@@ -109,11 +88,15 @@ describe("a tool result too large for a document", () => {
   test("saved in an assistant message, as a provider-executed tool's is, loads back", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
-      fetchFromStorage(ctx);
       const output = { type: "json", value: { rows: big() } };
-      const stored = await storeLargeToolOutput(ctx, components.agent, output);
-      expect(storedValueUrl(stored.output)).toBeDefined();
-      const [loaded] = await loadStoredToolOutputs([
+      const stored = await storeLargeToolOutput(
+        ctx,
+        components.agent,
+        output,
+        inlineBudget(),
+      );
+      expect(isStored(stored)).toBe(true);
+      const [loaded] = await loadStoredToolOutputs(ctx, components.agent, [
         doc({
           role: "assistant",
           content: [
@@ -122,7 +105,7 @@ describe("a tool result too large for a document", () => {
               toolCallId: "w",
               toolName: "web_search",
               providerExecuted: true,
-              output: stored.output as never,
+              output: stored as never,
             },
           ],
         }),
@@ -134,7 +117,6 @@ describe("a tool result too large for a document", () => {
   test("holding bytes, an int64, NaN and an infinity loads back unchanged", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
-      fetchFromStorage(ctx);
       const output = {
         type: "json",
         value: {
@@ -145,9 +127,14 @@ describe("a tool result too large for a document", () => {
           limit: Infinity,
         },
       };
-      const stored = await storeLargeToolOutput(ctx, components.agent, output);
-      expect(storedValueUrl(stored.output)).toBeDefined();
-      const [loaded] = await loadStoredToolOutputs([
+      const stored = await storeLargeToolOutput(
+        ctx,
+        components.agent,
+        output,
+        inlineBudget(),
+      );
+      expect(isStored(stored)).toBe(true);
+      const [loaded] = await loadStoredToolOutputs(ctx, components.agent, [
         doc({
           role: "tool",
           content: [
@@ -155,7 +142,7 @@ describe("a tool result too large for a document", () => {
               type: "tool-result",
               toolCallId: "c",
               toolName: "t",
-              output: stored.output as never,
+              output: stored as never,
             },
           ],
         }),
@@ -166,7 +153,7 @@ describe("a tool result too large for a document", () => {
         rows: value.rows.length,
         bytes: [...new Uint8Array(value.bytes)],
       }).toEqual({
-        rows: 300_000,
+        rows: 600_000,
         bytes: [1, 2, 3],
         count: 2n ** 60n,
         ratio: NaN,
@@ -178,10 +165,14 @@ describe("a tool result too large for a document", () => {
   test("with a field name Convex refuses is stored as plain JSON", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
-      fetchFromStorage(ctx);
       const output = { type: "json", value: { $ref: "#/a", rows: big() } };
-      const stored = await storeLargeToolOutput(ctx, components.agent, output);
-      const [loaded] = await loadStoredToolOutputs([
+      const stored = await storeLargeToolOutput(
+        ctx,
+        components.agent,
+        output,
+        inlineBudget(),
+      );
+      const [loaded] = await loadStoredToolOutputs(ctx, components.agent, [
         doc({
           role: "tool",
           content: [
@@ -189,7 +180,7 @@ describe("a tool result too large for a document", () => {
               type: "tool-result",
               toolCallId: "c",
               toolName: "t",
-              output: stored.output as never,
+              output: stored as never,
             },
           ],
         }),
@@ -201,7 +192,6 @@ describe("a tool result too large for a document", () => {
   test("is read back by fetchContextMessages in an action", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
-      fetchFromStorage(ctx);
       const threadId = await createThread(ctx, components.agent, {});
       await saveMessages(ctx, components.agent, {
         threadId,
@@ -233,7 +223,7 @@ describe("a tool result too large for a document", () => {
       });
       expect(
         outputsOf(docs).map((o) => (o as { value: string }).value.length),
-      ).toEqual([300_000]);
+      ).toEqual([600_000]);
     });
   });
 });
@@ -294,19 +284,31 @@ describe("a message saved again with a stored tool result in it", () => {
   });
 
   test("whose file is gone gives the model an error result, and a failed read still throws", async () => {
-    const gone = toolMessage({
-      type: "json",
-      value: null,
-      providerOptions: { convexAgent: { storedValue: "https://files/gone" } },
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const { messages } = await saveMessages(ctx, components.agent, {
+        threadId,
+        messages: [toolMessage({ type: "json", value: { rows: big() } })],
+      });
+      const saved = messages[0];
+      const read = () => loadStoredToolOutputs(ctx, components.agent, [saved]);
+      const storageGet = ctx.storage.get.bind(ctx.storage);
+      ctx.storage.get = async () => {
+        throw new Error("A stored tool result could not be read");
+      };
+      await expect(read()).rejects.toThrow(
+        "A stored tool result could not be read",
+      );
+      ctx.storage.get = storageGet;
+      await ctx.runMutation(components.agent.files.deleteFiles, {
+        fileIds: saved.fileIds!,
+        force: true,
+      });
+      expect(outputsOf(await read())).toEqual([
+        { type: "error-text", value: STORED_VALUE_GONE },
+      ]);
     });
-    vi.stubGlobal("fetch", async () => new Response(null, { status: 404 }));
-    expect(outputsOf(await loadStoredToolOutputs([doc(gone)]))).toEqual([
-      { type: "error-text", value: STORED_VALUE_GONE },
-    ]);
-    vi.stubGlobal("fetch", async () => new Response(null, { status: 503 }));
-    await expect(loadStoredToolOutputs([doc(gone)])).rejects.toThrow(
-      "A stored tool result could not be read",
-    );
   });
 });
 
@@ -321,7 +323,7 @@ describe("a tool result's size", () => {
     await t.action(async (ctx) => {
       // 256,000 characters of JSON, and 1.15 MB in a document.
       const numbers = Array.from({ length: 16 }, () => Array(8_000).fill(0));
-      expect(toolValueJson(numbers).length).toBeLessThan(256 * 1024);
+      expect(JSON.stringify(numbers).length).toBeLessThan(256 * 1024);
       const stored = await Promise.all(
         [
           { type: "json", value: numbers },
@@ -330,9 +332,18 @@ describe("a tool result's size", () => {
             type: "content",
             value: [{ type: "text", text: "é".repeat(200_000) }],
           },
-        ].map((output) => storeLargeToolOutput(ctx, components.agent, output)),
+        ].map((output) =>
+          storeLargeToolOutput(ctx, components.agent, output, {
+            bytes: 256 * 1024,
+          }),
+        ),
       );
-      expect(stored.map((s) => s.fileRefs.length)).toEqual([1, 1, 1]);
+      const [json, text, content] = stored as { value: unknown }[];
+      expect([
+        isStored(json),
+        isStored(text),
+        isStored((content.value as unknown[])[0]),
+      ]).toEqual([true, true, true]);
     });
   });
 
@@ -371,7 +382,7 @@ describe("a tool result's size", () => {
       expect({
         inlineFiles: output.value.filter((p) => p.data?.type === "data").length,
         text: output.value.at(-1).text,
-        stored: storedValueUrl(output.value.at(-1)) !== undefined,
+        stored: isStored(output.value.at(-1)),
         files: fileIds?.length,
       }).toEqual({ inlineFiles: 6, text: "", stored: true, files: 1 });
     });
@@ -387,8 +398,13 @@ describe("a tool result's size", () => {
       } as unknown as ActionCtx;
       const output = { type: "text", value: big() };
       expect(
-        await storeLargeToolOutput(workflowCtx, components.agent, output),
-      ).toEqual({ output, fileRefs: [] });
+        await storeLargeToolOutput(
+          workflowCtx,
+          components.agent,
+          output,
+          inlineBudget(),
+        ),
+      ).toBe(output);
     });
   });
 });
@@ -411,9 +427,7 @@ describe("an assistant message with several provider-executed results", () => {
         } as never,
       );
       expect({
-        stored: outputsOf([{ message }]).map(
-          (output) => storedValueUrl(output) !== undefined,
-        ),
+        stored: outputsOf([{ message }]).map((output) => isStored(output)),
         files: fileIds?.length,
         fits: convexValueSize(message) < MEBIBYTE,
       }).toEqual({
@@ -489,7 +503,7 @@ describe("a step's tool message with several results", () => {
   test("keeps what one save mutation can write inline across the step's messages, and stores the rest", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
-      // Each of the 70 results is under MAX_INLINE_TOOL_OUTPUT and gets a
+      // Each of the 70 results fits its own row's budget and gets a
       // message of its own, so nothing but the step's budget keeps the one
       // `saveStep` call under the 16 MiB a mutation can write.
       const messages: ModelMessage[] = [
@@ -551,9 +565,6 @@ describe("a stream of large tool results", () => {
     ).parts as Record<string, any>[];
 
   test("sizes a result that holds a bigint", async () => {
-    expect(toolValueJson({ n: 5n, big: 2n ** 70n })).toBe(
-      '{"n":5,"big":"1180591620717411303424"}',
-    );
     const t = initConvexTest();
     await t.action(async (ctx) => {
       const threadId = await createThread(ctx, components.agent, {});
@@ -577,7 +588,6 @@ describe("a stream of large tool results", () => {
   test("keeps a result over a delta's size in file storage, and recovery saves the same output a step's own save does", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
-      fetchFromStorage(ctx);
       const threadId = await createThread(ctx, components.agent, {});
       const streamer = new DeltaStreamer(components.agent, ctx, options, {
         ...metadata,
@@ -611,20 +621,24 @@ describe("a stream of large tool results", () => {
         [{ url, fileId: "file" }],
       );
       const tool = recovered.find((m) => m.message.role === "tool")!;
-      const direct = await storeLargeToolOutput(ctx, components.agent, {
-        type: "json",
-        value: output,
-      });
+      const direct = await storeLargeToolOutput(
+        ctx,
+        components.agent,
+        { type: "json", value: output },
+        inlineBudget(),
+      );
       expect({
         streamed: chunk.output,
         saved: outputsOf([tool]),
         owns: tool.fileIds,
       }).toEqual({
         streamed: null,
-        saved: [direct.output],
+        saved: [direct],
         owns: ["file"],
       });
-      const [loaded] = await loadStoredToolOutputs([tool]);
+      const [loaded] = await loadStoredToolOutputs(ctx, components.agent, [
+        tool,
+      ]);
       expect(outputsOf([loaded])).toEqual([{ type: "json", value: output }]);
       // The UI shows the same for the streamed chunk and the saved message:
       // no value, and the file's URL in the part's metadata.
@@ -654,7 +668,7 @@ describe("a stream of large tool results", () => {
     });
   });
 
-  test("splits a delta by the bytes Convex counts for its parts", async () => {
+  test("keeps each delta under a document's size by the bytes Convex counts for its parts", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
       const threadId = await createThread(ctx, components.agent, {});
@@ -686,7 +700,7 @@ describe("a stream of large tool results", () => {
     });
   });
 
-  test("keeps the results of provider-executed tools in one step to what its assistant message holds", async () => {
+  test("keeps the results of provider-executed tools in one step to what the step's stream keeps inline", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
       const threadId = await createThread(ctx, components.agent, {});
@@ -726,62 +740,12 @@ describe("a stream of large tool results", () => {
       });
       expect({
         roles: recovered.map((m) => m.message.role),
-        stored: outputsOf(recovered).map(
-          (output) => storedValueUrl(output) !== undefined,
-        ),
+        stored: outputsOf(recovered).map((output) => isStored(output)),
         fits: convexValueSize(recovered[0].message) < MEBIBYTE,
       }).toEqual({
         roles: ["assistant"],
-        stored: [false, false, true, true, true],
+        stored: [true, true, true, true, true],
         fits: true,
-      });
-    });
-  });
-
-  test("runs a part a delta's size split left for the next delta through storage once", async () => {
-    const t = initConvexTest();
-    await t.action(async (ctx) => {
-      fetchFromStorage(ctx);
-      const threadId = await createThread(ctx, components.agent, {});
-      const streamer = new DeltaStreamer(components.agent, ctx, options, {
-        ...metadata,
-        threadId,
-        format: "UIMessageChunk",
-      });
-      const result = (toolCallId: string, size: number) => ({
-        type: "tool-output-available",
-        toolCallId,
-        output: big(size),
-        providerExecuted: true,
-      });
-      // "a" and "b" are each just under MAX_INLINE_TOOL_OUTPUT, counting a
-      // string's two extra bytes, so they stay inline and leave the step's
-      // assistant message one byte of its 512 KiB. "c" goes to file storage.
-      // The first delta has room for "a" only, so "b" and "c" wait for the
-      // second.
-      await streamer.addParts([
-        { type: "start" },
-        { type: "start-step" },
-        result("a", 262_142),
-        result("b", 262_141),
-        result("c", 300_000),
-      ] as never[]);
-      await streamer.finish();
-      const chunks = (await deltasOf(ctx, threadId, streamer.streamId!)).filter(
-        (chunk) => chunk.type === "tool-output-available",
-      ) as {
-        output: string;
-        providerMetadata?: { convexAgent: { storedValue: string } };
-      }[];
-      const stored = chunks[2].providerMetadata!.convexAgent.storedValue;
-      expect({
-        inline: chunks.map((chunk) => chunk.output.length),
-        stored: chunks.map((chunk) => chunk.providerMetadata !== undefined),
-        file: (await (await fetch(stored)).text()).length,
-      }).toEqual({
-        inline: [262_142, 262_141, 0],
-        stored: [false, false, true],
-        file: 300_000,
       });
     });
   });
@@ -876,7 +840,6 @@ describe("a stream of large tool results", () => {
   test("keeps a failed call's error text over a delta's size in file storage, and recovery saves it as a stored error", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
-      fetchFromStorage(ctx);
       const threadId = await createThread(ctx, components.agent, {});
       const streamer = new DeltaStreamer(components.agent, ctx, options, {
         ...metadata,
@@ -914,14 +877,16 @@ describe("a stream of large tool results", () => {
         streamed: chunk.errorText,
         type: chunk.providerMetadata?.convexAgent.storedType,
         saved: { type: saved.type, value: saved.value },
-        stored: storedValueUrl(saved) !== undefined,
+        stored: isStored(saved),
       }).toEqual({
         streamed: "",
         type: "error-text",
         saved: { type: "error-text", value: "" },
         stored: true,
       });
-      const [loaded] = await loadStoredToolOutputs([tool]);
+      const [loaded] = await loadStoredToolOutputs(ctx, components.agent, [
+        tool,
+      ]);
       expect(outputsOf([loaded])).toEqual([
         { type: "error-text", value: big(1_200_000) },
       ]);
@@ -1031,45 +996,6 @@ describe("a stream of large tool results", () => {
       }).toEqual({ output: "", type: "text", stored: "string" });
     });
   });
-
-  test("writes the parts a size split put back when an abort starts during that write", async () => {
-    const t = initConvexTest();
-    await t.action(async (ctx) => {
-      const threadId = await createThread(ctx, components.agent, {});
-      let release!: () => void;
-      const gate = new Promise<void>((resolve) => (release = resolve));
-      let materializing!: () => void;
-      const started = new Promise<void>((resolve) => (materializing = resolve));
-      const streamer = new DeltaStreamer<Record<string, unknown>>(
-        components.agent,
-        ctx,
-        {
-          ...options,
-          materialize: async (parts) => {
-            materializing();
-            await gate;
-            return { parts, fileRefs: [] };
-          },
-        },
-        { ...metadata, threadId, format: "UIMessageChunk" },
-      );
-      const outputs = ["a", "b", "c"].map((toolCallId) => ({
-        type: "tool-output-available",
-        toolCallId,
-        output: big(200_000),
-      }));
-      const adding = streamer.addParts(outputs);
-      await started;
-      const failing = streamer.fail("stopped");
-      release();
-      await Promise.all([adding, failing]);
-      expect(
-        (await deltasOf(ctx, threadId, streamer.streamId!)).map(
-          (p) => p.toolCallId,
-        ),
-      ).toEqual(["a", "b", "c"]);
-    });
-  });
 });
 
 test("storeLargeStreamOutputs leaves a small result and other parts as they are", async () => {
@@ -1079,7 +1005,12 @@ test("storeLargeStreamOutputs leaves a small result and other parts as they are"
       { type: "text-delta", id: "t", delta: "hi" },
       { type: "tool-output-available", toolCallId: "c", output: "ok" },
     ];
-    const stored = await storeLargeStreamOutputs(ctx, components.agent, parts);
+    const stored = await storeLargeStreamOutputs(
+      ctx,
+      components.agent,
+      parts,
+      inlineBudget(),
+    );
     expect(stored).toEqual({ parts, fileRefs: [] });
   });
 });
@@ -1127,7 +1058,6 @@ test("a retry of a failed reply sends the model its saved step's stored tool res
   });
   const t = initConvexTest();
   await t.action(async (ctx) => {
-    fetchFromStorage(ctx);
     const threadId = await createThread(ctx, components.agent, {});
     const { messageId: promptMessageId } = await agent.saveMessage(ctx, {
       threadId,

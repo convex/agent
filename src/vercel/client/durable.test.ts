@@ -3365,26 +3365,6 @@ test("a plain continuation's approved mutation tool runs as the signed-in caller
   expect(outputs).toEqual([{ type: "text", value: "alice" }]);
 });
 
-/**
- * Serves `fetch` from the test's file storage by a file's sha256, which is
- * how a stored tool result's URL names it: `loadStoredToolOutputs` in
- * mapping.ts downloads the value from that URL.
- */
-function servingStoredFiles(t: ReturnType<typeof createTest>) {
-  return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-    const url = String(input instanceof Request ? input.url : input);
-    const sha256 = decodeURIComponent(url.split("/api/storage/")[1] ?? "");
-    const bytes = await t.run(async (ctx) => {
-      const files = await ctx.db.system.query("_storage").collect();
-      const file = files.find((f) => f.sha256 === sha256);
-      return file && (await (await ctx.storage.get(file._id))?.arrayBuffer());
-    });
-    return bytes
-      ? new Response(new Uint8Array(bytes))
-      : new Response(null, { status: 404 });
-  });
-}
-
 /** A turn's generation with `bulky`, a mutation tool that returns 900 KB. */
 function bulkyRun(stopWhen?: (event: { steps: any[] }) => boolean) {
   const bulky = createTool({
@@ -3470,14 +3450,9 @@ test("a retry replays a saved step whose mutation tool results were moved to fil
     },
   );
   const s = await sent(custom);
-  const fetched = servingStoredFiles(s.t);
-  try {
-    await s.drain();
-    await s.retry();
-    await s.drain();
-  } finally {
-    fetched.mockRestore();
-  }
+  await s.drain();
+  await s.retry();
+  await s.drain();
   expect({
     lengths,
     orders: (await s.orders()).length,
@@ -3508,6 +3483,11 @@ test("a retry that can't read a saved step's stored tool result fails the genera
         }
         return runMutation(fn, a as never);
       }) as typeof ctx.runMutation;
+      // File storage answers the retry's read of the stored value with an
+      // error.
+      ctx.storage.get = async () => {
+        throw new Error("A stored tool result could not be read");
+      };
       await bulkyRun()(ctx, ids, scripted("unused")).catch((error: unknown) => {
         thrown = error;
       });
@@ -3515,16 +3495,8 @@ test("a retry that can't read a saved step's stored tool result fails the genera
   );
   const s = await sent(custom);
   await s.drain();
-  // File storage answers the retry's read of the stored value with an error.
-  const fetched = vi
-    .spyOn(globalThis, "fetch")
-    .mockImplementation(async () => new Response(null, { status: 503 }));
-  try {
-    await s.retry();
-    await s.drain();
-  } finally {
-    fetched.mockRestore();
-  }
+  await s.retry();
+  await s.drain();
   expect({ thrown: String(thrown), finalized }).toMatchObject({
     thrown: expect.stringContaining("A stored tool result could not be read"),
     finalized: [{ status: "failed" }],

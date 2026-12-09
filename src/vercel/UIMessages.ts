@@ -42,11 +42,9 @@ import type {
   vSource,
 } from "../validators.js";
 import {
+  chunkMetadataWithRef,
   isStorableOutput,
-  storedChunkMetadata,
-  storedEncoding,
-  storedFileRef,
-  storedValueUrl,
+  savedValueOf,
 } from "../streaming/storedToolValue.js";
 import { omit, pick } from "convex-helpers";
 import {
@@ -720,18 +718,14 @@ function createAssistantUIMessage<
               : String(output)
             : undefined;
           const call = findToolPart(allParts, contentPart);
-          // A value kept in file storage shows as empty, with its file's URL
-          // in the part's metadata: what the stream showed for it, as
-          // `storeLargeStreamOutputs` in mapping.ts wrote the chunk.
-          const storedUrl = storedValueUrl(typedPart.output);
+          // A value kept in file storage shows as empty, with its reference
+          // in the part's metadata, as its stream chunk showed it.
           const savedMetadata = metadataOf(contentPart).providerMetadata;
+          const savedOutput = typedPart.output;
+          const where = savedValueOf(savedOutput);
           const resultProviderMetadata =
-            storedUrl !== undefined && isStorableOutput(typedPart.output)
-              ? (storedChunkMetadata(savedMetadata, typedPart.output.type, {
-                  url: storedUrl,
-                  fileId: storedFileRef(typedPart.output)?.fileId,
-                  encoding: storedEncoding(typedPart.output),
-                }) as ProviderOptions)
+            where.kind === "stored" && isStorableOutput(savedOutput)
+              ? chunkMetadataWithRef(savedMetadata, where.ref, savedOutput.type)
               : savedMetadata;
           if (call) {
             if (resultProviderMetadata) {

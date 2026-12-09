@@ -485,14 +485,16 @@ describe("threads", () => {
         nextStep: 0,
         firstStep: 0,
       });
-      // The row `insertRecord` in generations.ts writes for an output over
-      // MAX_INLINE_OUTPUT.
+      // A record whose output is over MAX_RECORD_INLINE_BYTES.
       await ctx.db.insert("records", {
         key: `${turnId}:0:c0`,
         turnId,
         step: 0,
         output: null,
-        storageId: await ctx.storage.store(new Blob(['"stored"'])),
+        storedOutput: {
+          storageId: await ctx.storage.store(new Blob(["stored"])),
+          encoding: "text",
+        },
         contentParts: 0,
       });
     });

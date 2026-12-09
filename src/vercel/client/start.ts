@@ -553,9 +553,7 @@ export async function startTurnGeneration<
           turn: turnHandle,
           createStream: opts.createStream && {
             ...opts.createStream,
-            // `serializeStepMessages` in ../mapping.ts saves each tool result
-            // as a row of its own, which recovery in component/streams.ts
-            // has to match.
+            // This client saves each tool result as a row of its own.
             toolResultRows: "perResult" as const,
             agentName: opts.agentName,
             model: getModelName(model),
@@ -592,16 +590,13 @@ export async function startTurnGeneration<
     throw error;
   };
   if (resume) {
-    // The rows of each saved step, and of a finished reply a repeated call
-    // returns, with the tool results `storeLargeToolOutput` in mapping.ts
-    // moved to file storage read back into them: `replayPlan` in durable.ts
-    // gives each replayed call the value in its row. A file that can't be
-    // read fails the generation here, where it would otherwise stay open with
-    // no attempt running.
+    // A replayed call gives the value in its row. A file that can't be read
+    // fails the generation here, where it would otherwise stay open with no
+    // attempt running.
     resume.replay = await Promise.all(
       resume.replay.map(async ({ step, messages }) => ({
         step,
-        messages: await loadStoredToolOutputs(messages),
+        messages: await loadStoredToolOutputs(ctx, component, messages),
       })),
     ).catch(failGeneration);
   }

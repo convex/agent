@@ -47,8 +47,6 @@ export const MAX_MATERIALIZATION_BYTES = 8 * 1024 * 1024;
 export const MAX_MATERIALIZATION_ROWS = 16_000;
 export const MAX_MATERIALIZATION_STREAMS = 10;
 
-export { convexValueSize };
-
 // Convex logs a warning once a transaction passes 80% of a limit, so batches
 // stop there. That also leaves room for the work after them, and for a step
 // rolled back on its cap, since a limit trips on the read that crosses it.

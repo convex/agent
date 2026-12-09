@@ -1,5 +1,6 @@
-import { expect, test, vi } from "vitest";
+import { expect, test } from "vitest";
 import { defineSchema } from "convex/server";
+import { getConvexSize } from "convex/values";
 import { defineTestApp } from "convex-test";
 import { generateText, stepCountIs, streamText, tool } from "ai";
 import { z } from "zod/v4";
@@ -79,14 +80,22 @@ const agent = new Agent(components.agent, {
         yield* placeInSteps(input);
       },
     }),
-    // Its result is past MAX_INLINE_TOOL_OUTPUT, so its value is saved in file
+    // Its result is past MAX_INLINE_BYTES, so its value is saved in file
     // storage.
     placeBulky: tool({
       inputSchema: z.object({ item: z.string() }),
       needsApproval: true,
       execute: async ({ item }) => {
         placed.push(item);
-        return item.repeat(100_000);
+        return item.repeat(200_000);
+      },
+    }),
+    placeMedium: tool({
+      inputSchema: z.object({ item: z.string() }),
+      needsApproval: true,
+      execute: async ({ item }) => {
+        placed.push(item);
+        return item.repeat(50_000);
       },
     }),
     echo: tool({
@@ -278,6 +287,20 @@ const startedElsewhere = {
     "This approved call was started by an earlier generation that saved no result, so it was not run again. It may have taken effect.",
 };
 
+test("six approved 200 KB results answered in one decision keep its row under a document's 1 MiB", async () => {
+  const items = ["book", "lamp", "desk", "sofa", "vase", "door"];
+  const { continueAt, messageId, docs, results } = await approved(
+    items,
+    "placeMedium",
+  );
+  await continueAt(messageId);
+  expect(placed.sort()).toEqual([...items].sort());
+  expect(await results()).toHaveLength(6);
+  for (const doc of await docs()) {
+    expect(getConvexSize(doc)).toBeLessThan(1024 * 1024);
+  }
+});
+
 test("a generation that saves no messages at the approval leaves the call to the continuation", async () => {
   const { continueAt, messageId, results } = await approved();
   await continueAt(messageId, textModel("Orders."), "none");
@@ -300,6 +323,8 @@ test("a continuation that can't read the stored result another one saved fails, 
     ["book"],
     "placeBulky",
   );
+  let readsFail = false;
+  let reads = 0;
   // A continuation held at its claim until it is let go. Both start before
   // either runs the call, so neither's context has its result.
   const held = (model: ReturnType<typeof mockModel>) => {
@@ -316,8 +341,16 @@ test("a continuation that can't read the stored result another one saved fails, 
           }
           return ctx.runMutation(ref, args as never);
         }) as typeof ctx.runMutation;
+        const storage = {
+          ...ctx.storage,
+          get: async (storageId: string) => {
+            if (!readsFail) return ctx.storage.get(storageId);
+            reads++;
+            throw new Error("A stored tool result could not be read");
+          },
+        };
         await agent.generateText(
-          { ...ctx, runMutation },
+          { ...ctx, runMutation, storage },
           { threadId },
           { promptMessageId: messageId, model },
         );
@@ -330,24 +363,14 @@ test("a continuation that can't read the stored result another one saved fails, 
   const model = textModel("Done.");
   const reuser = held(model);
   await reuser.atClaim;
-  // The runner's 400 KB result goes to file storage, so the reuser's claim
+  // The runner's 800 KB result goes to file storage, so the reuser's claim
   // returns a reference to read. That read fails, as a transient storage
   // error would.
   runner.go();
   await runner.done;
-  let reads = 0;
-  vi.stubGlobal("fetch", async () => {
-    reads++;
-    return new Response(null, { status: 503 });
-  });
+  readsFail = true;
   reuser.go();
-  try {
-    expect(await reuser.done).toContain(
-      "A stored tool result could not be read",
-    );
-  } finally {
-    vi.unstubAllGlobals();
-  }
+  expect(await reuser.done).toContain("A stored tool result could not be read");
   expect({ placed, reads, given: givenResults(model) }).toEqual({
     placed: ["book"],
     reads: 1,
