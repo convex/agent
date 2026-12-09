@@ -1647,6 +1647,43 @@ describe("plain streams with their pending message", () => {
       ],
     ]);
   });
+  test("a stopped reply's writer saving fewer messages than its stop filled leaves only what it saved", async () => {
+    vi.useFakeTimers();
+    const t = initConvexTest();
+    const { threadId, prompt, reply, streamId } = await streamedReply(t, [
+      ...cutStep,
+      { type: "text-end", id: "t" },
+      {
+        type: "tool-input-available",
+        toolCallId: "a",
+        toolName: "lookup",
+        input: {},
+      },
+      { type: "tool-output-available", toolCallId: "a", output: "Found." },
+    ]);
+    await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const rows = async () =>
+      (
+        await t.query(api.messages.listMessagesByThreadId, {
+          threadId,
+          order: "asc",
+        })
+      ).page
+        .slice(1)
+        .map((m) => [m.message?.role, m.status, m.text]);
+    expect(await rows()).toEqual([
+      ["assistant", "failed", "Theirs."],
+      ["tool", "failed", undefined],
+    ]);
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      promptMessageId: prompt._id as Id<"messages">,
+      pendingMessageId: reply._id as Id<"messages">,
+      messages: [{ message: { role: "assistant", content: "Theirs, saved." } }],
+    });
+    expect(await rows()).toEqual([["assistant", "failed", "Theirs, saved."]]);
+  });
   test("a stopped reply's row an app edited after the fill keeps the edit when its writer saves the step late", async () => {
     vi.useFakeTimers();
     const t = initConvexTest();
