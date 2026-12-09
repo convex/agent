@@ -4,6 +4,8 @@ type MessagePartLike = {
   type: string;
   text?: string;
   providerExecuted?: boolean;
+  toolCallId?: string;
+  approvalId?: string;
 };
 
 type MessageLike =
@@ -40,6 +42,39 @@ function asksTheApp(part: MessagePartLike): boolean {
     part.type === "tool-call" && part.providerExecuted !== true;
   const approvalRequest = part.type === "tool-approval-request";
   return appToolCall || approvalRequest;
+}
+
+/**
+ * Whether a step's messages leave a call or an approval request the app has to
+ * answer: an app tool call with no result among them, or an approval request
+ * with no response among them.
+ */
+export function waitsOnApp(messages: readonly MessageLike[]): boolean {
+  const parts = messages.flatMap((message) =>
+    typeof message.content === "string" ? [] : message.content,
+  );
+  const resultCallIds = new Set(
+    parts
+      .filter((part) => part.type === "tool-result")
+      .map((part) => part.toolCallId),
+  );
+  const responseApprovalIds = new Set(
+    parts
+      .filter((part) => part.type === "tool-approval-response")
+      .map((part) => part.approvalId),
+  );
+  const unansweredCall = parts.some(
+    (part) =>
+      part.type === "tool-call" &&
+      part.providerExecuted !== true &&
+      !resultCallIds.has(part.toolCallId),
+  );
+  const unansweredRequest = parts.some(
+    (part) =>
+      part.type === "tool-approval-request" &&
+      !responseApprovalIds.has(part.approvalId),
+  );
+  return unansweredCall || unansweredRequest;
 }
 
 export function extractText(message: MessageLike) {

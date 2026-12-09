@@ -492,22 +492,30 @@ const searched: LanguageModelV4Content[] = [
   ...text("Not JSON"),
 ];
 
+// An executed call's step is the last when the call may take one step.
+const rejected = {
+  text: { first: text("Not JSON"), steps: 3 },
+  "a provider-executed call": { first: searched, steps: 3 },
+  "an executed call as its last step": { first: call("lookup"), steps: 1 },
+};
+
 test.each([
   ["generateText", "text"],
   ["streamText", "text"],
   ["generateText", "a provider-executed call"],
   ["streamText", "a provider-executed call"],
+  ["generateText", "an executed call as its last step"],
+  ["streamText", "an executed call as its last step"],
 ] as const)(
   "%s: a reply with %s the AI SDK rejects as output isn't returned again",
   async (method, reply) => {
-    const s = await setup(
-      reply === "text" ? text("Not JSON") : searched,
-      text('{"n":1}'),
-    );
+    const { first, steps } = rejected[reply];
+    const s = await setup(first, text('{"n":1}'));
     const object = () =>
       s.run(async (ctx) => {
         const args = {
           ...s.at,
+          stopWhen: isStepCount(steps),
           output: Output.object({ schema: z.object({ n: z.number() }) }),
         };
         if (method === "generateText") {
@@ -524,6 +532,8 @@ test.each([
         return await result.output;
       });
     await expect(object()).rejects.toThrow("No object generated");
+    const replyStatuses = (await s.rows()).slice(1).map((row) => row[1]);
+    expect(new Set(replyStatuses)).toEqual(new Set(["failed"]));
     expect({ output: await object(), model: s.counts.model }).toEqual({
       output: { n: 1 },
       model: 2,
