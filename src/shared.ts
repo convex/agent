@@ -46,50 +46,56 @@ function asksTheApp(part: MessagePartLike): boolean {
 
 /**
  * Whether a step's messages leave a call or an approval request the app has to
- * answer: an app tool call or an approval request with no answer among them.
+ * answer: a call they ask that they don't answer.
  */
 export function waitsOnApp(messages: readonly MessageLike[]): boolean {
-  const parts = messages.flatMap((message) =>
-    typeof message.content === "string" ? [] : message.content,
+  const answered = callsAnswered(messages);
+  return [...callsAsked(messages)].some((id) => !answered.has(id));
+}
+
+/** The calls these messages ask the app to run or decide on. */
+export function callsAsked(
+  messages: readonly (MessageLike | undefined)[],
+): Set<string | undefined> {
+  return new Set(
+    partsOf(messages)
+      .filter(asksTheApp)
+      .map((part) => part.toolCallId),
   );
-  const respondedApprovalIds = new Set(
+}
+
+/**
+ * The calls these messages answer: a tool result answers its call, and an
+ * approval response the call its request names. The AI SDK saves the result
+ * of an approved or denied call on the next generation.
+ */
+export function callsAnswered(
+  messages: readonly (MessageLike | undefined)[],
+): Set<string | undefined> {
+  const parts = partsOf(messages);
+  const responded = new Set(
     parts
       .filter((part) => part.type === "tool-approval-response")
       .map((part) => part.approvalId),
   );
-  const answeredCallIds = new Set(
-    parts.flatMap((part) => callsAnswered(part, respondedApprovalIds)),
+  return new Set(
+    parts.flatMap((part) => {
+      if (part.type === "tool-result") return [part.toolCallId];
+      if (
+        part.type === "tool-approval-request" &&
+        responded.has(part.approvalId)
+      ) {
+        return [part.toolCallId];
+      }
+      return [];
+    }),
   );
-  return parts.some((part): boolean => {
-    if (part.type === "tool-call") {
-      return (
-        part.providerExecuted !== true && !answeredCallIds.has(part.toolCallId)
-      );
-    }
-    if (part.type === "tool-approval-request") {
-      return !respondedApprovalIds.has(part.approvalId);
-    }
-    return false;
-  });
 }
 
-/**
- * The call a part answers: a tool result answers its call, and an approval
- * request with a response answers the call it names. The AI SDK saves the
- * result of an approved or denied call on the next generation.
- */
-function callsAnswered(
-  part: MessagePartLike,
-  respondedApprovalIds: ReadonlySet<string | undefined>,
-): (string | undefined)[] {
-  if (part.type === "tool-result") return [part.toolCallId];
-  if (
-    part.type === "tool-approval-request" &&
-    respondedApprovalIds.has(part.approvalId)
-  ) {
-    return [part.toolCallId];
-  }
-  return [];
+function partsOf(messages: readonly (MessageLike | undefined)[]) {
+  return messages.flatMap((message) =>
+    Array.isArray(message?.content) ? message.content : [],
+  );
 }
 
 export function extractText(message: MessageLike) {

@@ -707,6 +707,32 @@ test("a retry of a reply waiting on a call gets it back when another reply's cal
   expect(s.counts).toMatchObject({ model: 3, lookup: 1 });
 });
 
+test("a retry of a reply waiting on a call gets it back after the app saves a call that reuses the call's id", async () => {
+  const s = await setup(call("ask"), text("Again"));
+  await s.generate();
+  await s.t.mutation((ctx) =>
+    s.agent.saveMessage(ctx, {
+      threadId: s.threadId,
+      ...s.at,
+      message: {
+        role: "assistant",
+        content: [
+          { type: "tool-call", toolCallId: "ask1", toolName: "ask", input: {} },
+        ],
+      },
+    }),
+  );
+  const retried = await s.run(async (ctx) =>
+    (
+      await s.agent.generateText(ctx, { threadId: s.threadId }, s.at)
+    ).toolCalls.map((part) => part.toolName),
+  );
+  expect({ retried, model: s.counts.model }).toEqual({
+    retried: ["ask"],
+    model: 1,
+  });
+});
+
 test.each(["no parent", "the prompt as parent"])(
   "a tool result saved by hand with %s continues the reply",
   async (parent) => {

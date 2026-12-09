@@ -10,6 +10,8 @@ import { ConvexError, type Infer, type ObjectType } from "convex/values";
 import {
   DEFAULT_MESSAGE_RANGE,
   DEFAULT_RECENT_MESSAGES,
+  callsAnswered,
+  callsAsked,
   extractText,
   finishesAnswer,
   isTool,
@@ -256,16 +258,6 @@ function answering(
     answer.push(row);
   }
   return answer;
-}
-
-/** The tool calls a row makes, or has the results of. */
-function toolCallIds({ message }: Doc<"messages">) {
-  if (!message || typeof message.content === "string") return [];
-  return message.content.flatMap((part) =>
-    part.type === "tool-call" || part.type === "tool-result"
-      ? [part.toolCallId]
-      : [],
-  );
 }
 
 export async function deleteMessage(
@@ -672,11 +664,12 @@ async function finishedReply(
   // A tool result the app saved with saveMessage has another parent, or none.
   // Another reply's or turn's call may reuse a call's id: its result answers
   // only its own call.
-  const calls = new Set(toolCallIds(reply));
+  const asked = callsAsked([reply.message]);
   for await (const row of after(true, reply.stepOrder)) {
     const continuesReply = row.parentMessageId === reply._id;
+    const answered = callsAnswered([reply.message, row.message]);
     const answersACall =
-      writerOf(row) === "app" && toolCallIds(row).some((id) => calls.has(id));
+      writerOf(row) === "app" && [...asked].some((id) => answered.has(id));
     if (continuesReply || answersACall) return null;
   }
   return reply;
