@@ -671,3 +671,35 @@ test("a retry's tool without toModelOutput gives the model a saved content outpu
     value: [{ type: "text", text: "found it" }],
   });
 });
+
+test("a retry's client tool waits for its cut-off step's unrecorded call, and doesn't stand in for it", async () => {
+  firstTools = { place };
+  retryTools = { place: tool({ inputSchema: z.object({ item: z.string() }) }) };
+  cutAfterPlace = true;
+  // "nothing" is out of stock: its mutation commits no record.
+  const call = (toolCallId: string, item: string) =>
+    ({
+      type: "tool-call",
+      toolCallId,
+      toolName: "place",
+      input: JSON.stringify({ item }),
+    }) as const;
+  steps = [
+    [
+      { type: "stream-start", warnings: [] },
+      call("order", "tea"),
+      call("missing", "nothing"),
+      finish("tool-calls"),
+    ],
+  ];
+  const reply = await answer("research");
+  expect(orders).toHaveLength(1);
+  expect(reply?.status).toBe("success");
+  expect(messages.map((m) => m.message?.content)).toEqual([
+    "Hi",
+    [
+      expect.objectContaining({ type: "tool-call", toolCallId: "order" }),
+      expect.objectContaining({ type: "tool-call", toolCallId: "missing" }),
+    ],
+  ]);
+});

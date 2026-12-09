@@ -819,10 +819,12 @@ export async function recordedOutputs(
 /**
  * Stand-ins for the tools of an earlier attempt's calls that ran but that this
  * call's tools can't replay: ones it lacks, or that lost their execute. A
- * stand-in gives a call what it gave the model and refuses any other. The AI
- * SDK takes a tool by name, not by call, so `byStep[at]` names the stand-ins
- * step `at` uses: in any other step, a call to a tool without an execute
- * waits for the client's output.
+ * stand-in gives a call what it gave the model and refuses any other.
+ * `byStep[at]` names the stand-ins step `at` uses. The AI SDK decides by tool,
+ * not by call, whether a call runs or waits for the client's output, and a
+ * stand-in runs every call of its name. So a kept tool without an execute is
+ * stood in for only in a step where each of its calls has a result: any other
+ * step's calls to it wait for the client, as a live step's do.
  */
 export function standInTools(
   generation: GenerationState,
@@ -833,19 +835,23 @@ export function standInTools(
   const byStep = plan.steps.map(() => new Set<string>());
   for (const [at, { content }] of plan.steps.entries()) {
     const saved: SavedStep | undefined = plan.saved[at];
-    for (const call of callsIn(content)) {
-      const current = Object.hasOwn(tools, call.toolName)
-        ? tools[call.toolName]
-        : undefined;
-      // Its own tool's execute replays it.
-      if (current?.execute !== undefined) continue;
-      const hasResult =
-        saved !== undefined
-          ? saved.outputs.has(call.toolCallId)
-          : recorded.has(call.toolCallId);
-      // A kept tool without an execute leaves a call without a result
-      // waiting for the client's output.
-      if (current === undefined || hasResult) byStep[at].add(call.toolName);
+    const hasResult = (toolCallId: string) =>
+      saved !== undefined
+        ? saved.outputs.has(toolCallId)
+        : recorded.has(toolCallId);
+    const calls = callsIn(content);
+    for (const name of new Set(calls.map((call) => call.toolName))) {
+      const current = Object.hasOwn(tools, name) ? tools[name] : undefined;
+      if (current === undefined) {
+        byStep[at].add(name);
+        continue;
+      }
+      // Its own execute replays each call.
+      if (current.execute !== undefined) continue;
+      const callsOfName = calls.filter((call) => call.toolName === name);
+      if (callsOfName.every((call) => hasResult(call.toolCallId))) {
+        byStep[at].add(name);
+      }
     }
   }
   const names = new Set(byStep.flatMap((step) => [...step]));
