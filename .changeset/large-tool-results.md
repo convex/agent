@@ -2,9 +2,16 @@
 "@convex-dev/agent": patch
 ---
 
-A step's tool results are saved as one tool message each, and a result over 256
-KiB is kept in file storage, so a step whose tool results total more than 1 MiB
-saves, streams and retries. A mutation tool's recorded result over 32 KiB is
-kept in file storage too. A step keeps at most 4 MiB of tool results inline
-across its messages, and the model reads an error result for a stored value
-whose file was deleted. Requires `convex` 1.48 or newer.
+A step's tool results are saved as one tool message each, so a step whose tool
+results total more than 1 MiB saves, streams and retries. A message keeps at
+most 512 KiB of files and tool result values inline, and a step's messages at
+most 4 MiB; a result past that is kept in file storage, as are results past 128
+KiB per step in stream deltas, and a mutation tool's recorded result over 32
+KiB. Approved calls answered in one decision share one message's budget.
+
+A tool result kept in file storage reaches UIMessages with an empty `output` (or
+`errorText`) and its URL in `resultProviderMetadata.convexAgent.storedValue`.
+Before, a result up to 1 MiB stayed inline in `output`. The model reads the
+whole value, and an error result for a stored value whose file was deleted.
+
+Requires `convex` 1.48 or newer.
