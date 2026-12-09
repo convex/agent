@@ -1219,7 +1219,9 @@ export async function addMessagesHandler(
       });
       await releaseStreamFileOwnershipByIds(ctx, [finishing._id]);
     }
-    await ctx.db.patch("streamingMessages", finishing._id, { saved: true });
+    await ctx.db.patch("streamingMessages", finishing._id, {
+      saved: { status: failed ? "failed" : "success" },
+    });
   }
   await reportSavedMessages(ctx, onSaveMessages, saved);
   return {

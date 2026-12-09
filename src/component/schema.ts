@@ -177,9 +177,12 @@ export const schema = defineSchema({
     stepOrder: v.number(),
     /**
      * Set by the save that ended the stream: the messages it wrote and those
-     * its generation's earlier steps wrote hold what the stream carried.
+     * its generation's earlier steps wrote hold what the stream carried, and
+     * the reply it wrote has this status.
      */
-    saved: v.optional(v.literal(true)),
+    saved: v.optional(
+      v.object({ status: v.union(v.literal("success"), v.literal("failed")) }),
+    ),
     state: v.union(
       v.object({
         kind: v.literal("streaming"),

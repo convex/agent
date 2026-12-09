@@ -4,6 +4,7 @@ import type { StreamQuery, StreamQueryArgs } from "./types.js";
 import type { SyncStreamsReturnValue } from "../client/types.js";
 import type { FunctionArgs } from "convex/server";
 import type {
+  MessageStatus,
   StreamArgs,
   StreamDelta,
   StreamMessage,
@@ -21,6 +22,8 @@ export function useDeltaStreams<
   options?: {
     startOrder?: number;
     skipStreamIds?: string[];
+    /** The statuses of the messages the query lists. All by default. */
+    statuses?: MessageStatus[];
   },
 ): { streamMessage: StreamMessage; deltas: StreamDelta[] }[] | undefined {
   type DeltaStreams =
@@ -78,10 +81,14 @@ export function useDeltaStreams<
       : !streamList
         ? deltaStreams?.map(({ streamMessage }) => streamMessage)
         : sorted(
-            // A saved stream shows as the messages its save wrote.
+            // A saved stream shows as the messages its save wrote, when the
+            // query lists them.
             streamList.streams.messages.filter(
               ({ streamId, order, saved }) =>
-                !saved &&
+                !(
+                  saved &&
+                  (options?.statuses?.includes(saved.status) ?? true)
+                ) &&
                 !options?.skipStreamIds?.includes(streamId) &&
                 (!options?.startOrder || order >= options.startOrder),
             ),

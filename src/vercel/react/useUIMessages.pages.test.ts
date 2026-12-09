@@ -8,6 +8,7 @@ import { syncStreams } from "../client/streaming.js";
 import { listMessages } from "../../client/messages.js";
 import { createThread } from "../../client/threads.js";
 import { toUIMessages, type UIMessage } from "../UIMessages.js";
+import type { MessageStatus } from "../../validators.js";
 import { useThreadMessages } from "./useThreadMessages.js";
 import { useUIMessages } from "./useUIMessages.js";
 
@@ -74,8 +75,12 @@ const queries = {
     "chat:listUIMessagesSuccessOnly",
   ),
   uiAllStreams: makeFunctionReference<"query">("chat:listUIMessagesAllStreams"),
+  uiWithoutFailedAllStreams: makeFunctionReference<"query">(
+    "chat:listUIMessagesWithoutFailedAllStreams",
+  ),
 };
 type Shape = keyof typeof queries;
+const withoutFailed: MessageStatus[] = ["success", "pending"];
 
 function runQuery({ name, args }: { name: string; args: any }) {
   return client.t.run(async (ctx) => {
@@ -86,7 +91,11 @@ function runQuery({ name, args }: { name: string; args: any }) {
     const paginated = await listMessages(ctx, components.agent, {
       ...listArgs,
       excludeToolMessages: name.includes("WithoutTools"),
-      statuses: name.includes("SuccessOnly") ? ["success"] : undefined,
+      statuses: name.includes("SuccessOnly")
+        ? ["success"]
+        : name.includes("WithoutFailed")
+          ? withoutFailed
+          : undefined,
     });
     const streams = await syncStreams(ctx, components.agent, {
       ...args,
@@ -326,6 +335,7 @@ function renderUIMessages(shape: Shape, initialNumItems: number) {
     useUIMessages(queries[shape] as never, { threadId } as never, {
       initialNumItems,
       stream: true as never,
+      statuses: shape.includes("WithoutFailed") ? withoutFailed : undefined,
     }),
   );
   return {
@@ -447,6 +457,29 @@ describe("useUIMessages when a stream ends", () => {
     expect(ui.messages()).toEqual([
       prompt,
       { role: "assistant", status: "success", parts: ["It is 72F"] },
+    ]);
+  });
+
+  test("a reply its save failed stays shown by its stream to a query that leaves out failed messages", async () => {
+    const { promptDoc, pending, streamId } = await startReply(checking);
+    const ui = renderUIMessages("uiWithoutFailedAllStreams", 10);
+    await ui.sync();
+    await addMessages({
+      promptMessageId: promptDoc._id,
+      pendingMessageId: pending._id,
+      finishStreamId: streamId,
+      messages: [
+        {
+          message: { role: "assistant", content: "checking" },
+          status: "failed",
+          error: "The model failed",
+        },
+      ],
+    });
+    await ui.sync();
+    expect(ui.messages()).toEqual([
+      prompt,
+      { role: "assistant", status: "failed", parts: ["checking"] },
     ]);
   });
 
