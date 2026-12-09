@@ -1071,7 +1071,8 @@ export async function startTurnGeneration<
         responseMessages?: ModelMessage[];
       }
     | { object: GenerateObjectResult<unknown> };
-  const persist = async <TOOLS extends ToolSet>(
+  const persistAs = async <TOOLS extends ToolSet>(
+    number: number,
     toSave: ToSave<TOOLS>,
     createPendingMessage: boolean | undefined,
     {
@@ -1154,7 +1155,7 @@ export async function startTurnGeneration<
                   generation: turn.generation,
                   step,
                 }
-              : {}),
+              : { idempotencyKey: `${generationId}:${number}` }),
           }),
       );
       const opened = (saved.resume as { step?: number } | undefined)?.step;
@@ -1181,6 +1182,27 @@ export async function startTurnGeneration<
       }
     }
     return undefined;
+  };
+  // A generation's saves run one at a time, in the order they are made, so
+  // each names the pending message the one before it left. A save made again
+  // after its reply was lost gets what it committed: a turn's is named by its
+  // step, a plain one's by the number its step or object got when first saved.
+  let saves: Promise<unknown> = Promise.resolve();
+  const numbers = new WeakMap<object, number>();
+  let numbered = 0;
+  const persist = <TOOLS extends ToolSet>(
+    toSave: ToSave<TOOLS>,
+    createPendingMessage: boolean | undefined,
+    options: Parameters<typeof persistAs>[3],
+  ): Promise<string | undefined> => {
+    const what = "step" in toSave ? toSave.step : toSave.object;
+    if (!numbers.has(what)) numbers.set(what, numbered++);
+    const number = numbers.get(what)!;
+    const saved = saves.then(() =>
+      persistAs(number, toSave, createPendingMessage, options),
+    );
+    saves = saved.catch(() => {});
+    return saved;
   };
   const report = async <TOOLS extends ToolSet>(toSave: ToSave<TOOLS>) => {
     const output = "object" in toSave ? toSave.object : toSave.step;
