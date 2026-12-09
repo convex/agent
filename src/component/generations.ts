@@ -53,8 +53,10 @@ import type { MessageDoc, OnSaveMessagesArgs } from "../validators.js";
 // - anchor: the decision message an approval continuation answers.
 //
 // A job calls three mutations in order: `begin`, `saveStep` once per step,
-// and `returned`. A stop, a delete or a retry is refused to an earlier
-// attempt because its handle or generation number no longer matches.
+// and `returned`. After a retry, an earlier attempt's handle no longer
+// matches, and a superseded generation's number no longer matches, so their
+// writes are refused. A stop ends the turn without refusing: a later save is
+// accepted and told the writer has ended (`writerEnded`).
 
 export const REFUSED = "The turn ended or was retried";
 export const USED =
