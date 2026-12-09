@@ -6,6 +6,7 @@ import { Agent, createThread, createTool, listStreams } from "../index.js";
 import { app, components } from "./setup.test.js";
 import { mockModel } from "./mockModel.js";
 import type { ActionCtx } from "./types.js";
+import { waitsOnApp } from "../../shared.js";
 
 const usage = {
   inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
@@ -540,6 +541,25 @@ test.each([
     });
   },
 );
+
+test("a step whose approval was denied waits on nothing before its result is saved", () => {
+  const step = [
+    {
+      role: "assistant" as const,
+      content: [
+        { type: "tool-call", toolCallId: "g1" },
+        { type: "tool-approval-request", toolCallId: "g1", approvalId: "a1" },
+      ],
+    },
+    {
+      role: "tool" as const,
+      content: [
+        { type: "tool-approval-response", approvalId: "a1", approved: false },
+      ],
+    },
+  ];
+  expect(waitsOnApp(step)).toBe(false);
+});
 
 test("two agents with one replyKey keep their own replies", async () => {
   const s = await setup(...["Mine", "Other", "New"].map(text));

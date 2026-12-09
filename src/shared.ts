@@ -46,35 +46,50 @@ function asksTheApp(part: MessagePartLike): boolean {
 
 /**
  * Whether a step's messages leave a call or an approval request the app has to
- * answer: an app tool call with no result among them, or an approval request
- * with no response among them.
+ * answer: an app tool call or an approval request with no answer among them.
  */
 export function waitsOnApp(messages: readonly MessageLike[]): boolean {
   const parts = messages.flatMap((message) =>
     typeof message.content === "string" ? [] : message.content,
   );
-  const resultCallIds = new Set(
-    parts
-      .filter((part) => part.type === "tool-result")
-      .map((part) => part.toolCallId),
-  );
-  const responseApprovalIds = new Set(
+  const respondedApprovalIds = new Set(
     parts
       .filter((part) => part.type === "tool-approval-response")
       .map((part) => part.approvalId),
   );
-  const unansweredCall = parts.some(
-    (part) =>
-      part.type === "tool-call" &&
-      part.providerExecuted !== true &&
-      !resultCallIds.has(part.toolCallId),
+  const answeredCallIds = new Set(
+    parts.flatMap((part) => callsAnswered(part, respondedApprovalIds)),
   );
-  const unansweredRequest = parts.some(
-    (part) =>
-      part.type === "tool-approval-request" &&
-      !responseApprovalIds.has(part.approvalId),
-  );
-  return unansweredCall || unansweredRequest;
+  return parts.some((part): boolean => {
+    if (part.type === "tool-call") {
+      return (
+        part.providerExecuted !== true && !answeredCallIds.has(part.toolCallId)
+      );
+    }
+    if (part.type === "tool-approval-request") {
+      return !respondedApprovalIds.has(part.approvalId);
+    }
+    return false;
+  });
+}
+
+/**
+ * The call a part answers: a tool result answers its call, and an approval
+ * request with a response answers the call it names. The AI SDK saves the
+ * result of an approved or denied call on the next generation.
+ */
+function callsAnswered(
+  part: MessagePartLike,
+  respondedApprovalIds: ReadonlySet<string | undefined>,
+): (string | undefined)[] {
+  if (part.type === "tool-result") return [part.toolCallId];
+  if (
+    part.type === "tool-approval-request" &&
+    respondedApprovalIds.has(part.approvalId)
+  ) {
+    return [part.toolCallId];
+  }
+  return [];
 }
 
 export function extractText(message: MessageLike) {
