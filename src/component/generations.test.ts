@@ -16,7 +16,7 @@ import {
 import agentTest from "../test.js";
 import { REFUSED, USED } from "./generations.js";
 import { api } from "./_generated/api.js";
-import type { Doc, Id } from "./_generated/dataModel.js";
+import type { Id } from "./_generated/dataModel.js";
 import schema from "./schema.js";
 import { modules } from "./setup.test.js";
 
@@ -2029,7 +2029,7 @@ test("a thread deletion's steps never let a plain continuation run again an appr
 });
 
 /** A turn at a new thread's prompt, written as the given state. */
-async function turnIn(state: Partial<Doc<"turns">>) {
+async function turnIn(state: { openStep?: number }) {
   const t = convexTest(schema, modules);
   const thread = await t.mutation(api.threads.createThread, {});
   const threadId = thread._id as Id<"threads">;
@@ -2058,6 +2058,44 @@ async function turnIn(state: Partial<Doc<"turns">>) {
     (await t.run((ctx) => ctx.db.get("turns", turnId)))!.openStep;
   return { t, threadId, turnId, turn: `${turnId}#1`, openStep };
 }
+
+test("the turns schema takes an ended turn only with its outcome, and one 0.7.12-beta.0 ended with its request and continuation left on it", async () => {
+  const write = (
+    { t, turnId }: Awaited<ReturnType<typeof turnIn>>,
+    fields: object,
+  ) =>
+    t
+      .run((ctx) => ctx.db.patch("turns", turnId, fields as never))
+      .then(
+        () => "written",
+        () => "rejected",
+      );
+  const ended = await turnIn({});
+  const { t } = ended;
+  const end = (fields: object) => write(ended, fields);
+  const requestMessageId = (await t.run((ctx) =>
+    ctx.db.query("messages").first(),
+  ))!._id;
+  const outcome = { kind: "answered", reason: "Answered" };
+  expect({
+    noOutcome: await end({ status: "ended" }),
+    outcome: await end({ status: "ended", outcome }),
+    beta: await end({
+      status: "ended",
+      outcome,
+      requestMessageId,
+      continuation: { action: "generate" },
+    }),
+    waitingWithoutRequest: await write(await turnIn({}), {
+      status: "waiting",
+    }),
+  }).toEqual({
+    noOutcome: "rejected",
+    outcome: "written",
+    beta: "written",
+    waitingWithoutRequest: "rejected",
+  });
+});
 
 test("a turn's step saved with a pending message for the next opens that step", async () => {
   const { t, threadId, turn, openStep } = await turnIn({});
@@ -2178,6 +2216,7 @@ test("a thread whose records own many files deletes within a transaction's limit
       action: "generate",
       retries: 0,
       status: "ended",
+      outcome: { kind: "answered", reason: "Answered" },
       attempt: 1,
       job: { generation: 1 },
       generations: 1,
