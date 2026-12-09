@@ -434,6 +434,36 @@ test("a retry while a tool call waits for approval keeps asking, even when its t
   ]);
 });
 
+test("a retry of a reply waiting on a call that asked nothing asks for approval if the tool now needs it", async () => {
+  const s = await setup(call("ask"));
+  await s.generate();
+  const asked = await s.run(async (ctx) => {
+    const result = await s.agent.generateText(
+      ctx,
+      { threadId: s.threadId },
+      {
+        ...s.at,
+        tools: {
+          ask: createTool({
+            inputSchema: z.object({}),
+            needsApproval: true,
+            execute: async () => {
+              s.counts.guarded++;
+              return "ran";
+            },
+          }),
+        },
+      },
+    );
+    return result.content.some((part) => part.type === "tool-approval-request");
+  });
+  expect({ asked, ran: s.counts.guarded, model: s.counts.model }).toEqual({
+    asked: true,
+    ran: 0,
+    model: 1,
+  });
+});
+
 test("a retry waiting for approval returns its request after another agent answers the prompt", async () => {
   const s = await setup(call("guarded"), text("Other"), text("Again"));
   const approvalOf = () =>

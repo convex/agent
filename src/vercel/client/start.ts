@@ -39,6 +39,7 @@ import {
 import {
   callReplay,
   recordedOutputs,
+  replayedExecution,
   replayedToolApproval,
   standInTools,
   wrapTools,
@@ -868,10 +869,11 @@ export async function startTurnGeneration<
     let heldStep: number | undefined;
     generation.beforeCalls = async (calls) => {
       const { step } = generation;
-      // A call an earlier attempt has anything for doesn't run again.
       const reruns = calls
         .filter(
-          (call) => callReplay(generation, call.toolCallId).kind === "none",
+          (call) =>
+            replayedExecution(callReplay(generation, call.toolCallId)).kind ===
+            "run",
         )
         .some((call) =>
           repairs

@@ -185,7 +185,12 @@ export type SavedStep = {
    * ran. A policy's answer is saved in the step's own rows; a user's is saved
    * after the step, in other rows.
    */
-  waiting: Set<string>;
+  awaitingApproval: Set<string>;
+  /**
+   * The calls it left waiting for the client's output, which asked nothing:
+   * they never ran.
+   */
+  awaitingOutput: Set<string>;
 };
 
 /** What the open step's mutations returned for its committed calls, by call. */
@@ -465,9 +470,15 @@ function restored(content: LanguageModelV4Content[]) {
 export function replayPlan(resume: Resume) {
   const steps: Step[] = [];
   const saved: SavedStep[] = [];
-  for (const { messages } of resume.replay) {
+  for (const [at, { messages }] of resume.replay.entries()) {
     steps.push(stepOf(messages));
-    saved.push(savedStep(docsToModelMessages(messages)));
+    // The AI SDK starts a step only once each of the last one's calls has its
+    // output, so only the generation's last step can have a call waiting for
+    // the client. In any other step, a call without a result ran and its
+    // result was deleted.
+    const isLast =
+      at === resume.replay.length - 1 && resume.steps?.[0] === undefined;
+    saved.push(savedStep(docsToModelMessages(messages), isLast));
   }
   const recorded = recordedStep(
     restored(
@@ -480,24 +491,40 @@ export function replayPlan(resume: Resume) {
   return { steps, saved };
 }
 
-function savedStep(messages: ModelMessage[]): SavedStep {
+function savedStep(messages: ModelMessage[], isLast: boolean): SavedStep {
   const parts = messages.flatMap((message) =>
     typeof message.content === "string" ? [] : [...message.content],
   );
+  const outputs = outputsOf(messages);
   const answered = new Set<string>();
+  const asked = new Set<string>();
   for (const part of parts) {
     if (part.type === "tool-approval-response") answered.add(part.approvalId);
+    if (part.type === "tool-approval-request") asked.add(part.toolCallId);
   }
-  const waiting = new Set<string>();
+  const awaitingApproval = new Set<string>();
   for (const part of parts) {
     if (
       part.type === "tool-approval-request" &&
       !answered.has(part.approvalId)
     ) {
-      waiting.add(part.toolCallId);
+      awaitingApproval.add(part.toolCallId);
     }
   }
-  return { outputs: outputsOf(messages), waiting };
+  const awaitingOutput = new Set<string>();
+  if (isLast) {
+    for (const part of parts) {
+      if (
+        part.type === "tool-call" &&
+        part.providerExecuted !== true &&
+        !outputs.has(part.toolCallId) &&
+        !asked.has(part.toolCallId)
+      ) {
+        awaitingOutput.add(part.toolCallId);
+      }
+    }
+  }
+  return { outputs, awaitingApproval, awaitingOutput };
 }
 
 function partsOf(step: Step): LanguageModelV4StreamPart[] {

@@ -593,13 +593,15 @@ function keyOf(
 type CallReplay =
   /** A replayed step's call: what it gave the model, from its saved rows. */
   | { kind: "saved"; output: ToolResultOutput }
-  /**
-   * A replayed step's call with no saved result that isn't waiting for
-   * approval: its result was deleted, or a client's output never came.
-   */
+  /** A replayed step's call that ran, whose saved result was deleted. */
   | { kind: "unsaved" }
   /** A replayed step's call its saved rows left waiting for approval. */
-  | { kind: "waiting" }
+  | { kind: "awaitingApproval" }
+  /**
+   * A replayed step's call its saved rows left waiting for the client's
+   * output, without asking approval: it never ran.
+   */
+  | { kind: "awaitingOutput" }
   /** The open step's call whose mutation committed: what it returned. */
   | { kind: "recorded"; output: unknown }
   /** A call no earlier attempt ran. */
@@ -614,7 +616,12 @@ export function callReplay(
     case "saved": {
       const output = replay.step.outputs.get(toolCallId);
       if (output !== undefined) return { kind: "saved", output };
-      if (replay.step.waiting.has(toolCallId)) return { kind: "waiting" };
+      if (replay.step.awaitingApproval.has(toolCallId)) {
+        return { kind: "awaitingApproval" };
+      }
+      if (replay.step.awaitingOutput.has(toolCallId)) {
+        return { kind: "awaitingOutput" };
+      }
       return { kind: "unsaved" };
     }
     case "open": {
@@ -635,9 +642,10 @@ type ReplayedExecution =
   | { kind: "throw"; error: unknown };
 
 /** What a call's execute does on a retry: only a call that never ran runs. */
-function replayedExecution(replay: CallReplay): ReplayedExecution {
+export function replayedExecution(replay: CallReplay): ReplayedExecution {
   switch (replay.kind) {
     case "none":
+    case "awaitingOutput":
       return { kind: "run" };
     case "recorded":
       return { kind: "return", output: replay.output };
@@ -648,7 +656,7 @@ function replayedExecution(replay: CallReplay): ReplayedExecution {
         kind: "throw",
         error: new Error("The saved result of this call was deleted"),
       };
-    case "waiting":
+    case "awaitingApproval":
       // Never reached: replayedToolApproval asks a waiting call again, and
       // the SDK runs no call that waits for approval.
       return {
@@ -895,7 +903,8 @@ type ApprovalArgs = Parameters<typeof resolveToolApproval<ToolSet, Context>>[0];
 /**
  * The approval the AI SDK asks of every call, whatever the app configured:
  * `toolApproval`, an entry of it, or a tool's `needsApproval`. Only a call no
- * earlier attempt ran is decided as the app configured it. A saved denial is
+ * earlier attempt ran, or one it left waiting for the client's output, is
+ * decided as the app configured it. A saved denial is
  * given again, so the SDK sends the model that denial instead of running the
  * call's execute, and a call that asked keeps asking, under its saved
  * approval id, whatever the app's configuration now says.
@@ -917,9 +926,10 @@ export function replayedToolApproval(
       case "unsaved":
       case "recorded":
         return { type: "not-applicable" };
-      case "waiting":
+      case "awaitingApproval":
         return { type: "user-approval" };
       case "none":
+      case "awaitingOutput":
         return resolveToolApproval({ ...request, toolApproval });
     }
   };
