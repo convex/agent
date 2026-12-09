@@ -815,3 +815,47 @@ test("a prompt's Buffer image is hashed without its toJSON's array of bytes", as
   }
   expect(arrays).toBe(0);
 });
+
+test("a prompt's value whose toJSON returns bytes is hashed without a JSON key per byte", async () => {
+  const s = await setup(text("One"), text("Two"));
+  const ask = (byte: number) =>
+    s.generate({
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "Go",
+              providerOptions: {
+                custom: {
+                  blob: {
+                    toJSON: () => ({
+                      bytes: new Uint8Array(3_000_000).fill(byte),
+                    }),
+                  },
+                },
+              },
+            },
+          ],
+        },
+      ],
+    });
+  const stringify = JSON.stringify;
+  let longest = 0;
+  JSON.stringify = ((...args: Parameters<typeof stringify>) => {
+    const json = stringify(...args);
+    longest = Math.max(longest, json?.length ?? 0);
+    return json;
+  }) as typeof stringify;
+  try {
+    expect([await ask(1), await ask(1), await ask(2)]).toEqual([
+      "One",
+      "One",
+      "Two",
+    ]);
+  } finally {
+    JSON.stringify = stringify;
+  }
+  expect(longest).toBeLessThan(6_000_000);
+});
