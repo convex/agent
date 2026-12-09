@@ -209,7 +209,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function answer(name = "respond") {
+async function answer(name = "respond", retryDelaysMs = [2000]) {
   const t = createTest();
   const threadId = await t.mutation((ctx) =>
     createThread(ctx, component, { userId: "ana", title: "Orders" }),
@@ -220,9 +220,11 @@ async function answer(name = "respond") {
   const due = () =>
     t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
   await due();
-  // A failed job runs again 2 seconds later.
-  vi.advanceTimersByTime(2000);
-  await due();
+  // A failed job runs again 2 seconds later, then 10.
+  for (const delayMs of retryDelaysMs) {
+    vi.advanceTimersByTime(delayMs);
+    await due();
+  }
   orders = await t.run((ctx) => ctx.db.query("orders").collect());
   const { page } = await t.query((ctx) =>
     ctx.runQuery(component.messages.listMessagesByThreadId, {
@@ -702,4 +704,58 @@ test("a retry's client tool waits for its cut-off step's unrecorded call, and do
       expect.objectContaining({ type: "tool-call", toolCallId: "missing" }),
     ],
   ]);
+});
+
+test("a retry whose read of its cut-off step's records fails runs again by itself", async () => {
+  firstTools = { place };
+  retryTools = { place };
+  cutAfterPlace = true;
+  steps = [
+    [
+      { type: "stream-start", warnings: [] },
+      {
+        type: "tool-call",
+        toolCallId: "order",
+        toolName: "place",
+        input: JSON.stringify({ item: "tea" }),
+      },
+      finish("tool-calls"),
+    ],
+    [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "Ordered." },
+      { type: "text-end", id: "t" },
+      finish("stop"),
+    ],
+  ];
+  let readsFailing = 1;
+  const real = researcher.component;
+  const generations = new Proxy(real.generations, {
+    get: (target, key) => {
+      if (key === "recordedOutput" && prepared === 2 && readsFailing > 0) {
+        readsFailing--;
+        return (real.generations as Record<string, unknown>).missing;
+      }
+      return (target as Record<string | symbol, unknown>)[key];
+    },
+  });
+  researcher.component = new Proxy(real, {
+    get: (target, key) =>
+      key === "generations"
+        ? generations
+        : (target as Record<string | symbol, unknown>)[key],
+  });
+  try {
+    expect(await answer("research", [2000, 10000])).toMatchObject({
+      status: "success",
+      text: "Ordered.",
+    });
+  } finally {
+    researcher.component = real;
+  }
+  expect({ orders: orders.length, prepared }).toEqual({
+    orders: 1,
+    prepared: 3,
+  });
 });

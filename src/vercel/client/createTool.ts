@@ -802,8 +802,8 @@ type ReplayPlan = {
  * step follows the saved ones in `plan.steps`.
  */
 export async function recordedOutputs(
-  ctx: ToolCtx,
-  generation: GenerationState,
+  ctx: Pick<ToolCtx, "runQuery">,
+  generation: Pick<GenerationState, "component" | "threadId" | "turn">,
   plan: ReplayPlan,
   openStep: number | undefined,
 ): Promise<RecordedOutputs> {
