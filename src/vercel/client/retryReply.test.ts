@@ -677,6 +677,25 @@ test.each([
   },
 );
 
+test("a retry of a reply waiting on a call gets it back when another reply's call to the prompt reuses the call's id", async () => {
+  const s = await setup(
+    [{ type: "tool-call", toolCallId: "call_0", toolName: "ask", input: "{}" }],
+    [
+      {
+        type: "tool-call",
+        toolCallId: "call_0",
+        toolName: "lookup",
+        input: "{}",
+      },
+    ],
+    text("Found"),
+  );
+  await s.generate({ replyKey: "waits" });
+  expect(await s.generate({ replyKey: "looks" })).toBe("Found");
+  await s.generate({ replyKey: "waits" });
+  expect(s.counts).toMatchObject({ model: 3, lookup: 1 });
+});
+
 test.each(["no parent", "the prompt as parent"])(
   "a tool result saved by hand with %s continues the reply",
   async (parent) => {

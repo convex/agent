@@ -670,13 +670,23 @@ async function finishedReply(
   if (finishesAnswer(reply.message)) return reply;
   // A reply waiting on the app continues once a decision or output answers it.
   // A tool result the app saved with saveMessage has another parent, or none.
+  // Another reply's or turn's call may reuse a call's id: its result answers
+  // only its own call.
   const calls = new Set(toolCallIds(reply));
   for await (const row of after(true, reply.stepOrder)) {
     const continuesReply = row.parentMessageId === reply._id;
-    const answersACall = toolCallIds(row).some((id) => calls.has(id));
+    const answersACall =
+      writerOf(row) === "app" && toolCallIds(row).some((id) => calls.has(id));
     if (continuesReply || answersACall) return null;
   }
   return reply;
+}
+
+/** What saved a row: a plain generation's reply, a turn, or the app itself. */
+function writerOf(row: Doc<"messages">): "reply" | "turn" | "app" {
+  if (row.turnId !== undefined) return "turn";
+  if (row.replyKey !== undefined) return "reply";
+  return "app";
 }
 
 export type Saved = {
