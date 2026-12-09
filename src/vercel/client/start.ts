@@ -366,20 +366,7 @@ async function replyKeyOf(
   }
   const asked = [args.prompt, args.messages];
   if (output !== undefined) asked.push(output);
-  // JSON.stringify writes an ArrayBuffer as {} and a Uint8Array as an object
-  // with a key per byte, which for a 5 MB image takes hundreds of MB. `this`
-  // holds a Buffer as it was before its toJSON.
-  const input = JSON.stringify(
-    asked,
-    function (this: Record<string, unknown>, name, value) {
-      const data = this[name];
-      if (data instanceof ArrayBuffer) {
-        return convertUint8ArrayToBase64(new Uint8Array(data));
-      }
-      if (data instanceof Uint8Array) return convertUint8ArrayToBase64(data);
-      return value;
-    },
-  );
+  const input = JSON.stringify(binaryAsBase64(asked));
   const digest = await crypto.subtle.digest(
     "SHA-256",
     new TextEncoder().encode(input),
@@ -388,6 +375,27 @@ async function replyKeyOf(
     b.toString(16).padStart(2, "0"),
   ).join("");
   return { key: `${key}:${hash}`, agentOnly: false };
+}
+
+/**
+ * The value with each ArrayBuffer, Uint8Array, or Buffer in it as base64.
+ * JSON.stringify writes an ArrayBuffer as {}, a Uint8Array with a key per
+ * byte, and a Buffer through its toJSON as an array of its bytes, which for a
+ * 5 MB image takes hundreds of MB. A value with its own toJSON, as a URL or a
+ * Date has, is left for JSON.stringify to write.
+ */
+function binaryAsBase64(value: unknown): unknown {
+  if (value instanceof ArrayBuffer) {
+    return convertUint8ArrayToBase64(new Uint8Array(value));
+  }
+  if (value instanceof Uint8Array) return convertUint8ArrayToBase64(value);
+  if (Array.isArray(value)) return value.map(binaryAsBase64);
+  if (typeof value !== "object" || value === null || "toJSON" in value) {
+    return value;
+  }
+  return Object.fromEntries(
+    Object.entries(value).map(([name, field]) => [name, binaryAsBase64(field)]),
+  );
 }
 
 /**

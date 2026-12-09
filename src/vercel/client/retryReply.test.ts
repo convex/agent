@@ -755,3 +755,26 @@ test("a prompt's image is hashed without a JSON key per byte", async () => {
   }
   expect(longest).toBeLessThan(6_000_000);
 });
+
+test("a prompt's Buffer image is hashed without its toJSON's array of bytes", async () => {
+  const s = await setup(text("One"));
+  const toJSON = Buffer.prototype.toJSON;
+  let arrays = 0;
+  Buffer.prototype.toJSON = function (this: Buffer) {
+    arrays++;
+    return toJSON.call(this);
+  };
+  try {
+    await s.generate({
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "image", image: Buffer.alloc(16, 1) }],
+        },
+      ],
+    });
+  } finally {
+    Buffer.prototype.toJSON = toJSON;
+  }
+  expect(arrays).toBe(0);
+});
