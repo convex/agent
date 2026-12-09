@@ -59,13 +59,14 @@ export function useSmoothText(
       setVisibleText(text.slice(0, state.cursor));
     }
     const now = Date.now();
-    const change = classifyChange(state.text, text);
+    const change = classifyChange(state, text, now);
     state.text = text;
     switch (change.kind) {
       case "unchanged":
+      case "carried":
         break;
       case "grew":
-        measureGrowth(state, text.length, now);
+        measureGrowth(state, change, now);
         break;
       case "shrank":
         state.measuredAt = now;
@@ -117,31 +118,44 @@ type SmoothState = {
 
 /**
  * How the text changed since the last render. Growth is the only change that
- * measures a rate. A shrink or replacement pulls the cursor back to what the
- * new text shares with the shown text, keeps the rate, and restarts its
- * measurement at the new text's length.
+ * measures a rate, and only over characters gained in time that has passed
+ * since the last measurement. Growth with no time passed, as within one
+ * millisecond or after the clock stepped back, is carried: its characters
+ * count toward the next measurement. A shrink or replacement pulls the cursor
+ * back to what the new text shares with the shown text, keeps the rate, and
+ * restarts its measurement at the new text's length.
  */
 type TextChange =
   | { kind: "unchanged" }
-  | { kind: "grew" }
+  | { kind: "grew"; chars: number; elapsed: number }
+  | { kind: "carried" }
   | { kind: "shrank" }
   | { kind: "replaced"; shared: number };
 
-function classifyChange(previous: string, text: string): TextChange {
+function classifyChange(
+  state: SmoothState,
+  text: string,
+  now: number,
+): TextChange {
+  const previous = state.text;
   if (text === previous) return { kind: "unchanged" };
-  if (text.startsWith(previous)) return { kind: "grew" };
+  if (text.startsWith(previous)) {
+    const chars = text.length - state.measuredLength;
+    const elapsed = now - state.measuredAt;
+    return chars > 0 && elapsed > 0
+      ? { kind: "grew", chars, elapsed }
+      : { kind: "carried" };
+  }
   if (previous.startsWith(text)) return { kind: "shrank" };
   return { kind: "replaced", shared: sharedLength(text, previous) };
 }
 
-function measureGrowth(state: SmoothState, length: number, now: number) {
-  const elapsed = now - state.measuredAt;
-  // A rate needs time to pass: characters that arrive in the same millisecond
-  // stay unmeasured and count toward the next measurement.
-  if (elapsed === 0) {
-    return;
-  }
-  const latestCharsPerMs = (length - state.measuredLength) / elapsed;
+function measureGrowth(
+  state: SmoothState,
+  { chars, elapsed }: Extract<TextChange, { kind: "grew" }>,
+  now: number,
+) {
+  const latestCharsPerMs = chars / elapsed;
   // Is the rate increasing?
   const rateError = latestCharsPerMs - state.charsPerMs;
   // Is our visible text falling behind what it could show?
@@ -156,7 +170,7 @@ function measureGrowth(state: SmoothState, length: number, now: number) {
     state.charsPerMs * 2,
   );
   state.measuredAt = now;
-  state.measuredLength = length;
+  state.measuredLength += chars;
 }
 
 function sharedLength(a: string, b: string) {
