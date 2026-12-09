@@ -189,6 +189,8 @@ export const schema = defineSchema({
       v.object({
         kind: v.literal("aborted"),
         reason: v.string(),
+        // Unset while the fill of the reply it carried holds it: streams.list
+        // shows it with the live ones until then.
         cleanupFnId: v.optional(v.id("_scheduled_functions")),
       }),
     ),

@@ -1394,6 +1394,57 @@ describe("plain streams with their pending message", () => {
     expect(ranges.some((r) => r.includes("messages"))).toBe(true);
     expect(ranges.filter((r) => r.includes("streamDeltas"))).toEqual([]);
   });
+  // convex-test runs mutations one at a time, so it can't race a writer's
+  // addDelta with the stop: a stop that read the deltas conflicted with each
+  // one the writer added while it ran, on every retry.
+  test.each(["abort", "abortByOrder"] as const)(
+    "a stop by %s between its writer's deltas reads none of them, and the reply ends with all it streamed",
+    async (by) => {
+      vi.useFakeTimers();
+      const t = initConvexTest();
+      const { threadId, reply, streamId } = await streamedReply(t, cutStep);
+      const addDelta = (start: number, delta: string) =>
+        t.mutation(api.streams.addDelta, {
+          streamId,
+          start,
+          end: start + 1,
+          parts: [{ type: "text-delta", id: "t", delta }],
+        });
+      expect(await addDelta(1, " And more.")).toBe(true);
+      const ranges = await rangesRead(() =>
+        by === "abort"
+          ? t.mutation(api.streams.abort, { streamId, reason: "Stopped" })
+          : t.mutation(api.streams.abortByOrder, {
+              threadId,
+              order: reply.order,
+              reason: "Stopped",
+            }),
+      );
+      expect(ranges.filter((r) => r.includes("streamDeltas"))).toEqual([]);
+      expect(await addDelta(2, " Too late.")).toBe(false);
+      const listed = () =>
+        t
+          .query(api.streams.list, { threadId })
+          .then((streams) => streams.map((s) => [s.streamId, s.status]));
+      const row = async () => {
+        const [doc] = await t.query(api.messages.getMessagesByIds, {
+          messageIds: [reply._id as Id<"messages">],
+        });
+        return [doc?.status, doc?.error, doc?.text];
+      };
+      // Until the reply is filled, the stopped stream shows in its place.
+      expect([await listed(), await row()]).toEqual([
+        [[streamId, "aborted"]],
+        ["pending", undefined, undefined],
+      ]);
+      vi.runOnlyPendingTimers();
+      await t.finishInProgressScheduledFunctions();
+      expect([await listed(), await row()]).toEqual([
+        [],
+        ["failed", "Stopped", "Theirs. And more."],
+      ]);
+    },
+  );
   test.each([
     ["a stop aborted", "by its cleanup", internal.streams._deleteStreamAsync],
     ["a stop aborted", "at once", api.streams.deleteStreamSync],
@@ -1528,6 +1579,7 @@ describe("plain streams with their pending message", () => {
       order: reply.order,
       reason: "Stopped",
     });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
     const filled = await t.query(api.messages.listMessagesByThreadId, {
       threadId,
       order: "asc",
@@ -1614,6 +1666,7 @@ describe("plain streams with their pending message", () => {
       order: reply.order,
       reason: "Stopped",
     });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
     const result = (value: string) => ({
       role: "tool" as const,
       content: [

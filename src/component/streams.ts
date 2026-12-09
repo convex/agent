@@ -331,18 +331,29 @@ export const list = query({
   returns: v.array(vStreamMessage),
   handler: async (ctx, args) => {
     const statuses = args.statuses ?? ["streaming"];
+    const byStatus = (status: (typeof statuses)[number]) =>
+      stream(ctx.db, schema)
+        .query("streamingMessages")
+        .withIndex("threadId_state_order_stepOrder", (q) =>
+          q
+            .eq("threadId", args.threadId)
+            .eq("state.kind", status)
+            .gte("order", args.startOrder ?? 0),
+        )
+        .order("desc");
+    // By default, a stream whose reply's fill hasn't run is listed with the
+    // live ones, to show in that reply's place until the fill writes what it
+    // streamed into the reply.
+    const filling =
+      args.statuses === undefined
+        ? [
+            byStatus("aborted").filterWith(
+              async (m) => m.state.kind === "aborted" && !m.state.cleanupFnId,
+            ),
+          ]
+        : [];
     const messages = await mergedStream(
-      statuses.map((status) =>
-        stream(ctx.db, schema)
-          .query("streamingMessages")
-          .withIndex("threadId_state_order_stepOrder", (q) =>
-            q
-              .eq("threadId", args.threadId)
-              .eq("state.kind", status)
-              .gte("order", args.startOrder ?? 0),
-          )
-          .order("desc"),
-      ),
+      [...statuses.map(byStatus), ...filling],
       ["order", "stepOrder"],
     ).take(100);
 
@@ -463,7 +474,9 @@ export type Scope =
 
 /**
  * Stops a plain stream that is still streaming. The pending reply carrying it
- * ends with it, keeping what it streamed, as on a timeout.
+ * ends with it, keeping what it streamed, in _endStoppedReply: the stop reads
+ * only the stream, as its writer may still be adding deltas, and a read of
+ * them here would conflict with every one it adds.
  */
 async function stopStream(
   ctx: MutationCtx,
@@ -475,14 +488,34 @@ async function stopStream(
   if (!(await settleStream(ctx, stream, end, finalDelta, "after fill"))) {
     return false;
   }
-  const reply = await replyCarrying(ctx, stream);
-  if (reply) {
-    await endOrphanedReply(ctx, reply, reason, "now");
-  } else {
-    await scheduleStreamCleanup(ctx, stream._id);
-  }
+  await ctx.scheduler.runAfter(0, internal.streams._endStoppedReply, {
+    streamId: stream._id,
+  });
   return true;
 }
+
+/**
+ * Ends the reply a stop left pending, filled with what its stream carried, in
+ * one transaction. Until then the stream is listed with the live ones and
+ * shows in the pending reply's place, so the reply never shows blank. Its
+ * writer adds no delta once the stop committed.
+ */
+export const _endStoppedReply = internalMutation({
+  args: { streamId: v.id("streamingMessages") },
+  returns: v.null(),
+  handler: async (ctx, { streamId }) => {
+    const stream = await ctx.db.get("streamingMessages", streamId);
+    // A fill since, for an ending of the reply that came first, scheduled the
+    // stream's deletion.
+    if (stream?.state.kind !== "aborted" || stream.state.cleanupFnId) {
+      return null;
+    }
+    if (!(await endStreamReply(ctx, stream, stream.state.reason, "now"))) {
+      await scheduleStreamCleanup(ctx, streamId);
+    }
+    return null;
+  },
+});
 
 /**
  * Reads a message or stream in a scope. One outside it reads as missing, before
@@ -1076,16 +1109,29 @@ async function endDeletedStreamReply(
 ) {
   const stream = await ctx.db.get("streamingMessages", streamId);
   if (!stream) return false;
+  return endStreamReply(
+    ctx,
+    stream,
+    stream.state.kind === "aborted" ? stream.state.reason : "Stream deleted",
+  );
+}
+
+/**
+ * Ends the pending reply a stream carries, if any: returns whether a fill
+ * holds the stream, this ending's or an earlier one's.
+ */
+async function endStreamReply(
+  ctx: MutationCtx,
+  stream: Doc<"streamingMessages">,
+  error: string,
+  fill?: "now",
+) {
   const reply = await replyCarrying(ctx, stream);
   if (!reply) {
     const ended = await rowsAt(ctx, stream, "failed");
     return ended.some((m) => m.fillFrom === stream._id);
   }
-  await endOrphanedReply(
-    ctx,
-    reply,
-    stream.state.kind === "aborted" ? stream.state.reason : "Stream deleted",
-  );
+  await endOrphanedReply(ctx, reply, error, fill);
   return true;
 }
 
