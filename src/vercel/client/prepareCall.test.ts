@@ -161,6 +161,16 @@ const { createTest } = app.defineModules({
       }),
       toolApproval: () => ({ type: "denied", reason: "Not allowed" }),
     }),
+    // Only the first attempt has a policy, which denies every call.
+    deniedOnce: researcher.generateAction({
+      prepareCall: () =>
+        ++prepared === 1
+          ? {
+              tools: firstTools,
+              toolApproval: () => ({ type: "denied", reason: "Not allowed" }),
+            }
+          : { tools: retryTools },
+    }),
     // Their policy approves every call, then asks once the job retries.
     approving: researcher.generateAction({
       prepareCall: () => ({
@@ -527,6 +537,39 @@ test("a retry gives the model the denial a policy gave a saved call", async () =
     type: "execution-denied",
   });
   expect(resultsOf(prompts[2]).first).toEqual(resultsOf(prompts[1]).first);
+});
+
+test("a retry without a toolApproval gives the model the denial a policy gave a saved call to a tool that needs approval", async () => {
+  const asking = tool({
+    inputSchema: z.object({}),
+    needsApproval: true,
+    execute: async () => {
+      lookups++;
+      return "found";
+    },
+  });
+  firstTools = { lookup: asking };
+  retryTools = { lookup: asking };
+  steps = [
+    callLookup("first"),
+    new Error("socket hang up"),
+    [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "Done." },
+      { type: "text-end", id: "t" },
+      finish("stop"),
+    ],
+  ];
+  expect(await answer("deniedOnce")).toMatchObject({
+    status: "success",
+    text: "Done.",
+  });
+  expect(lookups).toBe(0);
+  expect(resultsOf(prompts[2]).first).toEqual({
+    type: "execution-denied",
+    reason: "Not allowed",
+  });
 });
 
 test("a retry doesn't ask approval again for a call a policy approved", async () => {

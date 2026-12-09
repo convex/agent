@@ -12,10 +12,12 @@ import type {
   FlexibleSchema,
   ModelMessage,
   Tool,
+  ToolApprovalStatus,
   ToolExecutionOptions,
   ToolSet,
 } from "ai";
 import { jsonSchema, tool } from "ai";
+import { resolveToolApproval } from "ai/internal";
 import type {
   DefaultFunctionArgs,
   FunctionReference,
@@ -692,24 +694,6 @@ function savedExecution(output: ToolResultOutput): ReplayedExecution {
   }
 }
 
-/**
- * The approval a retry gives a call: one an earlier attempt decided isn't
- * decided again, and a policy's saved denial is given again, so the SDK
- * doesn't run the call's execute and send the model its empty return.
- */
-function replayedApproval(
-  generation: GenerationState,
-  toolCallId: string,
-  decide: () => unknown,
-) {
-  const replay = callReplay(generation, toolCallId);
-  if (replay.kind === "saved" && replay.output.type === "execution-denied") {
-    return { type: "denied" as const, reason: replay.output.reason };
-  }
-  if (approvalDecided(replay)) return "not-applicable" as const;
-  return decide();
-}
-
 export function wrapTools(
   ctx: ToolCtx,
   generation: GenerationState,
@@ -776,23 +760,6 @@ export function wrapTools(
               return execute.call(out, input, options);
             }
       ) as typeof execute;
-      // A replayed call ran: what its needsApproval says now, after its own
-      // effect, isn't asked.
-      const needsApproval = tool.needsApproval;
-      if (needsApproval) {
-        out.needsApproval = (
-          input: unknown,
-          options: { toolCallId: string },
-        ) => {
-          if (approvalDecided(callReplay(generation, options.toolCallId))) {
-            return false;
-          }
-          if (typeof needsApproval === "function") {
-            return needsApproval.call(out, input, options as never);
-          }
-          return needsApproval;
-        };
-      }
       // Without toModelOutput, the SDK's default turns the value execute
       // returned for a replayed call back into the output it recorded.
       const toModelOutput = tool.toModelOutput;
@@ -922,36 +889,27 @@ export function standInTools(
   return { tools: standIns, byStep };
 }
 
-type ToolApproval = (...args: any[]) => unknown;
+type ApprovalArgs = Parameters<typeof resolveToolApproval<ToolSet, Context>>[0];
 
-/** The call's toolApproval, which decides only a call that never ran. */
+/**
+ * The approval the AI SDK asks of every call, whatever the app configured:
+ * `toolApproval`, an entry of it, or a tool's `needsApproval`. A call an
+ * earlier attempt decided isn't decided again, and a saved denial is given
+ * again, so the SDK sends the model that denial instead of running the
+ * call's execute. Any other call is decided as the app configured it.
+ */
 export function replayedToolApproval(
   generation: GenerationState,
-  toolApproval: ToolApproval | Record<string, unknown> | undefined,
+  toolApproval: ApprovalArgs["toolApproval"],
 ) {
-  if (toolApproval === undefined || toolApproval === null) return toolApproval;
-  if (typeof toolApproval === "function") {
-    return (options: { toolCall: { toolCallId: string } }) =>
-      replayedApproval(generation, options.toolCall.toolCallId, () =>
-        toolApproval(options),
-      );
-  }
-  return Object.fromEntries(
-    Object.entries(toolApproval).map(([name, status]) => {
-      // An unset entry falls back to the tool's needsApproval, which skips a
-      // call that ran itself.
-      if (status === undefined || status === null) return [name, status];
-      const decide = (input: unknown, options: { toolCallId: string }) =>
-        typeof status === "function"
-          ? (status as ToolApproval)(input, options)
-          : status;
-      return [
-        name,
-        (input: unknown, options: { toolCallId: string }) =>
-          replayedApproval(generation, options.toolCallId, () =>
-            decide(input, options),
-          ),
-      ];
-    }),
-  );
+  return async (
+    request: Omit<ApprovalArgs, "toolApproval">,
+  ): Promise<ToolApprovalStatus> => {
+    const replay = callReplay(generation, request.toolCall.toolCallId);
+    if (replay.kind === "saved" && replay.output.type === "execution-denied") {
+      return { type: "denied", reason: replay.output.reason };
+    }
+    if (approvalDecided(replay)) return { type: "not-applicable" };
+    return resolveToolApproval({ ...request, toolApproval });
+  };
 }
