@@ -874,11 +874,23 @@ export async function startTurnGeneration<
         })
       : undefined;
   const wrapped = wrapTools(toolCtx, generation, args.tools);
-  const current = (claims ? claims.tools(wrapped) : wrapped) ?? {};
+  const claimed = (toolSet: ToolSet) =>
+    (claims ? claims.tools(toolSet) : toolSet) ?? {};
+  const current = claimed(wrapped);
+  const approvedCalls = context.messages.flatMap((message) =>
+    message.role === "assistant" && typeof message.content !== "string"
+      ? message.content.flatMap((part) =>
+          part.type === "tool-call" && decisions?.has(part.toolCallId) === true
+            ? [{ toolCallId: part.toolCallId, toolName: part.toolName }]
+            : [],
+        )
+      : [],
+  );
   const standIns = plan
-    ? standInTools(generation, plan, current, recorded)
+    ? standInTools(toolCtx, generation, plan, current, recorded, approvedCalls)
     : { tools: {}, byStep: [] };
-  const tools = { ...current, ...standIns.tools } as Tools;
+  const standInSet = claimed(standIns.tools);
+  const tools = { ...current, ...standInSet } as Tools;
   // Called once its turn's step is known: a replayed step's calls give the
   // model what they gave it, and the open step's committed calls what their
   // mutations recorded.
@@ -957,9 +969,9 @@ export async function startTurnGeneration<
     generation.replay = stepReplay(at);
     // The AI SDK has no per-step tools: it reads this step's after
     // prepareStep, from the call's own tool set.
-    for (const name of Object.keys(standIns.tools)) {
+    for (const name of Object.keys(standInSet)) {
       if (standIns.byStep[at]?.has(name)) {
-        (tools as ToolSet)[name] = standIns.tools[name];
+        (tools as ToolSet)[name] = standInSet[name];
       } else if (Object.hasOwn(current, name)) {
         (tools as ToolSet)[name] = current[name];
       } else {

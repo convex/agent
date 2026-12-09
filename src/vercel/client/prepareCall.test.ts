@@ -437,11 +437,12 @@ test("a later step's call reusing a recorded call's id doesn't get its output", 
     saved: [],
   };
   const recorded = await recordedOutputs(ctx, generation, plan, 3);
-  const { tools } = standInTools(generation, plan, {}, recorded);
+  const { tools } = standInTools(ctx, generation, plan, {}, recorded, []);
   const run = () =>
     tools.place.execute!({}, { toolCallId: "order", messages: [] } as never);
   generation.replay = { kind: "open", recorded };
   expect(await run()).toBe("placed tea");
+  generation.step = 4;
   generation.replay = { kind: "live" };
   await expect(run()).rejects.toThrow("no longer available");
 });

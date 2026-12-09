@@ -161,11 +161,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "query",
         "internal",
         {
-          generation: number;
-          step: number;
+          approvalId?: string;
+          generation?: number;
+          generationId?: string;
+          step?: number;
           threadId: string;
           toolCallId: string;
-          turn: string;
+          turn?: string;
         },
         null | { output: any },
         Name

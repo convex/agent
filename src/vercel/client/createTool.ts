@@ -520,29 +520,88 @@ async function runRecorded(
   args: unknown,
 ): Promise<unknown> {
   const generation = (ctx as { [GENERATION]?: GenerationState })[GENERATION];
+  const at = callAtOf(generation, options);
+  switch (at.kind) {
+    case "caller":
+      return ctx.runMutation(ref, args as DefaultFunctionArgs);
+    case "component":
+      return ctx.runMutation(at.generation.component.generations.runMutation, {
+        ...at.args,
+        handle: await createFunctionHandle(ref),
+        args,
+        content: await recordedContent(ctx, at.generation, options.toolCallId),
+      });
+  }
+}
+
+/** Where a call's mutation is recorded, as the component's `vCallAt` names it. */
+type CallAt =
+  | {
+      kind: "component";
+      generation: GenerationState;
+      args: {
+        threadId: string;
+        turn?: string;
+        generation?: number;
+        step?: number;
+        approvalId?: string;
+        generationId?: string;
+        toolCallId: string;
+      };
+    }
+  /** A plain generation's call: it runs its mutation with the caller's ctx. */
+  | { kind: "caller" };
+
+/**
+ * Where the component records a call's mutation, for its run and for a read
+ * of what it recorded: an approved call's claim's step, or the step the call
+ * started in.
+ */
+function callAtOf(
+  generation: GenerationState | undefined,
+  options: ToolExecutionOptions<any>,
+): CallAt {
+  if (generation === undefined) return { kind: "caller" };
   const approved = (options as { [APPROVED]?: Approved })[APPROVED];
-  const turn = generation?.turn;
-  const step = generation?.step;
-  const keyed =
-    generation &&
-    (approved ? approved.keyed || turn : turn && step !== undefined);
-  if (!keyed) return ctx.runMutation(ref, args as DefaultFunctionArgs);
-  const { component, threadId } = generation!;
-  return ctx.runMutation(component.generations.runMutation, {
+  const { threadId, turn, step } = generation;
+  const args = {
     threadId,
     turn: turn?.handle,
     generation: turn?.generation,
-    ...(approved
-      ? {
-          approvalId: approved.approvalId,
-          generationId: approved.generationId,
-        }
-      : { step }),
-    handle: await createFunctionHandle(ref),
-    args,
-    content: await recordedContent(ctx, generation!, options.toolCallId),
     toolCallId: options.toolCallId,
-  });
+  };
+  if (approved !== undefined) {
+    if (!approved.keyed && turn === undefined) return { kind: "caller" };
+    return {
+      kind: "component",
+      generation,
+      args: {
+        ...args,
+        approvalId: approved.approvalId,
+        generationId: approved.generationId,
+      },
+    };
+  }
+  if (turn === undefined || step === undefined) return { kind: "caller" };
+  return { kind: "component", generation, args: { ...args, step } };
+}
+
+/** What the call's mutation recorded, wherever the component recorded it. */
+async function recordOf(
+  ctx: Pick<ToolCtx, "runQuery">,
+  generation: GenerationState,
+  options: ToolExecutionOptions<any>,
+): Promise<{ output: unknown } | null> {
+  const at = callAtOf(generation, options);
+  switch (at.kind) {
+    case "caller":
+      return null;
+    case "component":
+      return ctx.runQuery(
+        generation.component.generations.recordedOutput,
+        at.args,
+      );
+  }
 }
 
 /** The step's content as a call's record keeps it: what a retry replays. */
@@ -841,48 +900,46 @@ export async function recordedOutputs(
  * step's calls to it wait for the client, as a live step's do.
  */
 export function standInTools(
+  ctx: Pick<ToolCtx, "runQuery">,
   generation: GenerationState,
   plan: ReplayPlan,
   tools: ToolSet,
   recorded: RecordedOutputs,
+  approvedCalls: ToolCall[],
 ): { tools: ToolSet; byStep: Set<string>[] } {
-  const byStep = plan.steps.map(() => new Set<string>());
-  for (const [at, { content }] of plan.steps.entries()) {
+  const byStep = plan.steps.map((step, at) => {
     const saved: SavedStep | undefined = plan.saved[at];
-    const hasResult = (toolCallId: string) =>
+    return standInNames(callsIn(step.content), tools, (toolCallId) =>
       saved !== undefined
         ? saved.outputs.has(toolCallId)
-        : recorded.has(toolCallId);
-    const calls = callsIn(content);
-    for (const name of new Set(calls.map((call) => call.toolName))) {
-      const current = Object.hasOwn(tools, name) ? tools[name] : undefined;
-      if (current === undefined) {
-        byStep[at].add(name);
-        continue;
-      }
-      // Its own execute replays each call.
-      if (current.execute !== undefined) continue;
-      const callsOfName = calls.filter((call) => call.toolName === name);
-      if (callsOfName.every((call) => hasResult(call.toolCallId))) {
-        byStep[at].add(name);
-      }
-    }
-  }
-  const names = new Set(byStep.flatMap((step) => [...step]));
+        : recorded.has(toolCallId),
+    );
+  });
+  // An approved call runs before the first step, its record found by its
+  // claim as it runs.
+  const approved = standInNames(approvedCalls, tools, () => false);
+  const names = new Set([...approved, ...byStep.flatMap((step) => [...step])]);
   const standIns: ToolSet = {};
   for (const name of names) {
-    standIns[name] = tool({
+    const standIn = tool({
       inputSchema: jsonSchema({}),
-      execute: async (_input: unknown, { toolCallId }) => {
-        generation.ran.add(toolCallId);
-        const replayed = replayedExecution(callReplay(generation, toolCallId));
+      execute: async (_input: unknown, options) => {
+        generation.ran.add(options.toolCallId);
+        const replayed = replayedExecution(
+          callReplay(generation, options.toolCallId),
+        );
         switch (replayed.kind) {
           case "return":
             return replayed.output;
           case "throw":
             throw replayed.error;
-          case "run":
-            throw new Error(`The tool ${name} is no longer available`);
+          case "run": {
+            const record = await recordOf(ctx, generation, options);
+            if (record === null) {
+              throw new Error(`The tool ${name} is no longer available`);
+            }
+            return record.output;
+          }
         }
       },
       toModelOutput: (options) => {
@@ -894,8 +951,37 @@ export function standInTools(
         return defaultModelOutput(options);
       },
     });
+    // It runs nothing: it reads what a mutation recorded, so an approved
+    // call's mutation claim passes to it.
+    (standIn as { [MUTATION]?: true })[MUTATION] = true;
+    standIns[name] = standIn;
   }
   return { tools: standIns, byStep };
+}
+
+type ToolCall = { toolCallId: string; toolName: string };
+
+/**
+ * The names among `calls` that a stand-in answers: each removed tool's, and
+ * each kept tool's without an execute whose calls all have a result. A tool
+ * with an execute replays its own calls.
+ */
+function standInNames(
+  calls: ToolCall[],
+  tools: ToolSet,
+  hasResult: (toolCallId: string) => boolean,
+): Set<string> {
+  const names = new Set<string>();
+  for (const name of new Set(calls.map((call) => call.toolName))) {
+    const current = Object.hasOwn(tools, name) ? tools[name] : undefined;
+    const callsOfName = calls.filter((call) => call.toolName === name);
+    const standsIn =
+      current === undefined ||
+      (current.execute === undefined &&
+        callsOfName.every((call) => hasResult(call.toolCallId)));
+    if (standsIn) names.add(name);
+  }
+  return names;
 }
 
 type ApprovalArgs = Parameters<typeof resolveToolApproval<ToolSet, Context>>[0];
