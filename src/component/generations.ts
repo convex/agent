@@ -34,6 +34,7 @@ import { changeRefcount } from "./files.js";
 import { vFailureKind } from "./schema.js";
 import { cancelQueued, turnOfRow, turnsAt } from "./stamps.js";
 import type { MessageDoc, OnSaveMessagesArgs } from "../validators.js";
+import { approvalsAsked } from "../shared.js";
 
 // The durable module: a turn is answered by the one generation its job hands
 // the turn's handle. Nothing here infers which generation that is.
@@ -524,11 +525,6 @@ export async function generationFailed(
   }
 }
 
-/**
- * The saved message that asks for a tool approval, which its turn waits on.
- * A client tool's call asks for nothing: its step ends the turn. A
- * provider-executed call's approval is the provider's.
- */
 type Part = {
   type: string;
   approvalId?: string;
@@ -538,20 +534,14 @@ type Part = {
 const partsOf = (m: { message?: { content: unknown } }) =>
   Array.isArray(m.message?.content) ? (m.message.content as Part[]) : [];
 
-export function approvalRequestOf(
-  saved: { _id: string; message?: { content: unknown } }[],
-) {
-  return saved.find((m) => {
-    const parts = partsOf(m);
-    const provider = new Set(
-      parts
-        .filter((p) => p.type === "tool-call" && p.providerExecuted)
-        .map((p) => p.toolCallId),
-    );
-    return parts.some(
-      (p) => p.type === "tool-approval-request" && !provider.has(p.toolCallId),
-    );
-  })?._id as Id<"messages"> | undefined;
+/**
+ * The saved message that asks the app for a tool approval, which its turn
+ * waits on. A client tool's call asks for nothing: its step ends the turn.
+ */
+export function approvalRequestOf(saved: MessageDoc[]) {
+  return saved.find((m) => approvalsAsked([m.message]).length > 0)?._id as
+    | Id<"messages">
+    | undefined;
 }
 
 /**
