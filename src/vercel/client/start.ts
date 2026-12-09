@@ -18,6 +18,7 @@ import type { LanguageModelV4Content } from "@ai-sdk/provider";
 import {
   convertUint8ArrayToBase64,
   type Context,
+  type ToolNeedsApprovalFunction,
 } from "@ai-sdk/provider-utils";
 import {
   serializeResponseMessages,
@@ -418,7 +419,11 @@ function savedApprovals(replay: Resume["replay"]) {
   );
 }
 
-/** The tools, each needing approval for exactly the calls that asked for it. */
+/**
+ * The tools, where a call that asked for approval asks again even if the
+ * tool's needsApproval would now say no. Every other call asks as the tool
+ * says.
+ */
 function toolsAskingAsBefore(
   tools: ToolSet,
   asked: Map<string, SavedApproval>,
@@ -426,13 +431,21 @@ function toolsAskingAsBefore(
   return Object.fromEntries(
     Object.entries(tools).map(([name, tool]) => [
       name,
-      {
-        ...tool,
-        needsApproval: (_: unknown, { toolCallId }: { toolCallId: string }) =>
-          asked.has(toolCallId),
-      },
+      { ...tool, needsApproval: needsApprovalAsBefore(tool, asked) },
     ]),
   );
+}
+
+function needsApprovalAsBefore(
+  tool: ToolSet[string],
+  asked: Map<string, SavedApproval>,
+): ToolNeedsApprovalFunction<unknown, unknown> {
+  const own = tool.needsApproval;
+  return async function (this: ToolSet[string], input, options) {
+    if (asked.has(options.toolCallId)) return true;
+    if (typeof own === "function") return await own.call(this, input, options);
+    return own === true;
+  };
 }
 
 /** Gives a replayed generateText step's approval requests their saved ids. */
