@@ -745,6 +745,10 @@ export const vStreamArgs = v.optional(
 );
 export type StreamArgs = Infer<typeof vStreamArgs>;
 
+export const vStreamSaved = v.object({
+  status: v.union(v.literal("success"), v.literal("failed")),
+});
+
 export const vStreamMessage = v.object({
   streamId: v.string(),
   status: v.union(
@@ -754,6 +758,9 @@ export const vStreamMessage = v.object({
   ),
   // Why an aborted stream was aborted.
   abortReason: v.optional(v.string()),
+  // An ended stream whose generation's saved messages hold what it carried,
+  // with the status of the reply its save wrote.
+  saved: v.optional(vStreamSaved),
   format: v.optional(
     v.union(v.literal("UIMessageChunk"), v.literal("TextStreamPart")),
   ),

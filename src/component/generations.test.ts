@@ -2157,6 +2157,7 @@ test("a job whose generation failed retryably and whose next generation is still
   });
   await s.drain();
   expect(await s.retry()).toBe(true);
+  await s.drain();
 });
 
 test("a final failure stays its attempt's answer through a later generation of it: once its job crashed, a retry runs nothing", async () => {

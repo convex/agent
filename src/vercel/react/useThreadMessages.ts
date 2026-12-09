@@ -124,6 +124,12 @@ export function useThreadMessages<Query extends ThreadMessagesQuery<any, any>>(
     stream?: Query extends StreamQuery
       ? boolean
       : ErrorMessage<"To enable streaming, your query must take in streamArgs: vStreamArgs and return a streams object returned from syncStreams. See docs.">;
+    /**
+     * The statuses of the messages the query lists, like `listMessages`'s
+     * `statuses`. All by default. A stream whose save wrote a reply of one of
+     * these statuses is left out, as the reply shows instead.
+     */
+    statuses?: MessageStatus[];
   },
 ): UsePaginatedQueryResult<
   ThreadMessagesResult<Query> & { streaming: boolean; key: string }
@@ -152,7 +158,7 @@ export function useThreadMessages<Query extends ThreadMessagesQuery<any, any>>(
       paginated.status === "LoadingFirstPage"
       ? "skip"
       : ({ ...args, paginationOpts: { cursor: null, numItems: 0 } } as any),
-    { startOrder },
+    { startOrder, statuses: options.statuses },
   );
 
   const threadId = args === "skip" ? undefined : args.threadId;
@@ -207,6 +213,8 @@ export function useStreamingThreadMessages<Query extends StreamQuery<any>>(
   options?: {
     startOrder?: number;
     skipStreamIds?: string[];
+    /** The statuses of the messages the query lists. All by default. */
+    statuses?: MessageStatus[];
   },
 ): Array<MessageDoc> | undefined {
   const queryArgs =
@@ -227,6 +235,8 @@ function useStreamingDocs<Query extends StreamQuery<any>>(
   options?: {
     startOrder?: number;
     skipStreamIds?: string[];
+    /** The statuses of the messages the query lists. All by default. */
+    statuses?: MessageStatus[];
   },
 ): { message: UIMessage; docs: MessageDoc[] }[] | undefined {
   const uiMessages = useStreamingUIMessages(query, args, options);
