@@ -186,11 +186,16 @@ export const schema = defineSchema({
         endedAt: v.number(),
         cleanupFnId: v.optional(v.id("_scheduled_functions")),
       }),
+      // Aborted, and kept until the fill of the reply it carried reads it,
+      // which makes it "aborted": streams.list shows it with the live ones
+      // until then.
+      v.object({
+        kind: v.literal("awaitingFill"),
+        reason: v.string(),
+      }),
       v.object({
         kind: v.literal("aborted"),
         reason: v.string(),
-        // Unset while the fill of the reply it carried holds it: streams.list
-        // shows it with the live ones until then.
         cleanupFnId: v.optional(v.id("_scheduled_functions")),
       }),
     ),

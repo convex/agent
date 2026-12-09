@@ -215,7 +215,12 @@ export async function replaceAnswer(
   const plainSteps = new Set(
     deleted.filter((row) => !row.turnId).map((row) => row.stepOrder),
   );
-  for (const kind of ["streaming", "finished", "aborted"] as const) {
+  for (const kind of [
+    "streaming",
+    "finished",
+    "aborted",
+    "awaitingFill",
+  ] as const) {
     const streams = await ctx.db
       .query("streamingMessages")
       .withIndex("threadId_state_order_stepOrder", (q) =>
@@ -1089,7 +1094,8 @@ export async function addMessagesHandler(
         messageDoc.status = "failed";
         messageDoc.error = error;
       } else if (
-        finishing?.state.kind === "aborted" &&
+        (finishing?.state.kind === "aborted" ||
+          finishing?.state.kind === "awaitingFill") &&
         pendingMessage.streamId === finishing._id &&
         messageDoc.status !== "failed"
       ) {

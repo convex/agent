@@ -1445,6 +1445,30 @@ describe("plain streams with their pending message", () => {
       ]);
     },
   );
+  test("list finds a stopped stream awaiting its fill among many finished aborted ones, reading none of them", async () => {
+    const t = initConvexTest();
+    const { threadId, reply, streamId } = await streamedReply(t, cutStep);
+    await t.run(async (ctx) => {
+      for (let i = 1; i <= 150; i++) {
+        await ctx.db.insert("streamingMessages", {
+          threadId,
+          order: reply.order + i,
+          stepOrder: 0,
+          state: { kind: "aborted", reason: "Stopped" },
+        });
+      }
+    });
+    await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+    let listed: { streamId: string; status: string }[] = [];
+    const ranges = await rangesRead(async () => {
+      listed = await t.query(api.streams.list, { threadId });
+    });
+    expect(listed.map((s) => [s.streamId, s.status])).toEqual([
+      [streamId, "aborted"],
+    ]);
+    expect(ranges.filter((r) => r.includes('"aborted"'))).toEqual([]);
+    expect(ranges.some((r) => r.includes('"awaitingFill"'))).toBe(true);
+  });
   test.each([
     ["a stop aborted", "by its cleanup", internal.streams._deleteStreamAsync],
     ["a stop aborted", "at once", api.streams.deleteStreamSync],
@@ -1499,7 +1523,9 @@ describe("plain streams with their pending message", () => {
       const due = await t.run(async (ctx) => {
         const stream = await ctx.db.get("streamingMessages", streamId);
         const id =
-          stream?.state.kind !== "streaming" && stream?.state.cleanupFnId;
+          (stream?.state.kind === "finished" ||
+            stream?.state.kind === "aborted") &&
+          stream.state.cleanupFnId;
         const fn = id
           ? await ctx.db.system.get("_scheduled_functions", id)
           : null;
