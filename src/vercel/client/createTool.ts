@@ -633,19 +633,6 @@ export function callReplay(
   }
 }
 
-/** An earlier attempt decided the call's approval: it isn't asked again. */
-function approvalDecided(replay: CallReplay): boolean {
-  switch (replay.kind) {
-    case "saved":
-    case "unsaved":
-    case "recorded":
-      return true;
-    case "waiting":
-    case "none":
-      return false;
-  }
-}
-
 type ReplayedExecution =
   | { kind: "run" }
   | { kind: "return"; output: unknown }
@@ -666,11 +653,11 @@ function replayedExecution(replay: CallReplay): ReplayedExecution {
         error: new Error("The saved result of this call was deleted"),
       };
     case "waiting":
+      // Never reached: replayedToolApproval asks a waiting call again, and
+      // the SDK runs no call that waits for approval.
       return {
         kind: "throw",
-        error: new Error(
-          "A replayed step's call waiting for approval doesn't run",
-        ),
+        error: new Error("A call waiting for approval isn't run"),
       };
   }
 }
@@ -893,10 +880,11 @@ type ApprovalArgs = Parameters<typeof resolveToolApproval<ToolSet, Context>>[0];
 
 /**
  * The approval the AI SDK asks of every call, whatever the app configured:
- * `toolApproval`, an entry of it, or a tool's `needsApproval`. A call an
- * earlier attempt decided isn't decided again, and a saved denial is given
- * again, so the SDK sends the model that denial instead of running the
- * call's execute. Any other call is decided as the app configured it.
+ * `toolApproval`, an entry of it, or a tool's `needsApproval`. Only a call no
+ * earlier attempt ran is decided as the app configured it. A saved denial is
+ * given again, so the SDK sends the model that denial instead of running the
+ * call's execute, and a call that asked keeps asking, under its saved
+ * approval id, whatever the app's configuration now says.
  */
 export function replayedToolApproval(
   generation: GenerationState,
@@ -906,10 +894,19 @@ export function replayedToolApproval(
     request: Omit<ApprovalArgs, "toolApproval">,
   ): Promise<ToolApprovalStatus> => {
     const replay = callReplay(generation, request.toolCall.toolCallId);
-    if (replay.kind === "saved" && replay.output.type === "execution-denied") {
-      return { type: "denied", reason: replay.output.reason };
+    switch (replay.kind) {
+      case "saved":
+        if (replay.output.type === "execution-denied") {
+          return { type: "denied", reason: replay.output.reason };
+        }
+        return { type: "not-applicable" };
+      case "unsaved":
+      case "recorded":
+        return { type: "not-applicable" };
+      case "waiting":
+        return { type: "user-approval" };
+      case "none":
+        return resolveToolApproval({ ...request, toolApproval });
     }
-    if (approvalDecided(replay)) return { type: "not-applicable" };
-    return resolveToolApproval({ ...request, toolApproval });
   };
 }

@@ -405,6 +405,35 @@ test("a retry while a tool call waits for approval asks nothing again, and the d
   expect(s.counts).toMatchObject({ model: 2, guarded: 1 });
 });
 
+test("a retry while a tool call waits for approval keeps asking, even when its toolApproval now approves", async () => {
+  const s = await setup(call("guarded"), text("Again"));
+  const replay = (args: object) =>
+    s.run(async (ctx) => {
+      const result = await s.agent.generateText(
+        ctx,
+        { threadId: s.threadId },
+        { ...s.at, ...args },
+      );
+      return result.content.flatMap(
+        (part): { type: string; approvalId?: string }[] => {
+          if (part.type === "tool-approval-request") {
+            return [{ type: part.type, approvalId: part.approvalId }];
+          }
+          if (part.type === "tool-error") return [{ type: part.type }];
+          return [];
+        },
+      );
+    });
+  const asked = await replay({});
+  expect({
+    retried: await replay({ toolApproval: () => "approved" }),
+    counts: s.counts,
+  }).toMatchObject({ retried: asked, counts: { model: 1, guarded: 0 } });
+  expect(asked).toEqual([
+    { type: "tool-approval-request", approvalId: expect.any(String) },
+  ]);
+});
+
 test("a retry waiting for approval returns its request after another agent answers the prompt", async () => {
   const s = await setup(call("guarded"), text("Other"), text("Again"));
   const approvalOf = () =>
