@@ -2060,14 +2060,19 @@ async function turnIn(state: { openStep?: number }) {
 }
 
 test("the turns schema takes an ended turn only with its outcome, and one 0.7.12-beta.0 ended with its request and continuation left on it", async () => {
-  const { t, turnId } = await turnIn({});
-  const end = (fields: object) =>
+  const write = (
+    { t, turnId }: Awaited<ReturnType<typeof turnIn>>,
+    fields: object,
+  ) =>
     t
       .run((ctx) => ctx.db.patch("turns", turnId, fields as never))
       .then(
         () => "written",
         () => "rejected",
       );
+  const ended = await turnIn({});
+  const { t } = ended;
+  const end = (fields: object) => write(ended, fields);
   const requestMessageId = (await t.run((ctx) =>
     ctx.db.query("messages").first(),
   ))!._id;
@@ -2081,7 +2086,9 @@ test("the turns schema takes an ended turn only with its outcome, and one 0.7.12
       requestMessageId,
       continuation: { action: "generate" },
     }),
-    waitingWithoutRequest: await end({ status: "waiting" }),
+    waitingWithoutRequest: await write(await turnIn({}), {
+      status: "waiting",
+    }),
   }).toEqual({
     noOutcome: "rejected",
     outcome: "written",
