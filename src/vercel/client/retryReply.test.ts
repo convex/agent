@@ -655,6 +655,28 @@ test("a retry of a reply waiting on a call that asked nothing asks for approval 
   });
 });
 
+test.each([
+  ["a policy per tool", { ask: "user-approval" as const }],
+  ["a policy function", () => "user-approval" as const],
+])(
+  "a retry of a reply waiting on a call that asked nothing asks for approval if the caller's toolApproval, %s, now asks",
+  async (_, toolApproval) => {
+    const s = await setup(call("ask"));
+    await s.generate();
+    const asked = await s.run(async (ctx) => {
+      const result = await s.agent.generateText(
+        ctx,
+        { threadId: s.threadId },
+        { ...s.at, toolApproval },
+      );
+      return result.content.some(
+        (part) => part.type === "tool-approval-request",
+      );
+    });
+    expect({ asked, model: s.counts.model }).toEqual({ asked: true, model: 1 });
+  },
+);
+
 test.each(["no parent", "the prompt as parent"])(
   "a tool result saved by hand with %s continues the reply",
   async (parent) => {

@@ -426,7 +426,7 @@ function savedApprovals(replay: Resume["replay"]) {
  */
 function toolsAskingAsBefore(
   tools: ToolSet,
-  asked: Map<string, SavedApproval>,
+  asked: (toolCallId: string) => boolean,
 ): ToolSet {
   return Object.fromEntries(
     Object.entries(tools).map(([name, tool]) => [
@@ -438,14 +438,52 @@ function toolsAskingAsBefore(
 
 function needsApprovalAsBefore(
   tool: ToolSet[string],
-  asked: Map<string, SavedApproval>,
+  asked: (toolCallId: string) => boolean,
 ): ToolNeedsApprovalFunction<unknown, unknown> {
   const own = tool.needsApproval;
   return async function (this: ToolSet[string], input, options) {
-    if (asked.has(options.toolCallId)) return true;
+    if (asked(options.toolCallId)) return true;
     if (typeof own === "function") return await own.call(this, input, options);
     return own === true;
   };
+}
+
+type ToolApproval<RUNTIME_CONTEXT> = ToolApprovalConfiguration<
+  ToolSet,
+  RUNTIME_CONTEXT
+>;
+
+/**
+ * The caller's toolApproval, where a call that asked for approval asks again
+ * whatever the caller's policy would now say. Every other call gets the
+ * caller's policy, and a tool the policy doesn't name asks as the tool says.
+ */
+function toolApprovalAsBefore<RUNTIME_CONTEXT>(
+  toolApproval: ToolApproval<RUNTIME_CONTEXT> | undefined,
+  asked: (toolCallId: string) => boolean,
+): ToolApproval<RUNTIME_CONTEXT> | undefined {
+  if (toolApproval === undefined) return undefined;
+  if (typeof toolApproval === "function") {
+    return async (options) =>
+      asked(options.toolCall.toolCallId)
+        ? "user-approval"
+        : await toolApproval(options);
+  }
+  return Object.fromEntries(
+    Object.entries(toolApproval).map(([name, status]) => [
+      name,
+      async (
+        input: unknown,
+        options: Parameters<
+          Extract<typeof status, (...args: never[]) => unknown>
+        >[1],
+      ) => {
+        if (asked(options.toolCallId)) return "user-approval" as const;
+        if (typeof status === "function") return await status(input, options);
+        return status;
+      },
+    ]),
+  );
 }
 
 /** Gives a replayed generateText step's approval requests their saved ids. */
@@ -874,21 +912,18 @@ export async function startTurnGeneration<
         })
       : undefined;
   const wrapped = wrapTools(toolCtx, generation, args.tools);
-  type ToolApproval = ToolApprovalConfiguration<ToolSet, RUNTIME_CONTEXT>;
-  // A finished plain reply's calls wait for the decisions they asked for, even
-  // if toolApproval or needsApproval would now let execute run.
-  const finishedPlainReply = resume?.done === true && turn === undefined;
-  const callerToolApproval = (args as { toolApproval?: ToolApproval })
-    .toolApproval;
-  const approval: { tools: ToolSet; toolApproval: ToolApproval | undefined } =
-    finishedPlainReply
-      ? {
-          tools: toolsAskingAsBefore(wrapped, approvals),
-          toolApproval: undefined,
-        }
-      : { tools: wrapped, toolApproval: callerToolApproval };
+  // A replayed call waits for the decision it asked for, even if toolApproval
+  // or needsApproval would now let execute run. Its approval is decided in the
+  // step prepareStep opened last; a later step may reuse its id.
+  const askedBefore = (toolCallId: string) =>
+    savedApproval(steps.length - 1, toolCallId) !== undefined;
+  const toolApproval = toolApprovalAsBefore(
+    (args as { toolApproval?: ToolApproval<RUNTIME_CONTEXT> }).toolApproval,
+    askedBefore,
+  );
+  const askingTools = toolsAskingAsBefore(wrapped, askedBefore);
   const tools = (
-    claims === undefined ? approval.tools : claims.tools(approval.tools)
+    claims === undefined ? askingTools : claims.tools(askingTools)
   ) as Tools;
   if (turn) {
     const runsExecute = (tool: ToolSet[string] | undefined) =>
@@ -985,7 +1020,7 @@ export async function startTurnGeneration<
     [TURN]?: string;
     regenerate?: boolean;
     replyKey?: string;
-    toolApproval?: ToolApproval;
+    toolApproval?: ToolApproval<RUNTIME_CONTEXT>;
   };
   const include = rawRequestResponseInclude(
     aiCallArgs as {
@@ -1016,7 +1051,7 @@ export async function startTurnGeneration<
       () => !!steps.at(-1)?.replayed && queue.length === 0,
     ],
     tools,
-    toolApproval: approval.toolApproval,
+    toolApproval,
     ...(include ? { include } : {}),
     ...(repair ? { repairToolCall: recordingRepairs(repair, generation) } : {}),
     prepareStep,
