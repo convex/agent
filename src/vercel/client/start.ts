@@ -15,10 +15,9 @@ import {
   type ToolSet,
 } from "ai";
 import type { LanguageModelV4Content } from "@ai-sdk/provider";
-import {
-  convertUint8ArrayToBase64,
-  type Context,
-  type ToolNeedsApprovalFunction,
+import type {
+  Context,
+  ToolNeedsApprovalFunction,
 } from "@ai-sdk/provider-utils";
 import {
   serializeResponseMessages,
@@ -366,7 +365,10 @@ async function replyKeyOf(
   }
   const asked = [args.prompt, args.messages];
   if (output !== undefined) asked.push(output);
-  const input = JSON.stringify(binaryAsBase64(asked));
+  // JSON.stringify writes every ArrayBuffer, such as an image's, as {}.
+  const input = JSON.stringify(asked, (_, value) =>
+    value instanceof ArrayBuffer ? new Uint8Array(value) : value,
+  );
   const digest = await crypto.subtle.digest(
     "SHA-256",
     new TextEncoder().encode(input),
@@ -375,36 +377,6 @@ async function replyKeyOf(
     b.toString(16).padStart(2, "0"),
   ).join("");
   return { key: `${key}:${hash}`, agentOnly: false };
-}
-
-/**
- * The value with each ArrayBuffer, Uint8Array, or Buffer in it as base64.
- * JSON.stringify writes an ArrayBuffer as {}, a Uint8Array with a key per
- * byte, and a Buffer through its toJSON as an array of its bytes, which for a
- * 5 MB image takes hundreds of MB. As JSON.stringify does, any other value's
- * toJSON is called once and what it returns written in its place, so a URL or
- * a Date is written as before and binary data a toJSON returns is base64 too.
- */
-function binaryAsBase64(value: unknown): unknown {
-  const json =
-    value instanceof Uint8Array || !hasToJSON(value) ? value : value.toJSON();
-  if (json instanceof ArrayBuffer) {
-    return convertUint8ArrayToBase64(new Uint8Array(json));
-  }
-  if (json instanceof Uint8Array) return convertUint8ArrayToBase64(json);
-  if (Array.isArray(json)) return json.map(binaryAsBase64);
-  if (typeof json !== "object" || json === null) return json;
-  return Object.fromEntries(
-    Object.entries(json).map(([name, field]) => [name, binaryAsBase64(field)]),
-  );
-}
-
-function hasToJSON(value: unknown): value is { toJSON: () => unknown } {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as { toJSON?: unknown }).toJSON === "function"
-  );
 }
 
 /**

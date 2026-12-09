@@ -759,103 +759,55 @@ test.each(["no parent", "the prompt as parent"])(
   },
 );
 
-test("a prompt's image is hashed without a JSON key per byte", async () => {
-  const s = await setup(text("One"), text("Two"));
-  const ask = (byte: number) =>
-    s.generate({
-      messages: [
-        {
-          role: "user",
-          content: [
-            { type: "image", image: new Uint8Array(3_000_000).fill(byte) },
-          ],
-        },
-      ],
-    });
-  // The replies are the same with a key per byte: only the JSON's length
-  // shows it.
-  const stringify = JSON.stringify;
-  let longest = 0;
-  JSON.stringify = ((...args: Parameters<typeof stringify>) => {
-    const json = stringify(...args);
-    longest = Math.max(longest, json?.length ?? 0);
-    return json;
-  }) as typeof stringify;
-  try {
-    expect([await ask(1), await ask(1), await ask(2)]).toEqual([
-      "One",
-      "One",
-      "Two",
-    ]);
-  } finally {
-    JSON.stringify = stringify;
-  }
-  expect(longest).toBeLessThan(6_000_000);
-});
+const writesItsKey = {
+  toJSON: (key: string) => (key === "a" ? new Uint8Array([7]) : `at ${key}`),
+};
 
-test("a prompt's Buffer image is hashed without its toJSON's array of bytes", async () => {
-  const s = await setup(text("One"));
-  const toJSON = Buffer.prototype.toJSON;
-  let arrays = 0;
-  Buffer.prototype.toJSON = function (this: Buffer) {
-    arrays++;
-    return toJSON.call(this);
-  };
-  try {
-    await s.generate({
-      messages: [
-        {
-          role: "user",
-          content: [{ type: "image", image: Buffer.alloc(16, 1) }],
-        },
-      ],
-    });
-  } finally {
-    Buffer.prototype.toJSON = toJSON;
-  }
-  expect(arrays).toBe(0);
-});
-
-test("a prompt's value whose toJSON returns bytes is hashed without a JSON key per byte", async () => {
-  const s = await setup(text("One"), text("Two"));
-  const ask = (byte: number) =>
-    s.generate({
-      messages: [
-        {
-          role: "user",
-          content: [
-            {
-              type: "text",
-              text: "Go",
-              providerOptions: {
-                custom: {
-                  blob: {
-                    toJSON: () => ({
-                      bytes: new Uint8Array(3_000_000).fill(byte),
-                    }),
-                  },
-                },
-              },
-            },
-          ],
-        },
-      ],
-    });
-  const stringify = JSON.stringify;
-  let longest = 0;
-  JSON.stringify = ((...args: Parameters<typeof stringify>) => {
-    const json = stringify(...args);
-    longest = Math.max(longest, json?.length ?? 0);
-    return json;
-  }) as typeof stringify;
-  try {
-    expect([await ask(1), await ask(1), await ask(2)]).toEqual([
-      "One",
-      "One",
-      "Two",
-    ]);
-  } finally {
-    JSON.stringify = stringify;
-  }
-  expect(longest).toBeLessThan(6_000_000);
-});
+test.each([
+  ["a Buffer", Buffer.from([1, 2, 3])],
+  ["a Uint8Array", new Uint8Array([1, 2, 3])],
+  ["an ArrayBuffer", new Uint8Array([1, 2, 3]).buffer],
+  ["a Date", new Date(0)],
+  ["a URL", new URL("https://example.com/a.png")],
+  ["a toJSON that writes its key", writesItsKey],
+])(
+  "a retry of a prompt with %s returns the reply 0.7.12-beta.0 saved under its key",
+  async (_, value) => {
+    const s = await setup(text("New"));
+    const messages = [
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "Go",
+            providerOptions: { custom: { a: value, b: [value] } },
+          },
+        ],
+      },
+    ];
+    const betaJSON = JSON.stringify([undefined, messages], (_, field) =>
+      field instanceof ArrayBuffer ? new Uint8Array(field) : field,
+    );
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(betaJSON),
+    );
+    const hash = Array.from(new Uint8Array(digest), (b) =>
+      b.toString(16).padStart(2, "0"),
+    ).join("");
+    await s.t.mutation((ctx) =>
+      ctx.runMutation(components.agent.messages.addMessages, {
+        threadId: s.threadId,
+        promptMessageId: s.at.promptMessageId,
+        agentName: "a",
+        replyKey: `text:agent:"a":${hash}`,
+        messages: [{ message: { role: "assistant", content: "Saved" } }],
+      }),
+    );
+    expect({
+      reply: await s.generate({ messages }),
+      model: s.counts.model,
+    }).toEqual({ reply: "Saved", model: 0 });
+  },
+);
