@@ -1063,7 +1063,14 @@ export async function startTurnGeneration<
       () => !!steps.at(-1)?.replayed && queue.length === 0,
     ],
     tools,
-    toolApproval: replayedToolApproval(generation, approval.toolApproval),
+    // A finished plain reply passes no toolApproval, so the AI SDK asks each
+    // tool's needsApproval, which `toolsAskingAsBefore` set above.
+    toolApproval: finishedPlainReply
+      ? undefined
+      : replayedToolApproval(
+          generation,
+          approval.toolApproval as Parameters<typeof replayedToolApproval>[1],
+        ),
     ...(include ? { include } : {}),
     ...(repair ? { repairToolCall: recordingRepairs(repair, generation) } : {}),
     prepareStep,

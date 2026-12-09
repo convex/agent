@@ -11,7 +11,6 @@ import type { FunctionHandle } from "convex/server";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
   mutation,
-  query,
   type MutationCtx,
   type QueryCtx,
 } from "./_generated/server.js";

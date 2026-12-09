@@ -687,7 +687,7 @@ test("a mutation tool call whose result and step content together pass a documen
   const call = async (ctx: ActionCtx, ids: Ids) =>
     (await ctx.runMutation(agent.generations.runMutation, {
       threadId: ids.threadId,
-      handle: await createFunctionHandle(bulkyRef),
+      mutation: await createFunctionHandle(bulkyRef),
       args: { item: "book" },
       turn: ids.turn,
       ...at(ids),
