@@ -20,9 +20,7 @@ import {
 } from "../shared.js";
 import {
   vMessageDoc,
-  vMessageEmbeddingsWithDimension,
   vMessageStatus,
-  vMessageWithMetadataInternal,
   vPaginationResult,
   vProviderOptions,
   vToolContent,
@@ -66,12 +64,13 @@ import {
 } from "./streams.js";
 import { partial } from "convex-helpers/validators";
 import { cancelQueued, heldFrom, turnOfRow, turnsAt } from "./stamps.js";
+import { addMessagesArgs, vOnSaveMessages, vSaved } from "./saveArgs.js";
 import {
   APPROVAL_LOOKUP_MESSAGES,
   planToolCallResponses,
 } from "../approvals.js";
 
-export const vOnSaveMessages = v.optional(v.string());
+export { vOnSaveMessages };
 
 type SavedMessage = {
   kind: OnSaveMessagesArgs["messages"][number]["kind"];
@@ -537,83 +536,13 @@ export const deleteByOrder = mutation({
   },
 });
 
-const addMessagesArgs = {
-  userId: v.optional(v.string()),
-  threadId: v.id("threads"),
-  promptMessageId: v.optional(v.id("messages")),
-  /**
-   * For saves that belong to a run anchored on promptMessageId: if that
-   * message is gone the run is obsolete, so abandon the save instead of
-   * throwing. A caller passing an id that never existed still gets an error.
-   */
-  abandonIfPromptMissing: v.optional(v.boolean()),
-  order: v.optional(v.union(v.number(), v.literal("next"))),
-  // A save made again in the thread by the same user with the same key adds
-  // nothing.
-  idempotencyKey: v.optional(v.string()),
-  agentName: v.optional(v.string()),
-  messages: v.array(vMessageWithMetadataInternal),
-  embeddings: v.optional(vMessageEmbeddingsWithDimension),
-  failPendingSteps: v.optional(v.boolean()),
-  // A pending message to update. If the pending message failed, abort. If it
-  // already succeeded, throw.
-  pendingMessageId: v.optional(v.id("messages")),
-  // The generation saving: stamped on the pending message the save adds.
-  generationId: v.optional(v.string()),
-  // A plain generation's step: its call's replyKey, kept on the rows it saves.
-  replyKey: v.optional(v.string()),
-  // A plain generation's begin: if the prompt has a finished reply with this
-  // replyKey, the save returns that reply and adds nothing.
-  reuseReply: v.optional(v.string()),
-  // The begin of a call with regenerate: true, which deletes the prompt's
-  // finished reply with this key. With legacyAgentName, also one that agent
-  // saved before rows had a replyKey.
-  replaceReply: v.optional(
-    v.object({ key: v.string(), legacyAgentName: v.optional(v.string()) }),
-  ),
-  // A turn's handle: this begin opens the generation that answers the turn.
-  turn: v.optional(v.string()),
-  // With the turn's handle: the turn's generation saving a step, and the
-  // step. A pending message the save adds opens the next step.
-  generation: v.optional(v.number()),
-  step: v.optional(v.number()),
-  // Starts a turn at the saved prompt: the action to schedule.
-  generate: v.optional(v.string()),
-  // if set to true, these messages will not show up in text or vector search
-  // results for the userId
-  hideFromUserIdSearch: v.optional(v.boolean()),
-  // If provided, finish this stream atomically with the message save.
-  // This prevents UI flickering from separate mutations (issue #181).
-  // Failed messages abort it instead.
-  finishStreamId: v.optional(v.id("streamingMessages")),
-  onSaveMessages: vOnSaveMessages,
-  // Starts a stream with the last message, which must be pending.
-  createStream: v.optional(
-    v.object(
-      pick(schema.tables.streamingMessages.validator.fields, [
-        "agentName",
-        "format",
-        "model",
-        "provider",
-        "providerOptions",
-        "toolResultRows",
-      ]),
-    ),
-  ),
-};
 export const addMessages = mutation({
   args: addMessagesArgs,
   handler: async (ctx, args): Promise<Saved> =>
     args.idempotencyKey === undefined
       ? save(ctx, args)
       : saveOnce(ctx, args, args.idempotencyKey),
-  returns: v.object({
-    messages: v.array(vMessageDoc),
-    streamId: v.optional(v.id("streamingMessages")),
-    repeated: v.optional(v.boolean()),
-    // Internal and unstable: what a durable job's generation was handed.
-    resume: v.optional(v.any()),
-  }),
+  returns: vSaved,
 });
 
 export { addMessagesArgs };
@@ -709,13 +638,8 @@ async function save(
         threadId: args.threadId,
       })
     : null;
-  if (
-    args.generate !== undefined ||
-    args.turn !== undefined ||
-    pending?.turnId
-  ) {
-    return generations.save(ctx, args, pending);
-  }
+  if (args.generate !== undefined) return generations.send(ctx, args);
+  if (pending?.turnId) return generations.writeTurnRow(ctx, pending, args);
   const reply = await finishedReply(ctx, args);
   if (reply) {
     const messages = [publicMessage(reply)];
@@ -898,9 +822,6 @@ export async function addMessagesHandler(
     generationId,
     reuseReply: _reuseReply,
     replaceReply,
-    turn: _turn,
-    generation: _generation,
-    step: _step,
     generate: _generate,
     ...rest
   } = args;
@@ -1525,7 +1446,8 @@ export async function endOrphanedReply(
     reply.streamId && (await ctx.db.get("streamingMessages", reply.streamId));
   const turn = await turnOfRow(ctx, reply);
   const hook = reply.turnId
-    ? (turn?.outcome?.onSaveMessages ?? turn?.onSaveMessages)
+    ? ((turn?.status === "ended" ? turn.outcome.onSaveMessages : undefined) ??
+      turn?.onSaveMessages)
     : stream?.onSaveMessages;
   if (!reply.streamId) {
     // A turn's generateText reply has no stream to recover.

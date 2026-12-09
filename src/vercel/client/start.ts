@@ -1237,8 +1237,8 @@ export async function startTurnGeneration<
       const saved = await sendToolJson(
         serialized.messages,
         encodeToolJsonInMessages,
-        (messages) =>
-          ctx.runMutation(component.messages.addMessages, {
+        (messages) => {
+          const save = {
             userId,
             threadId,
             agentName: opts.agentName,
@@ -1252,14 +1252,21 @@ export async function startTurnGeneration<
             onSaveMessages,
             generationId,
             replyKey,
-            ...(turn
-              ? {
-                  turn: turn.handle,
-                  generation: turn.generation,
-                  step,
-                }
-              : { idempotencyKey: `${generationId}:${number}` }),
-          }),
+          };
+          // A turn's generation saves its open step under its handle and
+          // number; a plain generation saves messages.
+          return turn
+            ? ctx.runMutation(component.generations.saveStep, {
+                ...save,
+                turn: turn.handle,
+                generation: turn.generation,
+                step,
+              })
+            : ctx.runMutation(component.messages.addMessages, {
+                ...save,
+                idempotencyKey: `${generationId}:${number}`,
+              });
+        },
       );
       const opened = (saved.resume as { step?: number } | undefined)?.step;
       if (opened !== undefined) queue.push({ step: opened, replayed: false });
