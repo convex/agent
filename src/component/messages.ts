@@ -10,7 +10,10 @@ import { ConvexError, type Infer, type ObjectType } from "convex/values";
 import {
   DEFAULT_MESSAGE_RANGE,
   DEFAULT_RECENT_MESSAGES,
+  callsAnswered,
+  callsAsked,
   extractText,
+  finishesAnswer,
   isTool,
   sorted,
   withDerivedReasoning,
@@ -179,7 +182,7 @@ export async function replaceAnswer(
   }).collect();
   const plain = answering(prompt, rows, (row) => !row.turnId && replaces(row));
   const last = plain.filter((row) => row.status === "success").at(-1);
-  const plainGoes = !!last && finishesAnswer(last);
+  const plainGoes = last !== undefined && finishesAnswer(last.message);
   const deleted = [
     ...(turn ? answering(prompt, rows, (row) => row.turnId === turn) : []),
     ...(plainGoes
@@ -261,19 +264,6 @@ function answering(
     answer.push(row);
   }
   return answer;
-}
-
-function finishesAnswer(row: Doc<"messages">) {
-  const message = row.message;
-  if (message?.role !== "assistant") return false;
-  return (
-    typeof message.content === "string" ||
-    !message.content.some(
-      (part) =>
-        (part.type === "tool-call" && !part.providerExecuted) ||
-        part.type === "tool-approval-request",
-    )
-  );
 }
 
 export async function deleteMessage(
@@ -679,12 +669,27 @@ async function finishedReply(
   ) {
     return null;
   }
-  if (finishesAnswer(reply)) return reply;
+  if (finishesAnswer(reply.message)) return reply;
   // A reply waiting on the app continues once a decision or output answers it.
+  // A tool result the app saved with saveMessage has another parent, or none.
+  // Another reply's or turn's call may reuse a call's id: its result answers
+  // only its own call.
+  const asked = callsAsked([reply.message]);
   for await (const row of after(true, reply.stepOrder)) {
-    if (row.parentMessageId === reply._id) return null;
+    const continuesReply = row.parentMessageId === reply._id;
+    const answered = callsAnswered([reply.message, row.message]);
+    const answersACall =
+      writerOf(row) === "app" && [...asked].some((id) => answered.has(id));
+    if (continuesReply || answersACall) return null;
   }
   return reply;
+}
+
+/** What saved a row: a plain generation's reply, a turn, or the app itself. */
+function writerOf(row: Doc<"messages">): "reply" | "turn" | "app" {
+  if (row.turnId !== undefined) return "turn";
+  if (row.replyKey !== undefined) return "reply";
+  return "app";
 }
 
 export type Saved = {

@@ -6,6 +6,7 @@ import { Agent, createThread, createTool, listStreams } from "../index.js";
 import { app, components } from "./setup.test.js";
 import { mockModel } from "./mockModel.js";
 import type { ActionCtx } from "./types.js";
+import { waitsOnApp } from "../../shared.js";
 
 const usage = {
   inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
@@ -51,7 +52,9 @@ async function setup(...outputs: (LanguageModelV4Content[] | Error)[]) {
           start(c) {
             c.enqueue({ type: "stream-start", warnings: [] });
             for (const part of content) {
-              if (part.type === "tool-call") c.enqueue(part);
+              if (part.type === "tool-call" || part.type === "tool-result") {
+                c.enqueue(part);
+              }
               if (part.type !== "text") continue;
               c.enqueue({ type: "text-start", id: "t" });
               c.enqueue({ type: "text-delta", id: "t", delta: part.text });
@@ -552,14 +555,47 @@ test("a structured-output call at a prompt a prose call answered gets its own re
   });
 });
 
-test.each(["generateText", "streamText"] as const)(
-  "%s: a reply the AI SDK rejects as output isn't returned again",
-  async (method) => {
-    const s = await setup(text("Not JSON"), text('{"n":1}'));
+const searched: LanguageModelV4Content[] = [
+  {
+    type: "tool-call",
+    toolCallId: "search1",
+    toolName: "web_search",
+    input: "{}",
+    providerExecuted: true,
+  },
+  {
+    type: "tool-result",
+    toolCallId: "search1",
+    toolName: "web_search",
+    result: "results",
+  },
+  ...text("Not JSON"),
+];
+
+// An executed call's step is the last when the call may take one step.
+const rejected = {
+  text: { first: text("Not JSON"), steps: 3 },
+  "a provider-executed call": { first: searched, steps: 3 },
+  "an executed call as its last step": { first: call("lookup"), steps: 1 },
+};
+
+test.each([
+  ["generateText", "text"],
+  ["streamText", "text"],
+  ["generateText", "a provider-executed call"],
+  ["streamText", "a provider-executed call"],
+  ["generateText", "an executed call as its last step"],
+  ["streamText", "an executed call as its last step"],
+] as const)(
+  "%s: a reply with %s the AI SDK rejects as output isn't returned again",
+  async (method, reply) => {
+    const { first, steps } = rejected[reply];
+    const s = await setup(first, text('{"n":1}'));
     const object = () =>
       s.run(async (ctx) => {
         const args = {
           ...s.at,
+          stopWhen: isStepCount(steps),
           output: Output.object({ schema: z.object({ n: z.number() }) }),
         };
         if (method === "generateText") {
@@ -576,12 +612,46 @@ test.each(["generateText", "streamText"] as const)(
         return await result.output;
       });
     await expect(object()).rejects.toThrow("No object generated");
+    const replyStatuses = (await s.rows()).slice(1).map((row) => row[1]);
+    expect(new Set(replyStatuses)).toEqual(new Set(["failed"]));
     expect({ output: await object(), model: s.counts.model }).toEqual({
       output: { n: 1 },
       model: 2,
     });
   },
 );
+
+test("a step whose approval was denied waits on nothing before its result is saved", () => {
+  const step = [
+    {
+      role: "assistant" as const,
+      content: [
+        { type: "tool-call", toolCallId: "g1" },
+        { type: "tool-approval-request", toolCallId: "g1", approvalId: "a1" },
+      ],
+    },
+    {
+      role: "tool" as const,
+      content: [
+        { type: "tool-approval-response", approvalId: "a1", approved: false },
+      ],
+    },
+  ];
+  expect(waitsOnApp(step)).toBe(false);
+});
+
+test("a step whose provider-executed call asks for approval doesn't wait on the app", () => {
+  const step = [
+    {
+      role: "assistant" as const,
+      content: [
+        { type: "tool-call", toolCallId: "p1", providerExecuted: true },
+        { type: "tool-approval-request", toolCallId: "p1", approvalId: "a1" },
+      ],
+    },
+  ];
+  expect(waitsOnApp(step)).toBe(false);
+});
 
 test("two agents with one replyKey keep their own replies", async () => {
   const s = await setup(...["Mine", "Other", "New"].map(text));
@@ -603,6 +673,29 @@ test("two runs of the call at once save one reply", async () => {
   ).toHaveLength(1);
 });
 
+test.each(["ask", "guarded"])(
+  "streamText with output keeps a reply that ended on a call to %s",
+  async (tool) => {
+    const s = await setup(call(tool));
+    await s.run(async (ctx) => {
+      const result = await s.agent.streamText(
+        ctx,
+        { threadId: s.threadId },
+        {
+          ...s.at,
+          output: Output.object({ schema: z.object({ n: z.number() }) }),
+        },
+      );
+      await result.consumeStream();
+      await Promise.resolve(result.output).catch(() => {});
+    });
+    expect((await s.rows()).map((row) => row[1])).toEqual([
+      "success",
+      "success",
+    ]);
+  },
+);
+
 test("a retry of a reply waiting for approval doesn't run the tool, even if it no longer needs approval", async () => {
   const s = await setup(call("guarded"));
   const tools = (needsApproval: boolean) => ({
@@ -623,3 +716,190 @@ test("a retry of a reply waiting for approval doesn't run the tool, even if it n
   });
   expect(s.counts).toMatchObject({ model: 1, guarded: 0 });
 });
+
+test("a retry of a reply waiting on a call that asked nothing asks for approval if the tool now needs it", async () => {
+  const s = await setup(call("ask"));
+  await s.generate();
+  const asked = await s.run(async (ctx) => {
+    const result = await s.agent.generateText(
+      ctx,
+      { threadId: s.threadId },
+      {
+        ...s.at,
+        tools: {
+          ask: createTool({
+            inputSchema: z.object({}),
+            needsApproval: true,
+            execute: async () => {
+              s.counts.guarded++;
+              return "ran";
+            },
+          }),
+        },
+      },
+    );
+    return result.content.some((part) => part.type === "tool-approval-request");
+  });
+  expect({ asked, ran: s.counts.guarded, model: s.counts.model }).toEqual({
+    asked: true,
+    ran: 0,
+    model: 1,
+  });
+});
+
+test.each([
+  ["a policy per tool", { ask: "user-approval" as const }],
+  ["a policy function", () => "user-approval" as const],
+])(
+  "a retry of a reply waiting on a call that asked nothing asks for approval if the caller's toolApproval, %s, now asks",
+  async (_, toolApproval) => {
+    const s = await setup(call("ask"));
+    await s.generate();
+    const asked = await s.run(async (ctx) => {
+      const result = await s.agent.generateText(
+        ctx,
+        { threadId: s.threadId },
+        { ...s.at, toolApproval },
+      );
+      return result.content.some(
+        (part) => part.type === "tool-approval-request",
+      );
+    });
+    expect({ asked, model: s.counts.model }).toEqual({ asked: true, model: 1 });
+  },
+);
+
+test("a retry of a reply waiting on a call gets it back when another reply's call to the prompt reuses the call's id", async () => {
+  const s = await setup(
+    [{ type: "tool-call", toolCallId: "call_0", toolName: "ask", input: "{}" }],
+    [
+      {
+        type: "tool-call",
+        toolCallId: "call_0",
+        toolName: "lookup",
+        input: "{}",
+      },
+    ],
+    text("Found"),
+  );
+  await s.generate({ replyKey: "waits" });
+  expect(await s.generate({ replyKey: "looks" })).toBe("Found");
+  const retried = await s.run(async (ctx) => {
+    const result = await s.agent.generateText(
+      ctx,
+      { threadId: s.threadId },
+      { ...s.at, replyKey: "waits" },
+    );
+    return {
+      text: result.text,
+      calls: result.toolCalls.map((part) => part.toolName),
+    };
+  });
+  expect(retried).toEqual({ text: "", calls: ["ask"] });
+  expect(s.counts).toMatchObject({ model: 3, lookup: 1 });
+});
+
+test("a retry of a reply waiting on a call gets it back after the app saves a call that reuses the call's id", async () => {
+  const s = await setup(call("ask"), text("Again"));
+  await s.generate();
+  await s.t.mutation((ctx) =>
+    s.agent.saveMessage(ctx, {
+      threadId: s.threadId,
+      ...s.at,
+      message: {
+        role: "assistant",
+        content: [
+          { type: "tool-call", toolCallId: "ask1", toolName: "ask", input: {} },
+        ],
+      },
+    }),
+  );
+  const retried = await s.run(async (ctx) =>
+    (
+      await s.agent.generateText(ctx, { threadId: s.threadId }, s.at)
+    ).toolCalls.map((part) => part.toolName),
+  );
+  expect({ retried, model: s.counts.model }).toEqual({
+    retried: ["ask"],
+    model: 1,
+  });
+});
+
+test.each(["no parent", "the prompt as parent"])(
+  "a tool result saved by hand with %s continues the reply",
+  async (parent) => {
+    const s = await setup(call("ask"), text("Answered"));
+    await s.generate();
+    await s.t.mutation((ctx) =>
+      s.agent.saveMessage(ctx, {
+        threadId: s.threadId,
+        ...(parent === "no parent" ? {} : s.at),
+        message: {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "ask1",
+              toolName: "ask",
+              output: { type: "text", value: "42" },
+            },
+          ],
+        },
+      }),
+    );
+    expect(await s.generate()).toBe("Answered");
+  },
+);
+
+const writesItsKey = {
+  toJSON: (key: string) => (key === "a" ? new Uint8Array([7]) : `at ${key}`),
+};
+
+test.each([
+  ["a Buffer", Buffer.from([1, 2, 3])],
+  ["a Uint8Array", new Uint8Array([1, 2, 3])],
+  ["an ArrayBuffer", new Uint8Array([1, 2, 3]).buffer],
+  ["a Date", new Date(0)],
+  ["a URL", new URL("https://example.com/a.png")],
+  ["a toJSON that writes its key", writesItsKey],
+])(
+  "a retry of a prompt with %s returns the reply 0.7.12-beta.0 saved under its key",
+  async (_, value) => {
+    const s = await setup(text("New"));
+    const messages = [
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "Go",
+            providerOptions: { custom: { a: value, b: [value] } },
+          },
+        ],
+      },
+    ];
+    const betaJSON = JSON.stringify([undefined, messages], (_, field) =>
+      field instanceof ArrayBuffer ? new Uint8Array(field) : field,
+    );
+    const digest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(betaJSON),
+    );
+    const hash = Array.from(new Uint8Array(digest), (b) =>
+      b.toString(16).padStart(2, "0"),
+    ).join("");
+    await s.t.mutation((ctx) =>
+      ctx.runMutation(components.agent.messages.addMessages, {
+        threadId: s.threadId,
+        promptMessageId: s.at.promptMessageId,
+        agentName: "a",
+        replyKey: `text:agent:"a":${hash}`,
+        messages: [{ message: { role: "assistant", content: "Saved" } }],
+      }),
+    );
+    expect({
+      reply: await s.generate({ messages }),
+      model: s.counts.model,
+    }).toEqual({ reply: "Saved", model: 0 });
+  },
+);

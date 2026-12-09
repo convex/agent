@@ -3,6 +3,9 @@ import type { MessageDoc } from "./validators.js";
 type MessagePartLike = {
   type: string;
   text?: string;
+  providerExecuted?: boolean;
+  toolCallId?: string;
+  approvalId?: string;
 };
 
 type MessageLike =
@@ -21,6 +24,86 @@ export function isTool(message: MessageLike) {
     (message.role === "assistant" &&
       Array.isArray(message.content) &&
       message.content.some((c) => c.type === "tool-call"))
+  );
+}
+
+/**
+ * An assistant message that ends its reply: it has no call or approval request
+ * the app has to answer.
+ */
+export function finishesAnswer(message: MessageLike | undefined): boolean {
+  if (message === undefined || message.role !== "assistant") return false;
+  return callsAsked([message]).size === 0;
+}
+
+/**
+ * Whether a step's messages leave a call or an approval request the app has to
+ * answer: a call they ask that they don't answer.
+ */
+export function waitsOnApp(messages: readonly MessageLike[]): boolean {
+  const answered = callsAnswered(messages);
+  return [...callsAsked(messages)].some((id) => !answered.has(id));
+}
+
+/**
+ * The calls these messages ask the app to run or decide on: each tool call a
+ * provider doesn't run itself. An approval request asks about its call, so it
+ * asks the app exactly when its call does.
+ */
+export function callsAsked(
+  messages: readonly (MessageLike | undefined)[],
+): Set<string | undefined> {
+  return new Set(
+    partsOf(messages)
+      .filter(
+        (part) => part.type === "tool-call" && part.providerExecuted !== true,
+      )
+      .map((part) => part.toolCallId),
+  );
+}
+
+/** The approval requests these messages ask the app: one per call it asks. */
+export function approvalsAsked(
+  messages: readonly (MessageLike | undefined)[],
+): MessagePartLike[] {
+  const asked = callsAsked(messages);
+  return partsOf(messages).filter(
+    (part) =>
+      part.type === "tool-approval-request" && asked.has(part.toolCallId),
+  );
+}
+
+/**
+ * The calls these messages answer: a tool result answers its call, and an
+ * approval response the call its request names. The AI SDK saves the result
+ * of an approved or denied call on the next generation.
+ */
+export function callsAnswered(
+  messages: readonly (MessageLike | undefined)[],
+): Set<string | undefined> {
+  const parts = partsOf(messages);
+  const responded = new Set(
+    parts
+      .filter((part) => part.type === "tool-approval-response")
+      .map((part) => part.approvalId),
+  );
+  return new Set(
+    parts.flatMap((part) => {
+      if (part.type === "tool-result") return [part.toolCallId];
+      if (
+        part.type === "tool-approval-request" &&
+        responded.has(part.approvalId)
+      ) {
+        return [part.toolCallId];
+      }
+      return [];
+    }),
+  );
+}
+
+function partsOf(messages: readonly (MessageLike | undefined)[]) {
+  return messages.flatMap((message) =>
+    Array.isArray(message?.content) ? message.content : [],
   );
 }
 
