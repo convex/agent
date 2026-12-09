@@ -839,7 +839,7 @@ export async function startTurnGeneration<
     content: [],
     repairs: new Map(),
     ran: new Set(),
-    replay: { kind: "live" },
+    replay: { kind: "approved" },
   };
   // The SDK's verdict on each repair: a call it refused is invalid.
   const contentOf = (step: StepResult<ToolSet, RUNTIME_CONTEXT>) =>
@@ -915,8 +915,8 @@ export async function startTurnGeneration<
       const reruns = calls
         .filter(
           (call) =>
-            replayedExecution(callReplay(generation, call.toolCallId)).kind ===
-            "run",
+            replayedExecution(callReplay(generation.replay, call.toolCallId))
+              .kind === "run",
         )
         .some((call) =>
           repairs

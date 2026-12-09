@@ -34,6 +34,7 @@ import {
   type GenerationState,
   type RecordedOutputs,
   type SavedStep,
+  type StepReplay,
 } from "./durable.js";
 
 const MIGRATION_URL = "node_modules/@convex-dev/agent/MIGRATION.md";
@@ -663,15 +664,18 @@ type CallReplay =
   | { kind: "awaitingOutput" }
   /** The open step's call whose mutation committed: what it returned. */
   | { kind: "recorded"; output: unknown }
+  /**
+   * An approved call, run under its claim: its claim holds what an earlier
+   * attempt's mutation recorded, if one committed.
+   */
+  | { kind: "claimed" }
   /** A call no earlier attempt ran. */
   | { kind: "none" };
 
-export function callReplay(
-  generation: GenerationState,
-  toolCallId: string,
-): CallReplay {
-  const { replay } = generation;
+export function callReplay(replay: StepReplay, toolCallId: string): CallReplay {
   switch (replay.kind) {
+    case "approved":
+      return { kind: "claimed" };
     case "saved": {
       const output = replay.step.outputs.get(toolCallId);
       if (output !== undefined) return { kind: "saved", output };
@@ -705,6 +709,7 @@ export function replayedExecution(replay: CallReplay): ReplayedExecution {
   switch (replay.kind) {
     case "none":
     case "awaitingOutput":
+    case "claimed":
       return { kind: "run" };
     case "recorded":
       return { kind: "return", output: replay.output };
@@ -775,7 +780,7 @@ export function wrapTools(
             ) {
               generation.ran.add(options.toolCallId);
               const replayed = replayedExecution(
-                callReplay(generation, options.toolCallId),
+                callReplay(generation.replay, options.toolCallId),
               );
               switch (replayed.kind) {
                 case "return":
@@ -796,7 +801,7 @@ export function wrapTools(
           : function (input: unknown, options: ToolExecutionOptions<any>) {
               generation.ran.add(options.toolCallId);
               const replayed = replayedExecution(
-                callReplay(generation, options.toolCallId),
+                callReplay(generation.replay, options.toolCallId),
               );
               switch (replayed.kind) {
                 case "return":
@@ -814,7 +819,7 @@ export function wrapTools(
       // carry every output type, such as `content`, back through formatting.
       const toModelOutput = tool.toModelOutput;
       out.toModelOutput = (options: ModelOutputOptions) => {
-        const replay = callReplay(generation, options.toolCallId);
+        const replay = callReplay(generation.replay, options.toolCallId);
         if (replay.kind === "saved") return replay.output;
         if (toModelOutput !== undefined) {
           return toModelOutput.call(out, options as never);
@@ -897,9 +902,9 @@ export async function recordedOutputs(
  * left out of the tool set, and a kept tool without an execute is the app's
  * own, whose calls wait for the client's output. The AI SDK decides by tool,
  * not by call, whether a call runs or waits, so a kept tool without an
- * execute is stood in for only in a step where each of its calls has a
- * result. Before the first step every stand-in is in the tool set, for the
- * calls a continuation approved.
+ * execute is stood in for only in a step where each of its calls is
+ * answered without the client. Before the first step every stand-in is in
+ * the tool set, for the calls a continuation approved.
  */
 export function standInTools(
   ctx: Pick<ToolCtx, "runQuery">,
@@ -911,15 +916,15 @@ export function standInTools(
 ): { tools: ToolSet; byStep: Set<string>[] } {
   const byStep = plan.steps.map((step, at) => {
     const saved: SavedStep | undefined = plan.saved[at];
-    return standInNames(callsIn(step.content), tools, (toolCallId) =>
+    return standInNames(
+      callsIn(step.content),
+      tools,
       saved !== undefined
-        ? saved.outputs.has(toolCallId)
-        : recorded.has(toolCallId),
+        ? { kind: "saved", step: saved }
+        : { kind: "open", recorded },
     );
   });
-  // An approved call runs before the first step, its record found by its
-  // claim as it runs.
-  const approved = standInNames(approvedCalls, tools, () => false);
+  const approved = standInNames(approvedCalls, tools, { kind: "approved" });
   const names = new Set([...approved, ...byStep.flatMap((step) => [...step])]);
   const standIns: ToolSet = {};
   for (const name of names) {
@@ -927,7 +932,7 @@ export function standInTools(
       inputSchema: jsonSchema({}),
       execute: async (_input: unknown, options) => {
         generation.ran.add(options.toolCallId);
-        const replay = callReplay(generation, options.toolCallId);
+        const replay = callReplay(generation.replay, options.toolCallId);
         const replayed = replayedExecution(replay);
         switch (replayed.kind) {
           case "return":
@@ -942,7 +947,7 @@ export function standInTools(
         }
       },
       toModelOutput: (options) => {
-        const replay = callReplay(generation, options.toolCallId);
+        const replay = callReplay(generation.replay, options.toolCallId);
         if (replay.kind === "saved") return replay.output;
         // A removed tool's formatting is gone and a cut-off step saved none.
         const format = formatter(tools, name);
@@ -970,6 +975,7 @@ function unavailable(name: string, replay: CallReplay): Error {
     case "deleted":
     case "awaitingApproval":
     case "recorded":
+    case "claimed":
       return new Error(`The tool ${name} is no longer available`);
   }
 }
@@ -977,14 +983,33 @@ function unavailable(name: string, replay: CallReplay): Error {
 type ToolCall = { toolCallId: string; toolName: string };
 
 /**
- * The names among `calls` that a stand-in answers: each removed tool's, and
- * each kept tool's without an execute whose calls all have a result. A tool
- * with an execute replays its own calls.
+ * Whether a call's output is answered without the client: what it gave the
+ * model, or what its mutation recorded, under its step or its claim.
+ */
+function answersWithoutClient(replay: CallReplay): boolean {
+  switch (replay.kind) {
+    case "saved":
+    case "recorded":
+    case "claimed":
+      return true;
+    case "deleted":
+    case "awaitingApproval":
+    case "awaitingOutput":
+    case "none":
+      return false;
+  }
+}
+
+/**
+ * The names among `calls`, made in `replay`'s step, that a stand-in answers:
+ * each removed tool's, and each kept tool's without an execute whose calls
+ * are all answered without the client. A tool with an execute replays its
+ * own calls.
  */
 function standInNames(
   calls: ToolCall[],
   tools: ToolSet,
-  hasResult: (toolCallId: string) => boolean,
+  replay: StepReplay,
 ): Set<string> {
   const names = new Set<string>();
   for (const name of new Set(calls.map((call) => call.toolName))) {
@@ -993,7 +1018,9 @@ function standInNames(
     const standsIn =
       current === undefined ||
       (current.execute === undefined &&
-        callsOfName.every((call) => hasResult(call.toolCallId)));
+        callsOfName.every((call) =>
+          answersWithoutClient(callReplay(replay, call.toolCallId)),
+        ));
     if (standsIn) names.add(name);
   }
   return names;
@@ -1004,8 +1031,9 @@ type ApprovalArgs = Parameters<typeof resolveToolApproval<ToolSet, Context>>[0];
 /**
  * The approval the AI SDK asks of every call, whatever the app configured:
  * `toolApproval`, an entry of it, or a tool's `needsApproval`. Only a call no
- * earlier attempt ran, or one it left waiting for the client's output, is
- * decided as the app configured it. A saved denial is
+ * earlier attempt ran, one it left waiting for the client's output, or an
+ * approved call the SDK checks again before running it, is decided as the
+ * app configured it. A saved denial is
  * given again, so the SDK sends the model that denial instead of running the
  * call's execute, and a call that asked keeps asking, under its saved
  * approval id, whatever the app's configuration now says.
@@ -1017,7 +1045,7 @@ export function replayedToolApproval(
   return async (
     request: Omit<ApprovalArgs, "toolApproval">,
   ): Promise<ToolApprovalStatus> => {
-    const replay = callReplay(generation, request.toolCall.toolCallId);
+    const replay = callReplay(generation.replay, request.toolCall.toolCallId);
     switch (replay.kind) {
       case "saved":
         if (replay.output.type === "execution-denied") {
@@ -1031,6 +1059,7 @@ export function replayedToolApproval(
         return { type: "user-approval" };
       case "none":
       case "awaitingOutput":
+      case "claimed":
         return resolveToolApproval({ ...request, toolApproval });
     }
   };

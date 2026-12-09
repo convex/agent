@@ -3177,6 +3177,68 @@ test("a continuation that dies after its approved mutation committed, then a ret
   });
 });
 
+test("a continuation that dies after its approved mutation committed, then a retry whose tool lost its execute, gives the call's recorded result", async () => {
+  const run =
+    (model: MockModel, toolSet: ToolSet = tools) =>
+    async (ctx: ActionCtx, ids: Ids) => {
+      const r = await chat.streamText(
+        ctx,
+        { threadId: ids.threadId },
+        { ...turnOf(ids), model, tools: toolSet, stopWhen: stepCountIs(3) },
+        deltas,
+      );
+      await r.consumeStream();
+    };
+  const clientPlace = {
+    ...tools,
+    approvedPlace: tool({ inputSchema: z.object({ item: z.string() }) }),
+  };
+  job.push(
+    run(scripted(asking)),
+    run(scripted(answer("Never."))),
+    run(scripted(answer("Done.")), clientPlace),
+  );
+  const s = await waiting(custom);
+  const real = chat.component;
+  const messages = new Proxy(real.messages, {
+    get: (target, key) =>
+      key === "answerApprovals"
+        ? (real.messages as Record<string, unknown>).missing
+        : (target as Record<string | symbol, unknown>)[key],
+  });
+  chat.component = new Proxy(real, {
+    get: (target, key) =>
+      key === "messages"
+        ? messages
+        : (target as Record<string | symbol, unknown>)[key],
+  });
+  try {
+    await s.approve(custom);
+    await s.drain();
+  } finally {
+    chat.component = real;
+  }
+  const retried = await s.retry();
+  await s.drain();
+  expect({
+    retried,
+    orders: (await s.orders()).map((o) => o.item),
+    outputs: (await s.docs()).flatMap((m) =>
+      Array.isArray(m.message?.content)
+        ? m.message.content.flatMap((p) =>
+            p.type === "tool-result" ? [p.output] : [],
+          )
+        : [],
+    ),
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    retried: true,
+    orders: ["book"],
+    outputs: [{ type: "text", value: "placed book" }],
+    last: ["assistant", "success", "Done."],
+  });
+});
+
 test("a failed row at the request's order doesn't keep the last decision with generate from starting the turn", async () => {
   const t = createTest();
   const threadId = await t.mutation((ctx) =>

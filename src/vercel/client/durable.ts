@@ -198,6 +198,11 @@ export type RecordedOutputs = Map<string, { output: unknown }>;
 
 /** What the running step has from an earlier attempt of its generation. */
 export type StepReplay =
+  /**
+   * Before the first step: the calls running are a continuation's approved
+   * calls, each under its claim, which records its mutation.
+   */
+  | { kind: "approved" }
   /** A step no earlier attempt reached: its calls run. */
   | { kind: "live" }
   /** A step an earlier attempt saved: none of its calls runs again. */
