@@ -1,5 +1,105 @@
 # Changelog
 
+## 0.7.12-beta.1
+
+### Patch Changes
+
+- An approved execute call that ran before a crash keeps its "may have taken
+  effect" result, so later turns don't tell the model it was auto-denied.
+
+- File and reasoning-file data over 64 KiB saved from an action, base64
+  included, now goes to file storage, as a model's generated files do, so a
+  reply or durable step with files past 1 MiB saves, runs its tools and replays.
+
+- A step's tool results are saved as one tool message each, so a step whose tool
+  results total more than 1 MiB saves, streams and retries. A message keeps at
+  most 512 KiB of files and tool result values inline, and a step's messages at
+  most 4 MiB of them; a result past that is kept in file storage, as are results
+  past 128 KiB per step in stream deltas, and a mutation tool's recorded result
+  over 32 KiB. Approved calls answered in one decision share one message's
+  budget.
+
+  A tool result kept in file storage reaches UIMessages with an empty `output`
+  (or `errorText`) and its URL in
+  `resultProviderMetadata.convexAgent.storedValue`. Before, a result up to 1 MiB
+  stayed inline in `output`. The model reads the whole value, and gets an error
+  result if a stored value's file was deleted.
+
+  Requires `convex` 1.48 or newer.
+
+- A stopped reply's writer saving its step late leaves only the rows it saved,
+  however many the stop's fill wrote.
+
+- A durable retry replays a tool call that already ran from its saved or
+  recorded result, without running it or asking for approval again, even after a
+  deploy removed its tool or `execute`. A replayed call whose saved result was
+  deleted, or that a `toolApproval` policy approved when its step ran, isn't
+  asked for approval again, and a cut-off step's call that never ran still is. A
+  call a `toolApproval` policy denied replays as the same denial, where the
+  model got an empty result.
+
+- `streamText` with `output` keeps a reply waiting on a tool call, and a retried
+  reply never runs a tool that is waiting for approval.
+
+  A tool result saved by hand with `saveMessage` continues the reply that called
+  the tool.
+
+- An `idempotencyKey` is scoped by the `userId` the save passes, not the
+  thread's owner; an empty key is refused; and `messages.getSavedMessages` takes
+  `pendingMessageId`, so a repeated keyed fill no longer embeds again.
+
+- A stream whose reply a save finished is listed as `saved`, with the status of
+  the reply the save wrote, even if a stop or timeout ended the stream first,
+  and the React hooks skip it when their query lists that status. A query that
+  lists only some statuses passes the same `statuses` to the hook.
+  `useUIMessages` no longer shows a reply twice when it was saved with citations
+  or streamed data parts, and no longer drops a finished stream because a saved
+  message happens to have the same text.
+
+- `useSmoothText` no longer goes blank when a text is replaced in the same
+  millisecond as its last update, or cut back to a shorter text that starts with
+  what it shows. Characters that arrive in the same millisecond now count toward
+  the next rate measurement.
+
+- A stop no longer fails while its writer is still adding deltas: it ends the
+  stream only, and the reply it stops is filled with everything it streamed in a
+  transaction of its own, while the stream keeps showing in the reply's place.
+
+- A stopped reply ends with the stop's reason whatever ends it first, a late
+  save that writes no reply leaves the stop's filled rows in place, and
+  `streams.list` with `statuses: ["streaming"]` keeps showing a stopped stream
+  until its reply is filled.
+
+- A stop shows what the reply streamed right away and a late save by its writer
+  replaces it, an ended stream stops showing as streaming, `useSmoothText` shows
+  a replaced text, and stream sources show once.
+
+- A tool value or `toolMetadata` that Convex can't hold as a field, such as one
+  with a `$ref` key, is kept as text in Convex's JSON encoding, as a tool result
+  in file storage already is. NaN, the infinities and -0 in it read back
+  unchanged, where they read back as `null`, and a bigint or bytes no longer
+  make the save throw. `listUIMessages` flags such text `"convex"` in
+  `toolJson`; `useUIMessages` and `decodeUIMessageToolJson` read it, and the
+  plain JSON text 0.7.12-beta.0 saved.
+
+- A durable job that returns with its step open ends the turn failed, and one
+  that crashed unseen is noticed at the thread's next send.
+
+- A durable turn's generation begins and saves its steps through
+  `generations.begin` and `generations.saveStep`; `messages.addMessages` no
+  longer takes `turn`, `generation` or `step`. `generations.runMutation` takes
+  the tool's mutation as `mutation`, where 0.7.12-beta.0 took `handle`. A
+  durable job that started before the deploy calls the component with the old
+  arguments and fails its step: let running replies finish before deploying, or
+  run `retryGeneration` on the ones that fail.
+
+- The component's `turns` schema is a union on `status`: a waiting turn has its
+  request, an ended turn has its outcome, and ending a turn removes its request
+  and continuation. Rows written by 0.7.12-beta.0 still validate.
+
+- `useUIMessages` no longer shows a finished stream twice when a later
+  generation in the turn saved it.
+
 ## 0.7.12-beta.0
 
 ### Patch Changes
