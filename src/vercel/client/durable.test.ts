@@ -3000,6 +3000,70 @@ test("a middle step's rows deleted, then a retry: no step number is reused, no e
   });
 });
 
+test("a step's saved result deleted, then a retry whose tool needs approval: the replayed call isn't asked for approval or run", async () => {
+  const again = scripted("Done.");
+  const died = diesAfter("book");
+  const asking = createTool({
+    inputSchema: z.object({}),
+    needsApproval: true,
+    execute: async () => {
+      ran.push("lookup");
+      return "found";
+    },
+  });
+  job.push(
+    async (ctx, ids) => {
+      void died
+        .run(
+          ctx,
+          ids,
+          scripted(
+            toolStep([{ id: "l0", tool: "lookup" }]),
+            toolStep([{ id: "p1", tool: "hold", input: { item: "book" } }]),
+          ),
+        )
+        .catch(() => {});
+      await died.began;
+      throw new Error("job died mid-tool");
+    },
+    async (ctx, ids) => {
+      const r = await chat.streamText(
+        ctx,
+        { threadId: ids.threadId },
+        {
+          ...turnOf(ids),
+          model: again,
+          tools: { ...tools, lookup: asking },
+          stopWhen: stepCountIs(6),
+        },
+        deltas,
+      );
+      await r.consumeStream();
+    },
+  );
+  const s = await sent(custom);
+  await s.drain();
+  const result = (await s.docs()).find((d) => d.message?.role === "tool")!;
+  await s.t.mutation((ctx) =>
+    ctx.runMutation(components.agent.messages.deleteByIds, {
+      messageIds: [result._id],
+    }),
+  );
+  const retried = await s.retry();
+  await s.drain();
+  expect({
+    retried,
+    calls: calls(again),
+    lookups: ran.filter((name) => name === "lookup").length,
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    retried: true,
+    calls: 1,
+    lookups: 1,
+    last: ["assistant", "success", "Done."],
+  });
+});
+
 test("after a newer send replaced the waiting turn, its approved calls record under the step that asked for them, so the new turn's call reusing an id runs", async () => {
   const s = await askingTwo();
   const [first, second] = s.approvals;

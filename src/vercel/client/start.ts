@@ -37,7 +37,14 @@ import {
   getProviderName,
   type ModelOrMetadata,
 } from "../../shared.js";
-import { wrapTools, type ToolCtx } from "./createTool.js";
+import {
+  callReplay,
+  recordedOutputs,
+  replayedToolApproval,
+  standInTools,
+  wrapTools,
+  type ToolCtx,
+} from "./createTool.js";
 import type { Agent } from "../index.js";
 import { assert, omit } from "convex-helpers";
 import { saveInputMessages } from "./saveInputMessages.js";
@@ -54,7 +61,9 @@ import {
   stepModels,
   TURN,
   type GenerationState,
+  type RecordedOutputs,
   type Resume,
+  type StepReplay,
 } from "./durable.js";
 import {
   encodeToolJsonInMessages,
@@ -812,7 +821,7 @@ export async function startTurnGeneration<
     content: [],
     repairs: new Map(),
     ran: new Set(),
-    known: plan?.known[0] ?? new Map(),
+    replay: { kind: "live" },
   };
   // The SDK's verdict on each repair: a call it refused is invalid.
   const contentOf = (step: StepResult<ToolSet, RUNTIME_CONTEXT>) =>
@@ -847,7 +856,27 @@ export async function startTurnGeneration<
         })
       : undefined;
   const wrapped = wrapTools(toolCtx, generation, args.tools);
-  const tools = (claims ? claims.tools(wrapped) : wrapped) as Tools;
+  const current = (claims ? claims.tools(wrapped) : wrapped) ?? {};
+  const openStep = resume?.steps?.[0]?.step;
+  const recorded: RecordedOutputs = plan
+    ? await recordedOutputs(toolCtx, generation, plan, openStep)
+    : new Map();
+  const standIns = plan
+    ? standInTools(generation, plan, current, recorded)
+    : { tools: {}, byStep: [] };
+  const tools = { ...current, ...standIns.tools } as Tools;
+  // Called once its turn's step is known: a replayed step's calls give the
+  // model what they gave it, and the open step's committed calls what their
+  // mutations recorded.
+  const stepReplay = (at: number): StepReplay => {
+    if (plan !== undefined && steps[at]?.replayed === true) {
+      return { kind: "saved", step: plan.saved[at] };
+    }
+    if (openStep !== undefined && generation.step === openStep) {
+      return { kind: "open", recorded };
+    }
+    return { kind: "live" };
+  };
   if (turn) {
     const runsExecute = (tool: ToolSet[string] | undefined) =>
       !!tool?.execute && !(MUTATION in tool);
@@ -856,9 +885,12 @@ export async function startTurnGeneration<
       "repairToolCall" in args || "experimental_repairToolCall" in args;
     let heldStep: number | undefined;
     generation.beforeCalls = async (calls) => {
-      const { step, known } = generation;
+      const { step } = generation;
+      // A call an earlier attempt has anything for doesn't run again.
       const reruns = calls
-        .filter((call) => !known.has(call.toolCallId))
+        .filter(
+          (call) => callReplay(generation, call.toolCallId).kind === "none",
+        )
         .some((call) =>
           repairs
             ? Object.values(wrapped).some(runsExecute)
@@ -907,7 +939,18 @@ export async function startTurnGeneration<
         (await ends(new Error("The turn ended or was retried")));
       generation.step = steps[at].step;
     }
-    generation.known = plan?.known[at] ?? new Map();
+    generation.replay = stepReplay(at);
+    // The AI SDK has no per-step tools: it reads this step's after
+    // prepareStep, from the call's own tool set.
+    for (const name of Object.keys(standIns.tools)) {
+      if (standIns.byStep[at]?.has(name)) {
+        (tools as ToolSet)[name] = standIns.tools[name];
+      } else if (Object.hasOwn(current, name)) {
+        (tools as ToolSet)[name] = current[name];
+      } else {
+        delete (tools as ToolSet)[name];
+      }
+    }
     const chosen = await chosenPrepareStep?.(step as never);
     // A plain step the app's prepareStep chose no model for keeps the AI SDK
     // call's, which may wrap args.model.
@@ -917,7 +960,7 @@ export async function startTurnGeneration<
       // A replayed step's calls were made: their tools stay callable,
       // whatever tools the app's step settings name.
       ...(plan?.steps[at] && {
-        activeTools: Object.keys(tools ?? {}),
+        activeTools: Object.keys(tools),
         toolChoice: "auto" as const,
       }),
       ...(stepModel !== undefined && { model: modelFor(at, stepModel) }),
@@ -972,6 +1015,14 @@ export async function startTurnGeneration<
       () => !!steps.at(-1)?.replayed && queue.length === 0,
     ],
     tools,
+    toolApproval: replayedToolApproval(
+      generation,
+      (
+        aiCallArgs as {
+          toolApproval?: Parameters<typeof replayedToolApproval>[1];
+        }
+      ).toolApproval,
+    ),
     ...(include ? { include } : {}),
     ...(repair ? { repairToolCall: recordingRepairs(repair, generation) } : {}),
     prepareStep,

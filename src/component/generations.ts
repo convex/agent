@@ -11,6 +11,7 @@ import type { FunctionHandle } from "convex/server";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
   mutation,
+  query,
   type MutationCtx,
   type QueryCtx,
 } from "./_generated/server.js";
@@ -90,7 +91,7 @@ async function turnOf(
  * refused. A plain caller, with no handle, has none.
  */
 export async function runnerOf(
-  ctx: MutationCtx,
+  ctx: QueryCtx,
   args: { threadId: Id<"threads">; turn?: string; generation?: number },
 ): Promise<Turn | null> {
   if (args.turn === undefined) return null;
@@ -414,10 +415,13 @@ async function endReturned(
     await endTurn(ctx, turn, failed, error, how);
   } else if (failure) {
     await endTurn(ctx, turn, failed, failure.reason, how);
+  } else if (turn.openStep !== undefined) {
+    // It returned with its step open, as a retry whose stopWhen ends before
+    // it does: a retry may answer it.
+    await endTurn(ctx, turn, failed, UNANSWERED, how);
   } else {
     // Its last save closed its step: it answered.
-    const reason = turn.openStep === undefined ? ANSWERED : UNANSWERED;
-    await endTurn(ctx, turn, "answered", reason, how);
+    await endTurn(ctx, turn, "answered", ANSWERED, how);
   }
 }
 
@@ -807,7 +811,7 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
     prompt = doc;
   }
   // Turns at the prompt's order, and waiting turns before it, end. Both use
-  // the sending call's hook. No live turn at another order is read.
+  // the sending call's hook.
   const waiting = await ctx.db
     .query("turns")
     .withIndex("threadId_status_order", (q) =>
@@ -825,6 +829,18 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
       hook: rest.onSaveMessages,
     });
   }
+  // Every live turn of the thread is read, at any order: a job that crashed
+  // with no stream left to time out, before its begin or after its
+  // generation ended, is noticed only here, and its turn runs again or ends
+  // as a stream's timeout would do. A live turn whose job didn't crash is
+  // left as it is.
+  const live = await ctx.db
+    .query("turns")
+    .withIndex("threadId_status_order", (q) =>
+      q.eq("threadId", rest.threadId).eq("status", "live"),
+    )
+    .collect();
+  for (const turn of live) await crashed(ctx, turn);
   // A retry reaches only a prompt's newest turn. A continuation's prompt is
   // its anchor. The prompt's open turns ended above.
   for (const old of await turnsAt(ctx, prompt._id)) {
@@ -1314,6 +1330,32 @@ export const callKey = mutation({
       });
     }
     return callKey;
+  },
+});
+
+/**
+ * What a call's mutation returned in the runner's open step, if it ran: a
+ * retry replays it for a call whose tool it no longer has.
+ */
+export const recordedOutput = query({
+  args: {
+    threadId: v.id("threads"),
+    turn: v.string(),
+    generation: v.number(),
+    step: v.number(),
+    toolCallId: v.string(),
+  },
+  returns: v.union(v.null(), v.object({ output: v.any() })),
+  handler: async (ctx, args) => {
+    const turn = await runnerOf(ctx, args);
+    if (turn?.openStep !== args.step) return null;
+    const record = await ctx.db
+      .query("records")
+      .withIndex("key", (q) =>
+        q.eq("key", `${stepKey(turn._id, args.step)}:${args.toolCallId}`),
+      )
+      .first();
+    return record && { output: record.output };
   },
 });
 

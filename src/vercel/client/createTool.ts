@@ -1,4 +1,8 @@
-import type { JSONObject } from "@ai-sdk/provider";
+import type {
+  JSONObject,
+  JSONValue,
+  LanguageModelV4Content,
+} from "@ai-sdk/provider";
 import type {
   Context,
   Experimental_SandboxSession,
@@ -8,10 +12,12 @@ import type {
   FlexibleSchema,
   ModelMessage,
   Tool,
+  ToolApprovalStatus,
   ToolExecutionOptions,
   ToolSet,
 } from "ai";
-import { tool } from "ai";
+import { jsonSchema, tool } from "ai";
+import { resolveToolApproval } from "ai/internal";
 import type {
   DefaultFunctionArgs,
   FunctionReference,
@@ -24,11 +30,14 @@ import { createFunctionHandle } from "convex/server";
 import {
   acceptedContent,
   APPROVED,
+  callsIn,
   GENERATION,
   recordable,
   MUTATION,
   type Approved,
   type GenerationState,
+  type RecordedOutputs,
+  type SavedStep,
 } from "./durable.js";
 
 const MIGRATION_URL = "node_modules/@convex-dev/agent/MIGRATION.md";
@@ -584,6 +593,107 @@ function keyOf(
   };
 }
 
+/** What an earlier attempt has for a call of the running step. */
+type CallReplay =
+  /** A replayed step's call: what it gave the model, from its saved rows. */
+  | { kind: "saved"; output: ToolResultOutput }
+  /**
+   * A replayed step's call with no saved result that isn't waiting for
+   * approval: its result was deleted, or a client's output never came.
+   */
+  | { kind: "unsaved" }
+  /** A replayed step's call its saved rows left waiting for approval. */
+  | { kind: "waiting" }
+  /** The open step's call whose mutation committed: what it returned. */
+  | { kind: "recorded"; output: unknown }
+  /** A call no earlier attempt ran. */
+  | { kind: "none" };
+
+export function callReplay(
+  generation: GenerationState,
+  toolCallId: string,
+): CallReplay {
+  const { replay } = generation;
+  switch (replay.kind) {
+    case "saved": {
+      const output = replay.step.outputs.get(toolCallId);
+      if (output !== undefined) return { kind: "saved", output };
+      if (replay.step.waiting.has(toolCallId)) return { kind: "waiting" };
+      return { kind: "unsaved" };
+    }
+    case "open": {
+      const record = replay.recorded.get(toolCallId);
+      if (record !== undefined) {
+        return { kind: "recorded", output: record.output };
+      }
+      return { kind: "none" };
+    }
+    case "live":
+      return { kind: "none" };
+  }
+}
+
+/** An earlier attempt decided the call's approval: it isn't asked again. */
+function approvalDecided(replay: CallReplay): boolean {
+  switch (replay.kind) {
+    case "saved":
+    case "unsaved":
+    case "recorded":
+      return true;
+    case "waiting":
+    case "none":
+      return false;
+  }
+}
+
+type ReplayedExecution =
+  | { kind: "run" }
+  | { kind: "return"; output: unknown }
+  | { kind: "throw"; error: unknown };
+
+/** What a call's execute does on a retry: only a call that never ran runs. */
+function replayedExecution(replay: CallReplay): ReplayedExecution {
+  switch (replay.kind) {
+    case "none":
+      return { kind: "run" };
+    case "recorded":
+      return { kind: "return", output: replay.output };
+    case "saved":
+      return savedExecution(replay.output);
+    case "unsaved":
+      return {
+        kind: "throw",
+        error: new Error("The saved result of this call was deleted"),
+      };
+    case "waiting":
+      return {
+        kind: "throw",
+        error: new Error(
+          "A replayed step's call waiting for approval doesn't run",
+        ),
+      };
+  }
+}
+
+/**
+ * A saved result as the call's execute gives it back. An error rethrows its
+ * recorded text, which the SDK sends as it is.
+ */
+function savedExecution(output: ToolResultOutput): ReplayedExecution {
+  switch (output.type) {
+    case "text":
+    case "json":
+    case "content":
+      return { kind: "return", output: output.value };
+    case "error-text":
+    case "error-json":
+      return { kind: "throw", error: output.value };
+    case "execution-denied":
+      // A denial has no value: toolApproval gives it again before execute.
+      return { kind: "return", output: undefined };
+  }
+}
+
 export function wrapTools(
   ctx: ToolCtx,
   generation: GenerationState,
@@ -606,17 +716,7 @@ export function wrapTools(
       }
       const out: Tool = { ...own };
       const reruns = !(MUTATION in tool);
-      // A replayed step's calls give the model what they gave it, errors
-      // included, with toModelOutput applied once; a crashed step's
-      // unrecorded calls run again. An error rethrows its recorded text, which
-      // the SDK sends as it is.
-      const replayed = (toolCallId: string) => {
-        const known = generation.known.get(toolCallId);
-        if (known?.type === "error-text" || known?.type === "error-json") {
-          throw known.value;
-        }
-        return known && { output: "value" in known ? known.value : undefined };
-      };
+      // A replayed call's toModelOutput is applied once.
       out.execute = (
         yieldsOutputs(execute)
           ? async function* (
@@ -624,10 +724,17 @@ export function wrapTools(
               options: ToolExecutionOptions<any>,
             ) {
               generation.ran.add(options.toolCallId);
-              const known = replayed(options.toolCallId);
-              if (known) {
-                yield known.output;
-                return;
+              const replayed = replayedExecution(
+                callReplay(generation, options.toolCallId),
+              );
+              switch (replayed.kind) {
+                case "return":
+                  yield replayed.output;
+                  return;
+                case "throw":
+                  throw replayed.error;
+                case "run":
+                  break;
               }
               if (reruns) generation.executed = true;
               yield* execute.call(
@@ -638,11 +745,16 @@ export function wrapTools(
             }
           : function (input: unknown, options: ToolExecutionOptions<any>) {
               generation.ran.add(options.toolCallId);
-              try {
-                const known = replayed(options.toolCallId);
-                if (known) return Promise.resolve(known.output);
-              } catch (error) {
-                return Promise.reject(error);
+              const replayed = replayedExecution(
+                callReplay(generation, options.toolCallId),
+              );
+              switch (replayed.kind) {
+                case "return":
+                  return Promise.resolve(replayed.output);
+                case "throw":
+                  return Promise.reject(replayed.error);
+                case "run":
+                  break;
               }
               if (reruns) generation.executed = true;
               return execute.call(out, input, options);
@@ -656,12 +768,148 @@ export function wrapTools(
           toolCallId: string;
           input: unknown;
           output: unknown;
-        }) =>
-          generation.known.get(options.toolCallId) ??
-          toModelOutput.call(out, options as never);
+        }) => {
+          const replay = callReplay(generation, options.toolCallId);
+          if (replay.kind === "saved") return replay.output;
+          return toModelOutput.call(out, options as never);
+        };
       }
       output[name] = out;
     }
   }
   return output;
+}
+
+/**
+ * The current tool's toModelOutput, for a tool that lost its execute. It is
+ * bound to its tool: `createTool`'s toModelOutput reads the ctx from `this`.
+ */
+function formatter(tools: ToolSet, name: string) {
+  if (!Object.hasOwn(tools, name)) return undefined;
+  return tools[name].toModelOutput?.bind(tools[name]);
+}
+
+/** A result's model output when no tool formats it. */
+function unformatted(output: unknown): ToolResultOutput {
+  if (typeof output === "string") return { type: "text", value: output };
+  return { type: "json", value: (output ?? null) as JSONValue };
+}
+
+type ReplayPlan = {
+  steps: { content: LanguageModelV4Content[] }[];
+  saved: SavedStep[];
+};
+
+/**
+ * What the open step's mutations recorded for its calls, by call: the open
+ * step follows the saved ones in `plan.steps`.
+ */
+export async function recordedOutputs(
+  ctx: ToolCtx,
+  generation: GenerationState,
+  plan: ReplayPlan,
+  openStep: number | undefined,
+): Promise<RecordedOutputs> {
+  const recorded: RecordedOutputs = new Map();
+  const { component, threadId, turn } = generation;
+  if (turn === undefined || openStep === undefined) return recorded;
+  const openSteps = plan.steps.slice(plan.saved.length);
+  for (const call of openSteps.flatMap((step) => callsIn(step.content))) {
+    const record = await ctx.runQuery(component.generations.recordedOutput, {
+      threadId,
+      turn: turn.handle,
+      generation: turn.generation,
+      step: openStep,
+      toolCallId: call.toolCallId,
+    });
+    if (record !== null) recorded.set(call.toolCallId, record);
+  }
+  return recorded;
+}
+
+/**
+ * Stand-ins for the tools of an earlier attempt's calls that ran but that this
+ * call's tools can't replay: ones it lacks, or that lost their execute. A
+ * stand-in gives a call what it gave the model and refuses any other. The AI
+ * SDK takes a tool by name, not by call, so `byStep[at]` names the stand-ins
+ * step `at` uses: in any other step, a call to a tool without an execute
+ * waits for the client's output.
+ */
+export function standInTools(
+  generation: GenerationState,
+  plan: ReplayPlan,
+  tools: ToolSet,
+  recorded: RecordedOutputs,
+): { tools: ToolSet; byStep: Set<string>[] } {
+  const byStep = plan.steps.map(() => new Set<string>());
+  for (const [at, { content }] of plan.steps.entries()) {
+    const saved: SavedStep | undefined = plan.saved[at];
+    for (const call of callsIn(content)) {
+      const current = Object.hasOwn(tools, call.toolName)
+        ? tools[call.toolName]
+        : undefined;
+      // Its own tool's execute replays it.
+      if (current?.execute !== undefined) continue;
+      const hasResult =
+        saved !== undefined
+          ? saved.outputs.has(call.toolCallId)
+          : recorded.has(call.toolCallId);
+      // A kept tool without an execute leaves a call without a result
+      // waiting for the client's output.
+      if (current === undefined || hasResult) byStep[at].add(call.toolName);
+    }
+  }
+  const names = new Set(byStep.flatMap((step) => [...step]));
+  const standIns: ToolSet = {};
+  for (const name of names) {
+    standIns[name] = tool({
+      inputSchema: jsonSchema({}),
+      execute: async (_input: unknown, { toolCallId }) => {
+        generation.ran.add(toolCallId);
+        const replayed = replayedExecution(callReplay(generation, toolCallId));
+        switch (replayed.kind) {
+          case "return":
+            return replayed.output;
+          case "throw":
+            throw replayed.error;
+          case "run":
+            throw new Error(`The tool ${name} is no longer available`);
+        }
+      },
+      toModelOutput: (options) => {
+        const replay = callReplay(generation, options.toolCallId);
+        if (replay.kind === "saved") return replay.output;
+        // A removed tool's formatting is gone and a cut-off step saved none.
+        const format = formatter(tools, name);
+        if (format !== undefined) return format(options as never);
+        return unformatted(options.output);
+      },
+    });
+  }
+  return { tools: standIns, byStep };
+}
+
+type ApprovalArgs = Parameters<typeof resolveToolApproval<ToolSet, Context>>[0];
+
+/**
+ * The approval the AI SDK asks of every call, whatever the app configured:
+ * `toolApproval`, an entry of it, or a tool's `needsApproval`. A call an
+ * earlier attempt decided isn't decided again, and a saved denial is given
+ * again, so the SDK sends the model that denial instead of running the
+ * call's execute. Any other call is decided as the app configured it.
+ */
+export function replayedToolApproval(
+  generation: GenerationState,
+  toolApproval: ApprovalArgs["toolApproval"],
+) {
+  return async (
+    request: Omit<ApprovalArgs, "toolApproval">,
+  ): Promise<ToolApprovalStatus> => {
+    const replay = callReplay(generation, request.toolCall.toolCallId);
+    if (replay.kind === "saved" && replay.output.type === "execution-denied") {
+      return { type: "denied", reason: replay.output.reason };
+    }
+    if (approvalDecided(replay)) return { type: "not-applicable" };
+    return resolveToolApproval({ ...request, toolApproval });
+  };
 }

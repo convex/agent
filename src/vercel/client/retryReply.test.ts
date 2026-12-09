@@ -523,3 +523,24 @@ test("two runs of the call at once save one reply", async () => {
     (await s.rows()).filter((r) => r[0] === "assistant" && r[1] === "success"),
   ).toHaveLength(1);
 });
+
+test("a retry of a reply waiting for approval doesn't run the tool, even if it no longer needs approval", async () => {
+  const s = await setup(call("guarded"));
+  const tools = (needsApproval: boolean) => ({
+    guarded: createTool({
+      inputSchema: z.object({}),
+      needsApproval: async () => needsApproval,
+      execute: async () => {
+        s.counts.guarded++;
+        return "guarded";
+      },
+    }),
+  });
+  await s.generate({ tools: tools(true) });
+  await s.generate({ tools: tools(false) });
+  await s.generate({
+    tools: tools(false),
+    toolApproval: { guarded: "approved" },
+  });
+  expect(s.counts).toMatchObject({ model: 1, guarded: 0 });
+});
