@@ -975,6 +975,7 @@ export async function startTurnGeneration<
         responseMessages?: ModelMessage[];
       }
     | { object: GenerateObjectResult<unknown> };
+  let seen = 0;
   const persist = async <TOOLS extends ToolSet>(
     toSave: ToSave<TOOLS>,
     createPendingMessage: boolean | undefined,
@@ -1052,15 +1053,19 @@ export async function startTurnGeneration<
             onSaveMessages,
             generationId,
             replyKey,
+            // A save made again after one whose reply was lost gets what that
+            // one committed: a turn's is named by its step, a plain one's by
+            // how many saves before it the generation saw commit.
             ...(turn
               ? {
                   turn: turn.handle,
                   generation: turn.generation,
                   step,
                 }
-              : {}),
+              : { idempotencyKey: `${generationId}:${seen}` }),
           }),
       );
+      seen += 1;
       const opened = (saved.resume as { step?: number } | undefined)?.step;
       if (opened !== undefined) queue.push({ step: opened, replayed: false });
       const lastMessage = saved.messages.at(-1);

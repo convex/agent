@@ -2592,6 +2592,72 @@ test("a plain start() generation's step save that fails can be saved again by th
   });
 });
 
+test("a plain start() generation's step save that commits but whose reply is lost can be saved again by the app: the retry returns what committed (#608)", async () => {
+  const t = createTest();
+  const threadId = await t.mutation((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  const { messageId: promptMessageId } = await t.mutation((ctx) =>
+    chat.saveMessage(ctx, { threadId, prompt: "Go." }),
+  );
+  const answered = await t.action(async (ctx) => {
+    let loseOnce = false;
+    const lossy = {
+      ...ctx,
+      runMutation: async (ref: never, args: { messages?: unknown }) => {
+        const result = await ctx.runMutation(ref, args as never);
+        if (loseOnce && args.messages) {
+          loseOnce = false;
+          throw new Error("socket hang up");
+        }
+        return result;
+      },
+    } as ActionCtx;
+    const { args, save } = await chat.start(
+      lossy,
+      {
+        promptMessageId,
+        model: scripted(
+          toolStep([{ id: "p0", tool: "place", input: { item: "book" } }]),
+          "Done.",
+        ),
+      },
+      { threadId },
+    );
+    loseOnce = true;
+    const r = streamText({
+      ...args,
+      onStepEnd: async (step) => {
+        const more = step.finishReason === "tool-calls";
+        await save({ step }, more).catch(() => save({ step }, more));
+      },
+    });
+    return r.text;
+  });
+  const rows = (
+    await t.query((ctx) =>
+      ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+        threadId,
+        order: "asc",
+      }),
+    )
+  ).page.map((m) => [m.message?.role, m.status]);
+  expect({
+    answered,
+    rows,
+    orders: (await t.run((ctx) => ctx.db.query("orders").collect())).length,
+  }).toEqual({
+    answered: "Done.",
+    rows: [
+      ["user", "success"],
+      ["assistant", "success"],
+      ["tool", "success"],
+      ["assistant", "success"],
+    ],
+    orders: 1,
+  });
+});
+
 test("a plain start() generation whose step save commits but whose reply is lost, failed by the app, leaves no pending message", async () => {
   const t = createTest();
   const threadId = await t.mutation((ctx) =>
