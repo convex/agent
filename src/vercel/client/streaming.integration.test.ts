@@ -751,11 +751,12 @@ describe("Fallback Behavior", () => {
       );
       expect(result).toBe(true);
 
+      // Until their fill, stopped streams list with the live ones, aborted.
       const streaming = await ctx.runQuery(components.agent.streams.list, {
         threadId,
         statuses: ["streaming"],
       });
-      expect(streaming).toHaveLength(0);
+      expect(streaming.map((s) => s.status)).toEqual(["aborted", "aborted"]);
 
       const aborted = await ctx.runQuery(components.agent.streams.list, {
         threadId,

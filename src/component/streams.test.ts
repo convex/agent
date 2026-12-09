@@ -1710,6 +1710,155 @@ describe("plain streams with their pending message", () => {
     });
     expect(await rows()).toEqual([["assistant", "failed", "Theirs, saved."]]);
   });
+  describe("a stopped reply's late save that writes no reply keeps every row its stop filled", () => {
+    async function filledStop() {
+      vi.useFakeTimers();
+      const t = initConvexTest();
+      const streamed = await streamedReply(t, [
+        ...cutStep,
+        { type: "text-end", id: "t" },
+        {
+          type: "tool-input-available",
+          toolCallId: "a",
+          toolName: "lookup",
+          input: {},
+        },
+        { type: "tool-output-available", toolCallId: "a", output: "Found." },
+      ]);
+      await t.mutation(api.streams.abort, {
+        streamId: streamed.streamId,
+        reason: "Stopped",
+      });
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      const rows = async () =>
+        (
+          await t.run((ctx) =>
+            ctx.db
+              .query("messages")
+              .withIndex("threadId_status_tool_order_stepOrder")
+              .collect(),
+          )
+        )
+          .filter((m) => m.message?.role !== "user")
+          .sort((a, b) => a.stepOrder - b.stepOrder)
+          .map((m) => [m.message?.role, m.status, m.text]);
+      const filled = [
+        ["assistant", "failed", "Theirs."],
+        ["tool", "failed", undefined],
+      ];
+      expect(await rows()).toEqual(filled);
+      return { t, ...streamed, rows, filled };
+    }
+    test("when its prompt is gone", async () => {
+      const { t, threadId, prompt, reply, rows, filled } = await filledStop();
+      await t.run((ctx) =>
+        ctx.db.delete("messages", prompt._id as Id<"messages">),
+      );
+      const saved = await t.mutation(api.messages.addMessages, {
+        threadId,
+        promptMessageId: prompt._id as Id<"messages">,
+        pendingMessageId: reply._id as Id<"messages">,
+        abandonIfPromptMissing: true,
+        messages: [{ message: { role: "assistant", content: "Late." } }],
+      });
+      expect(saved.messages).toEqual([]);
+      expect(await rows()).toEqual(filled);
+    });
+    test("when it carries no messages", async () => {
+      const { t, threadId, reply, rows, filled } = await filledStop();
+      await t.mutation(api.messages.addMessages, {
+        threadId,
+        pendingMessageId: reply._id as Id<"messages">,
+        messages: [],
+      });
+      expect(await rows()).toEqual(filled);
+    });
+  });
+  test("a stopped reply its writer saves as a success before the stop's fill ends stopped", async () => {
+    vi.useFakeTimers();
+    const t = initConvexTest();
+    const { threadId, prompt, reply, streamId } = await streamedReply(
+      t,
+      cutStep,
+    );
+    await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      promptMessageId: prompt._id as Id<"messages">,
+      pendingMessageId: reply._id as Id<"messages">,
+      messages: [{ message: { role: "assistant", content: "Theirs, saved." } }],
+    });
+    const ended = async () => {
+      const [row] = await t.query(api.messages.getMessagesByIds, {
+        messageIds: [reply._id as Id<"messages">],
+      });
+      return [row?.status, row?.error, row?.text];
+    };
+    expect(await ended()).toEqual(["failed", "Stopped", "Theirs, saved."]);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await ended()).toEqual(["failed", "Stopped", "Theirs, saved."]);
+  });
+  test("list shows a stopped stream awaiting its fill to a caller asking for streaming ones only", async () => {
+    const t = initConvexTest();
+    const { threadId, streamId } = await streamedReply(t, cutStep);
+    await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+    const listed = async (statuses: ("streaming" | "aborted")[]) =>
+      (await t.query(api.streams.list, { threadId, statuses })).map((s) => [
+        s.streamId,
+        s.status,
+      ]);
+    expect(await listed(["streaming"])).toEqual([[streamId, "aborted"]]);
+    expect(await listed(["streaming", "aborted"])).toEqual([
+      [streamId, "aborted"],
+    ]);
+  });
+  test("a finished stream an orphan's ending holds for its fill awaits it with no deletion scheduled", async () => {
+    vi.useFakeTimers();
+    const t = initConvexTest();
+    const { threadId, prompt, streamId } = await streamedReply(t, cutStep);
+    await t.mutation(api.streams.finish, { streamId });
+    const state = () =>
+      t.run(
+        async (ctx) => (await ctx.db.get("streamingMessages", streamId))?.state,
+      );
+    expect((await state())?.kind).toBe("finished");
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      promptMessageId: prompt._id as Id<"messages">,
+      failPendingSteps: true,
+      messages: [],
+    });
+    expect(await state()).toEqual({
+      kind: "awaitingFill",
+      reason: "Restarting",
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await state()).toBeNull();
+  });
+  test("a restart that ends a stopped reply before the stop's fill ends it stopped, with what it streamed", async () => {
+    vi.useFakeTimers();
+    const t = initConvexTest();
+    const { threadId, prompt, reply, streamId } = await streamedReply(
+      t,
+      cutStep,
+    );
+    await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      promptMessageId: prompt._id as Id<"messages">,
+      failPendingSteps: true,
+      messages: [],
+    });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    const [row] = await t.query(api.messages.getMessagesByIds, {
+      messageIds: [reply._id as Id<"messages">],
+    });
+    expect([row?.status, row?.error, row?.text]).toEqual([
+      "failed",
+      "Stopped",
+      "Theirs.",
+    ]);
+  });
   test("a stopped reply's row an app edited after the fill keeps the edit when its writer saves the step late", async () => {
     vi.useFakeTimers();
     const t = initConvexTest();

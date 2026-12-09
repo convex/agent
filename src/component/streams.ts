@@ -314,6 +314,20 @@ export async function createStream(
   return streamId;
 }
 
+/**
+ * The stream states each public status lists. A stream awaiting its reply's
+ * fill reads as "aborted", and is listed with the live ones too: it shows in
+ * the reply's place until the fill writes what it streamed into the reply.
+ */
+const LISTED: Record<
+  StreamMessage["status"],
+  Doc<"streamingMessages">["state"]["kind"][]
+> = {
+  streaming: ["streaming", "awaitingFill"],
+  finished: ["finished"],
+  aborted: ["aborted", "awaitingFill"],
+};
+
 export const list = query({
   args: {
     threadId: v.id("threads"),
@@ -330,17 +344,11 @@ export const list = query({
   },
   returns: v.array(vStreamMessage),
   handler: async (ctx, args) => {
-    // By default, a stream awaiting its reply's fill is listed with the live
-    // ones, to show in that reply's place until the fill writes what it
-    // streamed into the reply. Asked for, it is one of the aborted ones.
-    const kinds: Doc<"streamingMessages">["state"]["kind"][] =
-      args.statuses === undefined
-        ? ["streaming", "awaitingFill"]
-        : args.statuses.flatMap((status) =>
-            status === "aborted" ? ["aborted", "awaitingFill"] : [status],
-          );
+    const kinds = new Set(
+      (args.statuses ?? ["streaming"]).flatMap((status) => LISTED[status]),
+    );
     const messages = await mergedStream(
-      kinds.map((kind) =>
+      [...kinds].map((kind) =>
         stream(ctx.db, schema)
           .query("streamingMessages")
           .withIndex("threadId_state_order_stepOrder", (q) =>
@@ -494,9 +502,12 @@ async function stopStream(
 
 /**
  * Ends the reply a stop left pending, filled with what its stream carried, in
- * one transaction. Until then the stream is listed with the live ones and
- * shows in the pending reply's place, so the reply never shows blank. Its
- * writer adds no delta once the stop committed.
+ * one transaction. Its writer adds no delta once the stop committed. Until
+ * then the stream is listed with the live ones, in the pending reply's place.
+ * Whatever ends the reply first, like the writer's save or a restart, ends it
+ * with the stop's reason (stopOf), and that ending's own fill, if any, writes
+ * what streamed. A reply this fill can't read the stream for in one
+ * transaction is filled by a later one, or ends unfilled.
  */
 export const _endStoppedReply = internalMutation({
   args: { streamId: v.id("streamingMessages") },
@@ -582,26 +593,27 @@ export async function settleStream(
 }
 
 /**
- * Ends the stream of a reply an orphan's ending fails, leaving its deletion
- * to the reply's fill, which reads its deltas: a deletion scheduled before,
- * like a stop's, is called off.
+ * Holds the stream of a reply an orphan's ending fails for the reply's fill,
+ * which reads its deltas and then schedules its deletion: a deletion scheduled
+ * before is called off.
  */
 export async function holdForFill(
   ctx: MutationCtx,
   stream: Doc<"streamingMessages">,
   reason: string,
 ) {
-  if (stream.state.kind === "streaming") {
-    await settleStream(ctx, stream, { kind: "awaitingFill", reason });
-    return;
-  }
-  if (stream.state.kind === "awaitingFill") return;
-  const { cleanupFnId } = stream.state;
-  const cleanup =
-    cleanupFnId &&
-    (await ctx.db.system.get("_scheduled_functions", cleanupFnId));
-  if (cleanup && cleanup.state.kind === "pending") {
-    await ctx.scheduler.cancel(cleanup._id);
+  switch (stream.state.kind) {
+    case "streaming":
+      await settleStream(ctx, stream, { kind: "awaitingFill", reason });
+      return;
+    case "awaitingFill":
+      return;
+    case "finished":
+    case "aborted":
+      await cancelQueued(ctx, stream.state.cleanupFnId);
+      await ctx.db.patch("streamingMessages", stream._id, {
+        state: { kind: "awaitingFill", reason },
+      });
   }
 }
 

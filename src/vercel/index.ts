@@ -1215,7 +1215,8 @@ export class Agent<
     args: {
       threadId: string;
       streamArgs: StreamArgs | undefined;
-      // By default, only streaming messages are included.
+      // By default, only streaming ones. "streaming" also includes a stopped
+      // stream awaiting its reply's fill, reported as "aborted".
       includeStatuses?: ("streaming" | "finished" | "aborted")[];
     },
   ): Promise<SyncStreamsReturnValue | undefined> {

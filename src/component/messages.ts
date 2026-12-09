@@ -962,20 +962,6 @@ export async function addMessagesHandler(
       ...(await restartPending(ctx, pendingMessages, pendingMessageId)),
     );
   }
-  // An orphan's fill stood in for what the writer had streamed from the row
-  // this save fills on, and the writer's own save replaces it: the rows the
-  // fill wrote after that row go, and this save's messages follow the row.
-  if (pendingMessage?.filledFrom) {
-    for (const row of await rowsAt(ctx, pendingMessage, "failed")) {
-      if (
-        row.filledFrom === pendingMessage.filledFrom &&
-        row.stepOrder > pendingMessage.stepOrder
-      ) {
-        await deleteMessage(ctx, row);
-        saved.push({ kind: "delete", doc: row });
-      }
-    }
-  }
   const finishing = finishStreamId
     ? await getInScope(ctx, "streamingMessages", finishStreamId, { threadId })
     : null;
@@ -1036,6 +1022,7 @@ export async function addMessagesHandler(
   const parentMessageId = promptMessageId ?? pendingMessage?.parentMessageId;
   const toReturn: Doc<"messages">[] = [];
   let streamId: Id<"streamingMessages"> | undefined;
+  let standIns: Doc<"messages">[] = [];
   if (embeddings) {
     assert(
       embeddings.vectors.length === messages.length,
@@ -1093,18 +1080,14 @@ export async function addMessagesHandler(
           `Trying to update a message that failed: ${pendingMessageId}`;
         messageDoc.status = "failed";
         messageDoc.error = error;
-      } else if (
-        (finishing?.state.kind === "aborted" ||
-          finishing?.state.kind === "awaitingFill") &&
-        pendingMessage.streamId === finishing._id &&
-        messageDoc.status !== "failed"
-      ) {
-        // A save that would finish its reply's stream after something else
-        // aborted it, like a stop, ends the reply as stopped.
-        fail = true;
-        error = finishing.state.reason;
-        messageDoc.status = "failed";
-        messageDoc.error = error;
+      } else if (messageDoc.status !== "failed") {
+        const stop = await stopOf(ctx, pendingMessage);
+        if (stop !== null) {
+          fail = true;
+          error = stop;
+          messageDoc.status = "failed";
+          messageDoc.error = error;
+        }
       }
       await changeRefcount(
         ctx,
@@ -1126,7 +1109,31 @@ export async function addMessagesHandler(
         "replace",
       );
       await endRowStream(ctx, pendingMessage, messageDoc);
+      standIns = await standInsAfter(ctx, pendingMessage);
       const replaced = (await ctx.db.get("messages", pendingMessage._id))!;
+      toReturn.push(replaced);
+      saved.push({ kind: "update", doc: replaced });
+      continue;
+    }
+    // A pending message is the next step's, which no stand-in is this save's.
+    const standIn =
+      message.status === "pending" ? undefined : standIns.shift();
+    if (standIn !== undefined) {
+      await changeRefcount(ctx, standIn.fileIds ?? [], message.fileIds ?? []);
+      await writeMessage(
+        ctx,
+        standIn,
+        {
+          ...messageDoc,
+          order: standIn.order,
+          stepOrder: standIn.stepOrder,
+          turnId: stamp?.turnId,
+          step: stamp?.step,
+          filledFrom: stamp?.filledFrom,
+        },
+        "replace",
+      );
+      const replaced = (await ctx.db.get("messages", standIn._id))!;
       toReturn.push(replaced);
       saved.push({ kind: "update", doc: replaced });
       continue;
@@ -1186,6 +1193,10 @@ export async function addMessagesHandler(
     toReturn.push(inserted);
     saved.push({ kind: "insert", doc: inserted });
   }
+  for (const row of standIns) {
+    await deleteMessage(ctx, row);
+    saved.push({ kind: "delete", doc: row });
+  }
   await orders.save();
   // Atomically finish the stream if requested, preventing UI flickering
   // from separate mutations for message save and stream finish (issue #181).
@@ -1217,6 +1228,31 @@ export async function addMessagesHandler(
     messages: toReturn.map(publicMessage),
     ...(streamId ? { streamId } : {}),
   };
+}
+
+/**
+ * Why a stop ended the pending reply's stream, or null. A stop ends only the
+ * stream, leaving it awaiting the reply's fill, so whatever ends the reply
+ * first reads the stop here and ends it stopped.
+ */
+async function stopOf(ctx: QueryCtx, reply: Doc<"messages">) {
+  if (reply.streamId === undefined) return null;
+  const stream = await ctx.db.get("streamingMessages", reply.streamId);
+  return stream?.state.kind === "awaitingFill" ? stream.state.reason : null;
+}
+
+/**
+ * The rows an orphan's fill wrote after the reply, in order. They stand in for
+ * what its writer streamed, so the writer's save of the reply supersedes them.
+ */
+async function standInsAfter(ctx: QueryCtx, reply: Doc<"messages">) {
+  const { filledFrom } = reply;
+  if (filledFrom === undefined) return [];
+  return (await rowsAt(ctx, reply, "failed"))
+    .filter(
+      (row) => row.filledFrom === filledFrom && row.stepOrder > reply.stepOrder,
+    )
+    .sort((a, b) => a.stepOrder - b.stepOrder);
 }
 
 /** The pending messages at an order: few, as each generation has one. */
@@ -1460,21 +1496,22 @@ export const finalizeGeneration = mutation({
 
 /**
  * Ends a pending reply that its writer won't end: a retry's, one whose stream
- * timed out or is deleted, or a stopped one whose writer is gone. Its stream is
- * aborted and the row failed here. The row keeps the stream as its mark: what
- * the stream carried follows in a transaction of its own, _fillEnded, which
- * reports the reply to the hook its stream started with, once. A stop fills
- * it `now` instead, so the reply it ends never shows without what it streamed,
- * unless the stream is larger than this transaction has left to read.
+ * timed out or is deleted, or a stopped one. Its stream is held for the fill
+ * and the row failed here, with the stop's reason if a stop ended the stream.
+ * The row keeps the stream as its mark: what the stream carried follows in a
+ * transaction of its own, _fillEnded, which reports the reply to the hook its
+ * stream started with, once. A stop's ending fills it `now` instead, unless
+ * the stream is larger than this transaction has left to read.
  * A durable turn's reply is reported to the turn's hook instead: the call
  * that ended the turn, or the one that sent it.
  */
 export async function endOrphanedReply(
   ctx: MutationCtx,
   reply: Doc<"messages">,
-  error: string,
+  reason: string,
   fill: "now" | "later" = "later",
 ) {
+  const error = (await stopOf(ctx, reply)) ?? reason;
   const stream =
     reply.streamId && (await ctx.db.get("streamingMessages", reply.streamId));
   const turn = await turnOfRow(ctx, reply);
