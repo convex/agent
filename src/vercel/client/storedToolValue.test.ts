@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { isStepCount } from "ai";
 import type { ModelMessage, StepResult, ToolSet } from "ai";
 import type { LanguageModelV4Content } from "@ai-sdk/provider";
@@ -23,13 +23,20 @@ import { inlineBudget } from "../fileMaterialization.js";
 import { toUIMessages } from "../UIMessages.js";
 import { fetchContextMessages } from "./search.js";
 import { saveMessages } from "./messages.js";
-import { components, initConvexTest } from "./setup.test.js";
+import { components, initConvexTest, limitDocumentSize } from "./setup.test.js";
 import { DeltaStreamer } from "./streaming.js";
 import type { ActionCtx } from "./types.js";
 
 const big = (n = 600_000) => "x".repeat(n);
 
 const isStored = (item: unknown) => savedValueOf(item).kind === "stored";
+
+beforeEach(() => {
+  limitDocumentSize();
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 const doc = (message: MessageDoc["message"]) => ({ message }) as MessageDoc;
 const outputsOf = (docs: { message?: MessageDoc["message"] }[]) =>
@@ -216,6 +223,7 @@ describe("a tool result too large for a document", () => {
         output,
         inlineBudget(),
       );
+      expect(isStored(stored)).toBe(true);
       const [loaded] = await loadStoredToolOutputs(ctx, components.agent, [
         doc({
           role: "tool",

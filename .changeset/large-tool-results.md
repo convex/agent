@@ -12,6 +12,6 @@ KiB. Approved calls answered in one decision share one message's budget.
 A tool result kept in file storage reaches UIMessages with an empty `output` (or
 `errorText`) and its URL in `resultProviderMetadata.convexAgent.storedValue`.
 Before, a result up to 1 MiB stayed inline in `output`. The model reads the
-whole value, and an error result for a stored value whose file was deleted.
+whole value, and gets an error result if a stored value's file was deleted.
 
 Requires `convex` 1.48 or newer.

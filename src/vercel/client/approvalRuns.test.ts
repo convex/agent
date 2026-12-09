@@ -293,9 +293,13 @@ test("six approved 200 KB results answered in one decision keep its row under a 
     items,
     "placeMedium",
   );
-  await continueAt(messageId);
+  const model = textModel("Done.");
+  await continueAt(messageId, model);
   expect(placed.sort()).toEqual([...items].sort());
   expect(await results()).toHaveLength(6);
+  expect(givenResults(model)).toEqual([
+    items.map((item) => ({ type: "text", value: item.repeat(50_000) })),
+  ]);
   for (const doc of await docs()) {
     expect(getConvexSize(doc)).toBeLessThan(1024 * 1024);
   }
