@@ -24,6 +24,91 @@ export const vFailureKind = v.union(
   v.literal("final"),
 );
 
+// The attempt's job. A new attempt replaces it whole.
+const vTurnJob = v.object({
+  id: v.optional(v.id("_scheduled_functions")),
+  // Generation ids count from 1; the one allowed to write is generation,
+  // and none is while a failure cleared it.
+  generation: v.optional(v.number()),
+  // The attempt's failure. It stays for the attempt: once one of its
+  // generations failed other than transiently, a later transient failure
+  // is retryable.
+  failure: v.optional(v.object({ kind: vFailureKind, reason: v.string() })),
+  // A crash waits for retryGeneration: the job set retryFailures: false,
+  // or this step started an `execute` tool, which a rerun runs again.
+  held: v.optional(v.union(v.literal("job"), v.number())),
+});
+
+// The job a decision with generate named: the step's last decision continues
+// the turn with it.
+const vContinuation = v.object({
+  action: v.string(),
+  onSaveMessages: v.optional(v.string()),
+});
+
+const vTurnOutcome = v.object({
+  kind: v.union(
+    v.literal("answered"),
+    v.literal("failed"),
+    v.literal("replaced"),
+    v.literal("exhausted"),
+    v.literal("stopped"),
+    v.literal("deleted"),
+  ),
+  reason: v.string(),
+  // The ending call's hook, for a reply its writer ends later (a stop).
+  onSaveMessages: v.optional(v.string()),
+});
+
+// The fields a turn has in every status.
+const turnFields = {
+  threadId: v.id("threads"),
+  order: v.number(),
+  promptMessageId: v.id("messages"),
+  // What an approval continuation answers: its job's prompt.
+  anchorMessageId: v.optional(v.id("messages")),
+  action: v.string(),
+  // The user its job runs as: the sending call's, else the thread's.
+  userId: v.optional(v.string()),
+  retries: v.number(),
+  onSaveMessages: v.optional(v.string()),
+  // The handle `${turnId}#${attempt}` names the current attempt; its job is
+  // the app's generateAction, which records its own return.
+  attempt: v.number(),
+  generations: v.number(),
+  // Step numbers only go up. A step is open from its allocation until a
+  // save of it succeeds.
+  nextStep: v.number(),
+  openStep: v.optional(v.number()),
+  // The first step of the current segment (after an approval, the next).
+  firstStep: v.number(),
+  // The current attempt's job. An ended turn keeps it: a save from the
+  // generation that was writing when the turn ended still ends its reply.
+  job: vTurnJob,
+};
+
+export const vTurn = v.union(
+  // Its job is queued or running, or failed and may run again.
+  v.object({ ...turnFields, status: v.literal("live") }),
+  // Its step asked for approvals in the message requestMessageId.
+  v.object({
+    ...turnFields,
+    status: v.literal("waiting"),
+    requestMessageId: v.id("messages"),
+    continuation: v.optional(vContinuation),
+  }),
+  // A turn is answered when its job returns: it ends. markEnded removes the
+  // request and the continuation. They are optional here only for rows
+  // 0.7.12-beta.0 ended, which kept them.
+  v.object({
+    ...turnFields,
+    status: v.literal("ended"),
+    outcome: vTurnOutcome,
+    requestMessageId: v.optional(v.id("messages")),
+    continuation: v.optional(vContinuation),
+  }),
+);
+
 export const schema = defineSchema({
   threads: defineTable({
     userId: v.optional(v.string()), // Unset for anonymous
@@ -216,72 +301,10 @@ export const schema = defineSchema({
     parts: v.array(v.any()),
   }).index("streamId_start_end", ["streamId", "start", "end"]),
 
-  turns: defineTable({
-    threadId: v.id("threads"),
-    order: v.number(),
-    promptMessageId: v.id("messages"),
-    // What an approval continuation answers: its job's prompt.
-    anchorMessageId: v.optional(v.id("messages")),
-    action: v.string(),
-    // The user its job runs as: the sending call's, else the thread's.
-    userId: v.optional(v.string()),
-    retries: v.number(),
-    onSaveMessages: v.optional(v.string()),
-    // A turn is answered when its job returns: it ends.
-    // waiting: its step asked for approvals, which continue it.
-    status: v.union(
-      v.literal("live"),
-      v.literal("waiting"),
-      v.literal("ended"),
-    ),
-    // The handle `${turnId}#${attempt}` names the current attempt; its job is
-    // the app's generateAction, which records its own return.
-    attempt: v.number(),
-    // The attempt's job. A new attempt replaces it whole.
-    job: v.object({
-      id: v.optional(v.id("_scheduled_functions")),
-      // Generation ids count from 1; the one allowed to write is generation,
-      // and none is while a failure cleared it.
-      generation: v.optional(v.number()),
-      // The attempt's failure. It stays for the attempt: once one of its
-      // generations failed other than transiently, a later transient failure
-      // is retryable.
-      failure: v.optional(v.object({ kind: vFailureKind, reason: v.string() })),
-      // A crash waits for retryGeneration: the job set retryFailures: false,
-      // or this step started an `execute` tool, which a rerun runs again.
-      held: v.optional(v.union(v.literal("job"), v.number())),
-    }),
-    generations: v.number(),
-    // Step numbers only go up. A step is open from its allocation until a
-    // save of it succeeds.
-    nextStep: v.number(),
-    openStep: v.optional(v.number()),
-    // The first step of the current segment (after an approval, the next).
-    firstStep: v.number(),
-    // The request message a waiting turn's step asked its approvals in.
-    requestMessageId: v.optional(v.id("messages")),
-    // The job a decision with generate named: the step's last decision
-    // continues the turn with it.
-    continuation: v.optional(
-      v.object({ action: v.string(), onSaveMessages: v.optional(v.string()) }),
-    ),
-    // Only an ended turn's.
-    outcome: v.optional(
-      v.object({
-        kind: v.union(
-          v.literal("answered"),
-          v.literal("failed"),
-          v.literal("replaced"),
-          v.literal("exhausted"),
-          v.literal("stopped"),
-          v.literal("deleted"),
-        ),
-        reason: v.string(),
-        // The ending call's hook, for a reply its writer ends later (a stop).
-        onSaveMessages: v.optional(v.string()),
-      }),
-    ),
-  })
+  // A turn is live while its job runs or is queued, waiting while its step's
+  // approval requests are undecided, and ended otherwise. A waiting turn has
+  // its request and an ended turn has its outcome: see vTurn.
+  turns: defineTable(vTurn)
     // The thread's newest turn, by creation, whatever its status.
     // eslint-disable-next-line @convex-dev/no-duplicate-indexes
     .index("threadId", ["threadId"])
