@@ -1204,6 +1204,46 @@ test("a non-retryable model error is the turn's answer", async () => {
   expect(await s.retry()).toBe(false);
 });
 
+test("a job that swallows a failed next step whose failure report also failed leaves the turn failed, and a retry answers it", async () => {
+  let down = false;
+  const drop = createTool({
+    inputSchema: z.object({}),
+    execute: async () => {
+      down = true;
+      return "dropped";
+    },
+  });
+  job.push(async (ctx, ids) => {
+    const cut: ActionCtx = {
+      ...ctx,
+      runMutation: ((ref, args) =>
+        down
+          ? Promise.reject(new Error("Connection lost"))
+          : ctx.runMutation(ref, args)) as ActionCtx["runMutation"],
+    };
+    const r = await chat.streamText(
+      cut,
+      { threadId: ids.threadId },
+      {
+        ...turnOf(ids),
+        model: scripted(toolStep([{ id: "d1", tool: "drop" }]), "unused"),
+        tools: { drop },
+      },
+    );
+    await Promise.resolve(r.text).catch(() => {});
+    down = false;
+  });
+  job.push(async (ctx, ids) => {
+    await text(ctx, ids, scripted("Done."));
+  });
+  const s = await sent(custom);
+  await s.drain();
+  expect((await s.rows()).at(-1)?.[1]).toBe("failed");
+  expect(await s.retry()).toBe(true);
+  await s.drain();
+  expect((await s.rows()).at(-1)).toEqual(["assistant", "success", "Done."]);
+});
+
 test("the default job runs as its send's userId, not the thread's: customCtx gets it and the generation's args, as asTextAction does", async () => {
   const t = createTest();
   const threadId = await t.mutation((ctx) =>
@@ -2984,6 +3024,70 @@ test("a middle step's rows deleted, then a retry: no step number is reused, no e
   });
 });
 
+test("a step's saved result deleted, then a retry whose tool needs approval: the replayed call isn't asked for approval or run", async () => {
+  const again = scripted("Done.");
+  const died = diesAfter("book");
+  const asking = createTool({
+    inputSchema: z.object({}),
+    needsApproval: true,
+    execute: async () => {
+      ran.push("lookup");
+      return "found";
+    },
+  });
+  job.push(
+    async (ctx, ids) => {
+      void died
+        .run(
+          ctx,
+          ids,
+          scripted(
+            toolStep([{ id: "l0", tool: "lookup" }]),
+            toolStep([{ id: "p1", tool: "hold", input: { item: "book" } }]),
+          ),
+        )
+        .catch(() => {});
+      await died.began;
+      throw new Error("job died mid-tool");
+    },
+    async (ctx, ids) => {
+      const r = await chat.streamText(
+        ctx,
+        { threadId: ids.threadId },
+        {
+          ...turnOf(ids),
+          model: again,
+          tools: { ...tools, lookup: asking },
+          stopWhen: stepCountIs(6),
+        },
+        deltas,
+      );
+      await r.consumeStream();
+    },
+  );
+  const s = await sent(custom);
+  await s.drain();
+  const result = (await s.docs()).find((d) => d.message?.role === "tool")!;
+  await s.t.mutation((ctx) =>
+    ctx.runMutation(components.agent.messages.deleteByIds, {
+      messageIds: [result._id],
+    }),
+  );
+  const retried = await s.retry();
+  await s.drain();
+  expect({
+    retried,
+    calls: calls(again),
+    lookups: ran.filter((name) => name === "lookup").length,
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    retried: true,
+    calls: 1,
+    lookups: 1,
+    last: ["assistant", "success", "Done."],
+  });
+});
+
 test("after a newer send replaced the waiting turn, its approved calls record under the step that asked for them, so the new turn's call reusing an id runs", async () => {
   const s = await askingTwo();
   const [first, second] = s.approvals;
@@ -3049,6 +3153,127 @@ test("a continuation that dies after running its claimed approved call, before s
     retried: true,
     orders: ["book"],
     results: 1,
+    outputs: [{ type: "text", value: "placed book" }],
+    last: ["assistant", "success", "Done."],
+  });
+});
+
+test("a continuation that dies after its approved mutation committed, then a retry without the tool, gives the call's recorded result", async () => {
+  const run =
+    (model: MockModel, toolSet: ToolSet = tools) =>
+    async (ctx: ActionCtx, ids: Ids) => {
+      const r = await chat.streamText(
+        ctx,
+        { threadId: ids.threadId },
+        { ...turnOf(ids), model, tools: toolSet, stopWhen: stepCountIs(3) },
+        deltas,
+      );
+      await r.consumeStream();
+    };
+  const { approvedPlace: _, ...withoutPlace } = tools;
+  job.push(
+    run(scripted(asking)),
+    run(scripted(answer("Never."))),
+    run(scripted(answer("Done.")), withoutPlace),
+  );
+  const s = await waiting(custom);
+  const real = chat.component;
+  const messages = new Proxy(real.messages, {
+    get: (target, key) =>
+      key === "answerApprovals"
+        ? (real.messages as Record<string, unknown>).missing
+        : (target as Record<string | symbol, unknown>)[key],
+  });
+  chat.component = new Proxy(real, {
+    get: (target, key) =>
+      key === "messages"
+        ? messages
+        : (target as Record<string | symbol, unknown>)[key],
+  });
+  try {
+    await s.approve(custom);
+    await s.drain();
+  } finally {
+    chat.component = real;
+  }
+  const retried = await s.retry();
+  await s.drain();
+  expect({
+    retried,
+    orders: (await s.orders()).map((o) => o.item),
+    outputs: (await s.docs()).flatMap((m) =>
+      Array.isArray(m.message?.content)
+        ? m.message.content.flatMap((p) =>
+            p.type === "tool-result" ? [p.output] : [],
+          )
+        : [],
+    ),
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    retried: true,
+    orders: ["book"],
+    outputs: [{ type: "text", value: "placed book" }],
+    last: ["assistant", "success", "Done."],
+  });
+});
+
+test("a continuation that dies after its approved mutation committed, then a retry whose tool lost its execute, gives the call's recorded result", async () => {
+  const run =
+    (model: MockModel, toolSet: ToolSet = tools) =>
+    async (ctx: ActionCtx, ids: Ids) => {
+      const r = await chat.streamText(
+        ctx,
+        { threadId: ids.threadId },
+        { ...turnOf(ids), model, tools: toolSet, stopWhen: stepCountIs(3) },
+        deltas,
+      );
+      await r.consumeStream();
+    };
+  const clientPlace = {
+    ...tools,
+    approvedPlace: tool({ inputSchema: z.object({ item: z.string() }) }),
+  };
+  job.push(
+    run(scripted(asking)),
+    run(scripted(answer("Never."))),
+    run(scripted(answer("Done.")), clientPlace),
+  );
+  const s = await waiting(custom);
+  const real = chat.component;
+  const messages = new Proxy(real.messages, {
+    get: (target, key) =>
+      key === "answerApprovals"
+        ? (real.messages as Record<string, unknown>).missing
+        : (target as Record<string | symbol, unknown>)[key],
+  });
+  chat.component = new Proxy(real, {
+    get: (target, key) =>
+      key === "messages"
+        ? messages
+        : (target as Record<string | symbol, unknown>)[key],
+  });
+  try {
+    await s.approve(custom);
+    await s.drain();
+  } finally {
+    chat.component = real;
+  }
+  const retried = await s.retry();
+  await s.drain();
+  expect({
+    retried,
+    orders: (await s.orders()).map((o) => o.item),
+    outputs: (await s.docs()).flatMap((m) =>
+      Array.isArray(m.message?.content)
+        ? m.message.content.flatMap((p) =>
+            p.type === "tool-result" ? [p.output] : [],
+          )
+        : [],
+    ),
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    retried: true,
+    orders: ["book"],
     outputs: [{ type: "text", value: "placed book" }],
     last: ["assistant", "success", "Done."],
   });

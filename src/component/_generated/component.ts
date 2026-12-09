@@ -157,6 +157,21 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      recordedOutput: FunctionReference<
+        "query",
+        "internal",
+        {
+          approvalId?: string;
+          generation?: number;
+          generationId?: string;
+          step?: number;
+          threadId: string;
+          toolCallId: string;
+          turn?: string;
+        },
+        null | { output: any },
+        Name
+      >;
       returned: FunctionReference<
         "mutation",
         "internal",
