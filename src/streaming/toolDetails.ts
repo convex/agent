@@ -1,4 +1,4 @@
-import { NAMESPACE } from "./toolJson.js";
+import { NAMESPACE, readToolJsonText } from "./toolJson.js";
 
 type ProviderOptions = Record<string, Record<string, unknown>>;
 
@@ -68,7 +68,12 @@ export function savedToolDetails(part: object): ToolDetails {
     ...(toolMetadata != null
       ? { toolMetadata }
       : typeof stored?.toolMetadata === "string"
-        ? { toolMetadata: JSON.parse(stored.toolMetadata) }
+        ? {
+            toolMetadata: readToolJsonText(
+              stored.toolMetadata,
+              stored.toolMetadataEncoding === "convex" ? "convex" : true,
+            ) as ToolDetails["toolMetadata"],
+          }
         : {}),
     ...(stored?.dynamic === true ? { dynamic: true } : {}),
   };
@@ -82,8 +87,13 @@ export function withoutToolDetails<O extends ProviderOptions>(
   if (!stored || !("toolMetadata" in stored || "dynamic" in stored)) {
     return providerOptions;
   }
-  const { toolMetadata: _, dynamic: __, ...rest } = stored;
-  const { [NAMESPACE]: ___, ...others } = providerOptions!;
+  const {
+    toolMetadata: _,
+    toolMetadataEncoding: __,
+    dynamic: ___,
+    ...rest
+  } = stored;
+  const { [NAMESPACE]: ____, ...others } = providerOptions!;
   const kept = Object.keys(rest).length
     ? { ...others, [NAMESPACE]: rest }
     : others;

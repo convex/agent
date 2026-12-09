@@ -1,4 +1,11 @@
-type Flags = Partial<Record<string, true>>;
+import { fromConvexJsonText, toConvexJsonText } from "./convexJsonText.js";
+
+/**
+ * How a value Convex refused is kept as text: "convex" by `toConvexJsonText`,
+ * or `true` for plain JSON, as 0.7.12-beta.0 wrote it.
+ */
+export type ToolJsonText = "convex" | true;
+type Flags = Partial<Record<string, ToolJsonText>>;
 type Part = Record<string, unknown>;
 type ProviderOptions = Record<string, Record<string, unknown>>;
 
@@ -113,7 +120,8 @@ export function encodeStoredToolCall<T extends object>(part: T): T {
       ...options,
       [NAMESPACE]: {
         ...options[NAMESPACE],
-        toolMetadata: JSON.stringify(toolMetadata),
+        toolMetadata: toConvexJsonText(toolMetadata),
+        toolMetadataEncoding: "convex",
       },
     },
   } as T;
@@ -131,9 +139,8 @@ export function encodeToolJsonFields<T extends object>(
     if (fitsConvex(value, 0)) continue;
     encoded ??= { ...(part as Part) };
     flags ??= {};
-    // JSON semantics, as the AI SDK sends a tool value to the model.
-    encoded[key] = JSON.stringify(value);
-    flags[key] = true;
+    encoded[key] = toConvexJsonText(value);
+    flags[key] = "convex";
   }
   if (!encoded) return part;
   if (where === "part") {
@@ -177,11 +184,24 @@ export function decodeToolJsonFields<T extends object>(
   }
   for (const key of keys) {
     const text = decoded[key];
-    if (flags[key] === true && typeof text === "string") {
-      decoded[key] = JSON.parse(text);
+    const encoding = flags[key];
+    if (encoding !== undefined && typeof text === "string") {
+      decoded[key] = readToolJsonText(text, encoding);
     }
   }
   return decoded as T;
+}
+
+export function readToolJsonText(
+  text: string,
+  encoding: ToolJsonText,
+): unknown {
+  switch (encoding) {
+    case "convex":
+      return fromConvexJsonText(text);
+    case true:
+      return JSON.parse(text);
+  }
 }
 
 /**

@@ -1,10 +1,5 @@
-import {
-  convexToJson,
-  jsonToConvex,
-  v,
-  type Infer,
-  type JSONValue,
-} from "convex/values";
+import { v, type Infer } from "convex/values";
+import { fromConvexJsonText, toConvexJsonText } from "./convexJsonText.js";
 import { NAMESPACE } from "./toolJson.js";
 
 type Options = Record<string, Record<string, unknown>>;
@@ -35,9 +30,7 @@ export type SavedValue =
 
 /**
  * A string is stored as its text. Anything else is stored as Convex's JSON
- * encoding, which keeps bytes, int64s, NaN and the infinities. `convexToJson`
- * and `jsonToConvex` refuse a field Convex can't hold, such as one named
- * "$ref", so they encode each value inside the object, not the whole of it.
+ * encoding, by `toConvexJsonText`.
  */
 export const vStoredEncoding = v.union(v.literal("text"), v.literal("convex"));
 export type StoredEncoding = Infer<typeof vStoredEncoding>;
@@ -87,14 +80,7 @@ export function encodeStoredValue(value: unknown): {
   if (typeof value === "string") {
     return { text: value, encoding: "text" };
   }
-  const text = JSON.stringify(value, (_key, v: unknown) =>
-    typeof v === "bigint" || typeof v === "number" || v instanceof ArrayBuffer
-      ? convexToJson(v)
-      : isRecord(v) && !Array.isArray(v)
-        ? renameKeys(v, (key) => (key.startsWith("$") ? `$${key}` : key))
-        : v,
-  );
-  return { text: text ?? "null", encoding: "convex" };
+  return { text: toConvexJsonText(value), encoding: "convex" };
 }
 
 export function decodeStoredValue(
@@ -105,13 +91,7 @@ export function decodeStoredValue(
     case "text":
       return text;
     case "convex":
-      return JSON.parse(text, (_key, v: unknown) =>
-        isEncodedValue(v)
-          ? jsonToConvex(v)
-          : isRecord(v) && !Array.isArray(v)
-            ? renameKeys(v, (key) => (key.startsWith("$") ? key.slice(1) : key))
-            : v,
-      ) as unknown;
+      return fromConvexJsonText(text);
   }
 }
 
@@ -245,28 +225,6 @@ function readRef(ours: Record<string, unknown> | undefined): SavedValue {
 
 function isStoredEncoding(value: unknown): value is StoredEncoding {
   return value === "text" || value === "convex";
-}
-
-/**
- * The value's own fields that start with "$" are written with one more "$",
- * so a field of the value never reads back as one of Convex's encoded values.
- */
-function isEncodedValue(value: unknown): value is JSONValue {
-  if (!isRecord(value) || Array.isArray(value)) return false;
-  const keys = Object.keys(value);
-  return (
-    keys.length === 1 &&
-    (keys[0] === "$integer" || keys[0] === "$bytes" || keys[0] === "$float")
-  );
-}
-
-function renameKeys(
-  value: Record<string, unknown>,
-  rename: (key: string) => string,
-): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(value).map(([key, v]) => [rename(key), v]),
-  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

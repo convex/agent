@@ -62,7 +62,7 @@ const approvalAgent = new Agent(components.agent, {
 });
 
 // What @ai-sdk/mcp passes on from an MCP server's tool `_meta`.
-const toolMetadata = { $ref: "#/$defs/item", 名前: "人口" };
+const toolMetadata = { $ref: "#/$defs/item", 名前: "人口", limit: Infinity };
 const metadataAgent = new Agent(components.agent, {
   name: "tool-metadata-json",
   languageModel: mockModel({
@@ -266,9 +266,9 @@ test("reads tool JSON back parsed from toUIMessages and as text from listUIMessa
   const ui = await t.query(api.toolJson.list, { threadId, paginationOpts });
   expect(ui.page.flatMap(({ parts }) => parts)).toContainEqual(
     expect.objectContaining({
-      input: JSON.stringify(schema),
-      output: JSON.stringify(schema),
-      toolJson: { input: true, output: true },
+      input: '{"$$ref":"#/$defs/item"}',
+      output: '{"$$ref":"#/$defs/item"}',
+      toolJson: { input: "convex", output: "convex" },
     }),
   );
 });
@@ -320,6 +320,63 @@ test("reads a row saved before encoding as it is", async () => {
   );
 });
 
+test("reads tool JSON that 0.7.12-beta.0 saved as plain JSON text", async () => {
+  const t = createTest();
+  const threadId = await t.run((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  const text = JSON.stringify(schema);
+  await t.mutation(components.agent.messages.addMessages, {
+    threadId,
+    messages: [
+      {
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolName: "t",
+              toolCallId: "c",
+              input: text,
+              args: text,
+              providerOptions: {
+                convexAgent: { toolJson: { input: true }, toolMetadata: text },
+              },
+            },
+          ],
+        },
+      },
+      {
+        message: {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolName: "t",
+              toolCallId: "c",
+              output: {
+                type: "json",
+                value: text,
+                providerOptions: { convexAgent: { toolJson: { value: true } } },
+              },
+            },
+          ],
+        },
+      },
+    ],
+  });
+  const { page, parts } = await storedToolParts(t, threadId);
+  expect(parts).toEqual(expect.arrayContaining([call, result]));
+  expect(toUIMessages(page).flatMap(({ parts }) => parts)).toContainEqual(
+    expect.objectContaining({
+      type: "tool-t",
+      input: schema,
+      output: schema,
+      toolMetadata: schema,
+    }),
+  );
+});
+
 test("approves a call whose model input has a $ref key", async () => {
   const t = createTest();
   const threadId = await t.run((ctx) =>
@@ -349,8 +406,8 @@ test("approves a call whose model input has a $ref key", async () => {
   expect(ui.page.flatMap(({ parts }) => parts)).toContainEqual(
     expect.objectContaining({
       approval: expect.objectContaining({
-        inputSchemaInput: JSON.stringify(inputSchemaInput),
-        toolJson: { inputSchemaInput: true },
+        inputSchemaInput: '{"$$ref":"#/$defs/item","note":"rent"}',
+        toolJson: { inputSchemaInput: "convex" },
       }),
     }),
   );
