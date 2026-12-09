@@ -78,8 +78,10 @@ export function useDeltaStreams<
       : !streamList
         ? deltaStreams?.map(({ streamMessage }) => streamMessage)
         : sorted(
+            // A saved stream shows as the messages its save wrote.
             streamList.streams.messages.filter(
-              ({ streamId, order }) =>
+              ({ streamId, order, saved }) =>
+                !saved &&
                 !options?.skipStreamIds?.includes(streamId) &&
                 (!options?.startOrder || order >= options.startOrder),
             ),

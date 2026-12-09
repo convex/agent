@@ -144,6 +144,7 @@ const addMessages = (args: {
   promptMessageId?: string;
   pendingMessageId?: string;
   finishStreamId?: string;
+  createStream?: { format: "UIMessageChunk" };
 }) =>
   client.t.run((ctx) =>
     ctx.runMutation(components.agent.messages.addMessages, {
@@ -448,7 +449,123 @@ describe("useUIMessages when a stream ends", () => {
       { role: "assistant", status: "success", parts: ["It is 72F"] },
     ]);
   });
+
+  test("a later generation's reply saved with citations it didn't stream shows once", async () => {
+    const generation = await startLaterGeneration();
+    const ui = renderUIMessages("uiAllStreams", 10);
+    await ui.sync();
+    await generation.finish({
+      saved: {
+        sources: [
+          { type: "source", sourceType: "url", id: "s1", url: "https://a.b" },
+        ],
+      },
+    });
+    await ui.sync();
+    expect(ui.messages()).toEqual([
+      prompt,
+      { ...finishedAnswer, parts: [...finishedAnswer.parts, "source-url s1"] },
+    ]);
+  });
+
+  test("a later generation's reply that streamed a data part its save leaves out shows once", async () => {
+    const generation = await startLaterGeneration();
+    const ui = renderUIMessages("uiAllStreams", 10);
+    await ui.sync();
+    await generation.finish({
+      streamed: [{ type: "data-weather", data: { city: "NYC" } }],
+    });
+    await ui.sync();
+    expect(ui.messages()).toEqual([prompt, finishedAnswer]);
+  });
+
+  test("a finished stream no save holds shows beside an earlier step's same text", async () => {
+    const saved = await addMessages({
+      messages: [
+        { message: { role: "user", content: "what is the weather" } },
+        { message: { role: "assistant", content: "OK" } },
+      ],
+    });
+    const stream = await createStream(saved.messages[1].order, 2);
+    await stream.write([
+      { type: "start" },
+      { type: "start-step" },
+      { type: "text-start", id: "t1" },
+      { type: "text-delta", id: "t1", delta: "OK" },
+      { type: "text-end", id: "t1" },
+      { type: "finish-step" },
+      { type: "finish" },
+    ]);
+    await client.t.run((ctx) =>
+      ctx.runMutation(components.agent.streams.finish, {
+        streamId: stream.streamId,
+      }),
+    );
+    const ui = renderUIMessages("uiAllStreams", 10);
+    await ui.sync();
+    expect(ui.messages()).toEqual([
+      prompt,
+      { role: "assistant", status: "success", parts: ["OK", "OK"] },
+    ]);
+  });
 });
+
+// A tool loop's first generation saved, and a second one at its order, like
+// one continuing after the tool, streaming its answer from the next step.
+async function startLaterGeneration() {
+  const loop = await addMessages({
+    messages: [
+      { message: { role: "user", content: "what is the weather" } },
+      { message: toolCall },
+      { message: toolResult },
+    ],
+  });
+  const promptDoc = loop.messages[0];
+  const started = await addMessages({
+    promptMessageId: promptDoc._id,
+    messages: [
+      { message: { role: "assistant", content: [] }, status: "pending" },
+    ],
+    createStream: { format: "UIMessageChunk" },
+  });
+  const pending = started.messages[0];
+  const streamId = started.streamId!;
+  return {
+    finish: async ({
+      streamed = [],
+      saved = {},
+    }: { streamed?: unknown[]; saved?: object } = {}) => {
+      await client.t.run((ctx) =>
+        ctx.runMutation(components.agent.streams.addDelta, {
+          streamId,
+          start: 0,
+          end: 1,
+          parts: [
+            { type: "start" },
+            { type: "start-step" },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "It is 72F" },
+            { type: "text-end", id: "t1" },
+            ...streamed,
+            { type: "finish-step" },
+            { type: "finish" },
+          ],
+        }),
+      );
+      await addMessages({
+        promptMessageId: promptDoc._id,
+        pendingMessageId: pending._id,
+        finishStreamId: streamId,
+        messages: [
+          {
+            message: { role: "assistant", content: "It is 72F" },
+            ...saved,
+          },
+        ],
+      });
+    },
+  };
+}
 
 describe("hook work across renders", () => {
   test("switching the query with the same args starts completion over", async () => {

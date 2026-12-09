@@ -7371,6 +7371,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           order: number;
           provider?: string;
           providerOptions?: Record<string, Record<string, any>>;
+          saved?: true;
           status: "streaming" | "finished" | "aborted";
           stepOrder: number;
           streamId: string;

@@ -279,6 +279,7 @@ export const create = mutation({
     "fileRefs",
     "onSaveMessages",
     "turnId",
+    "saved",
   ]),
   returns: v.id("streamingMessages"),
   handler: async (ctx, args) => {
@@ -294,7 +295,7 @@ export async function createStream(
   ctx: MutationCtx,
   fields: Omit<
     WithoutSystemFields<Doc<"streamingMessages">>,
-    "state" | "fileRefs"
+    "state" | "fileRefs" | "saved"
   >,
 ) {
   const state = { kind: "streaming" as const, lastHeartbeat: Date.now() };
@@ -359,6 +360,7 @@ function publicStreamMessage(m: Doc<"streamingMessages">): StreamMessage {
       "format",
       "order",
       "stepOrder",
+      "saved",
       "userId",
       "agentName",
       "model",

@@ -175,6 +175,11 @@ export const schema = defineSchema({
      * the stepOrder of the result will be +1 of the tool call.
      */
     stepOrder: v.number(),
+    /**
+     * Set by the save that ended the stream: the messages it wrote and those
+     * its generation's earlier steps wrote hold what the stream carried.
+     */
+    saved: v.optional(v.literal(true)),
     state: v.union(
       v.object({
         kind: v.literal("streaming"),

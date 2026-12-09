@@ -754,6 +754,8 @@ export const vStreamMessage = v.object({
   ),
   // Why an aborted stream was aborted.
   abortReason: v.optional(v.string()),
+  // An ended stream whose generation's saved messages hold what it carried.
+  saved: v.optional(v.literal(true)),
   format: v.optional(
     v.union(v.literal("UIMessageChunk"), v.literal("TextStreamPart")),
   ),
