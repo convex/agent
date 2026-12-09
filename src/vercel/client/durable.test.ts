@@ -1204,6 +1204,46 @@ test("a non-retryable model error is the turn's answer", async () => {
   expect(await s.retry()).toBe(false);
 });
 
+test("a job that swallows a failed next step whose failure report also failed leaves the turn failed, and a retry answers it", async () => {
+  let down = false;
+  const drop = createTool({
+    inputSchema: z.object({}),
+    execute: async () => {
+      down = true;
+      return "dropped";
+    },
+  });
+  job.push(async (ctx, ids) => {
+    const cut: ActionCtx = {
+      ...ctx,
+      runMutation: ((ref, args) =>
+        down
+          ? Promise.reject(new Error("Connection lost"))
+          : ctx.runMutation(ref, args)) as ActionCtx["runMutation"],
+    };
+    const r = await chat.streamText(
+      cut,
+      { threadId: ids.threadId },
+      {
+        ...turnOf(ids),
+        model: scripted(toolStep([{ id: "d1", tool: "drop" }]), "unused"),
+        tools: { drop },
+      },
+    );
+    await Promise.resolve(r.text).catch(() => {});
+    down = false;
+  });
+  job.push(async (ctx, ids) => {
+    await text(ctx, ids, scripted("Done."));
+  });
+  const s = await sent(custom);
+  await s.drain();
+  expect((await s.rows()).at(-1)?.[1]).toBe("failed");
+  expect(await s.retry()).toBe(true);
+  await s.drain();
+  expect((await s.rows()).at(-1)).toEqual(["assistant", "success", "Done."]);
+});
+
 test("the default job runs as its send's userId, not the thread's: customCtx gets it and the generation's args, as asTextAction does", async () => {
   const t = createTest();
   const threadId = await t.mutation((ctx) =>
