@@ -141,7 +141,6 @@ export async function saveAgentMessages(
     replyKey?: string;
     reuseReply?: string;
     replaceReply?: { key: string; legacyAgentName?: string };
-    turn?: string;
     generate?: string;
   },
 ): ReturnType<typeof addMessages> {
@@ -174,7 +173,6 @@ export async function saveAgentMessages(
     replyKey: args.replyKey,
     reuseReply: args.reuseReply,
     replaceReply: args.replaceReply,
-    turn: args.turn,
     generate: args.generate,
   });
 }

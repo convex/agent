@@ -153,7 +153,6 @@ export async function addMessages(
     replyKey?: string;
     reuseReply?: string;
     replaceReply?: { key: string; legacyAgentName?: string };
-    turn?: string;
     generate?: string;
   },
 ): Promise<FunctionReturnType<AgentComponent["messages"]["addMessages"]>> {
@@ -195,7 +194,6 @@ export async function addMessages(
         replyKey: args.replyKey,
         reuseReply: args.reuseReply,
         replaceReply: args.replaceReply,
-        turn: args.turn,
         generate: args.generate,
       }),
   );

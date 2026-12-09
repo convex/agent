@@ -104,6 +104,7 @@ test("a mutation call claimed under its request's step passes to a retry only as
       action: "generate",
       retries: 0,
       status: "ended",
+      outcome: { kind: "answered", reason: "Answered" },
       attempt: 1,
       job: {},
       generations: 0,
@@ -134,6 +135,7 @@ test("a claim 0.7.12-beta.0 wrote, with no tool, passes to a mutation retry, whi
       action: "generate",
       retries: 0,
       status: "ended",
+      outcome: { kind: "answered", reason: "Answered" },
       attempt: 1,
       job: {},
       generations: 0,
@@ -154,7 +156,7 @@ test("a claim 0.7.12-beta.0 wrote, with no tool, passes to a mutation retry, whi
   const run = (generationId: string) =>
     t.mutation(api.generations.runMutation, {
       threadId,
-      handle,
+      mutation: handle,
       args: {},
       approvalId: "a0",
       generationId,
@@ -187,6 +189,7 @@ test("an answer with no tool, from a claimant a mutation retry took over, saves 
       action: "generate",
       retries: 0,
       status: "ended",
+      outcome: { kind: "answered", reason: "Answered" },
       attempt: 1,
       job: {},
       generations: 0,
@@ -297,6 +300,7 @@ test("an approved call whose claim's turn a thread deletion took is refused, not
       action: "generate",
       retries: 0,
       status: "ended",
+      outcome: { kind: "answered", reason: "Answered" },
       attempt: 1,
       job: {},
       generations: 0,
@@ -318,7 +322,7 @@ test("an approved call whose claim's turn a thread deletion took is refused, not
   const ran = await t
     .mutation(api.generations.runMutation, {
       threadId,
-      handle,
+      mutation: handle,
       args: {},
       approvalId: "a0",
       generationId: "first",

@@ -11,11 +11,15 @@ import {
   type PrepareStepFunction,
   type StepResult,
   type StopCondition,
+  type ToolApprovalConfiguration,
   type ToolCallRepairFunction,
   type ToolSet,
 } from "ai";
 import type { LanguageModelV4Content } from "@ai-sdk/provider";
-import type { Context } from "@ai-sdk/provider-utils";
+import type {
+  Context,
+  ToolNeedsApprovalFunction,
+} from "@ai-sdk/provider-utils";
 import {
   serializeResponseMessages,
   serializeObjectResult,
@@ -35,6 +39,7 @@ import type { Message, MessageDoc } from "../../validators.js";
 import {
   getModelName,
   getProviderName,
+  waitsOnApp,
   type ModelOrMetadata,
 } from "../../shared.js";
 import {
@@ -411,6 +416,79 @@ function savedApprovals(replay: Resume["replay"]) {
         toolCallId,
         signature === undefined ? { approvalId } : { approvalId, signature },
       ]),
+  );
+}
+
+/**
+ * The tools, where a call that asked for approval asks again even if the
+ * tool's needsApproval would now say no. Every other call asks as the tool
+ * says.
+ */
+function toolsAskingAsBefore(
+  tools: ToolSet,
+  asked: (toolCallId: string) => boolean,
+): ToolSet {
+  return Object.fromEntries(
+    Object.entries(tools).map(([name, tool]) => [
+      name,
+      { ...tool, needsApproval: needsApprovalAsBefore(tool, asked) },
+    ]),
+  );
+}
+
+function needsApprovalAsBefore(
+  tool: ToolSet[string],
+  asked: (toolCallId: string) => boolean,
+): ToolNeedsApprovalFunction<unknown, unknown> {
+  const own = tool.needsApproval;
+  return async function (this: ToolSet[string], input, options) {
+    if (asked(options.toolCallId)) return true;
+    if (typeof own === "function") return await own.call(this, input, options);
+    return own === true;
+  };
+}
+
+type ToolApproval<RUNTIME_CONTEXT> = ToolApprovalConfiguration<
+  ToolSet,
+  RUNTIME_CONTEXT
+>;
+
+/**
+ * The caller's toolApproval, where a call that asked for approval asks again
+ * whatever the caller's policy would now say. Every other call gets the
+ * caller's policy. A tool the policy doesn't name, or names as undefined,
+ * asks as its needsApproval says, which toolsAskingAsBefore already makes ask
+ * again for a call that asked.
+ */
+function toolApprovalAsBefore<RUNTIME_CONTEXT>(
+  toolApproval: ToolApproval<RUNTIME_CONTEXT> | undefined,
+  asked: (toolCallId: string) => boolean,
+): ToolApproval<RUNTIME_CONTEXT> | undefined {
+  if (toolApproval === undefined) return undefined;
+  if (typeof toolApproval === "function") {
+    return async (options) =>
+      asked(options.toolCall.toolCallId)
+        ? "user-approval"
+        : await toolApproval(options);
+  }
+  return Object.fromEntries(
+    Object.entries(toolApproval).map(([name, status]) => [
+      name,
+      status === undefined
+        ? undefined
+        : async (
+            input: unknown,
+            options: Parameters<
+              Extract<typeof status, (...args: never[]) => unknown>
+            >[1],
+          ) => {
+            if (asked(options.toolCallId)) return "user-approval" as const;
+            if (typeof status === "function") {
+              return await status(input, options);
+            }
+            return status;
+          },
+    ]),
   );
 }
 
@@ -892,9 +970,18 @@ export async function startTurnGeneration<
         })
       : undefined;
   const wrapped = wrapTools(toolCtx, generation, args.tools);
+  // A replayed call waits for the decision it asked for, even if toolApproval
+  // or needsApproval would now let execute run. Its approval is decided in the
+  // step prepareStep opened last; a later step may reuse its id.
+  const askedBefore = (toolCallId: string) =>
+    savedApproval(steps.length - 1, toolCallId) !== undefined;
+  const toolApproval = toolApprovalAsBefore(
+    (args as { toolApproval?: ToolApproval<RUNTIME_CONTEXT> }).toolApproval,
+    askedBefore,
+  );
   const claimed = (toolSet: ToolSet) =>
     (claims ? claims.tools(toolSet) : toolSet) ?? {};
-  const current = claimed(wrapped);
+  const current = claimed(toolsAskingAsBefore(wrapped, askedBefore));
   const approvedCalls = context.messages.flatMap((message) =>
     message.role === "assistant" && typeof message.content !== "string"
       ? message.content.flatMap((part) =>
@@ -1024,12 +1111,14 @@ export async function startTurnGeneration<
     [TURN]: _turn,
     regenerate: _regenerate,
     replyKey: _replyKey,
+    toolApproval: _toolApproval,
     ...aiCallArgs
   } = argsWithoutSystem as typeof argsWithoutSystem & {
     onStepFinish?: unknown;
     [TURN]?: string;
     regenerate?: boolean;
     replyKey?: string;
+    toolApproval?: ToolApproval<RUNTIME_CONTEXT>;
   };
   const include = rawRequestResponseInclude(
     aiCallArgs as {
@@ -1062,11 +1151,7 @@ export async function startTurnGeneration<
     tools,
     toolApproval: replayedToolApproval(
       generation,
-      (
-        aiCallArgs as {
-          toolApproval?: Parameters<typeof replayedToolApproval>[1];
-        }
-      ).toolApproval,
+      toolApproval as Parameters<typeof replayedToolApproval>[1],
     ),
     ...(include ? { include } : {}),
     ...(repair ? { repairToolCall: recordingRepairs(repair, generation) } : {}),
@@ -1089,7 +1174,8 @@ export async function startTurnGeneration<
         responseMessages?: ModelMessage[];
       }
     | { object: GenerateObjectResult<unknown> };
-  const persist = async <TOOLS extends ToolSet>(
+  const persistAs = async <TOOLS extends ToolSet>(
+    number: number,
     toSave: ToSave<TOOLS>,
     createPendingMessage: boolean | undefined,
     {
@@ -1151,8 +1237,8 @@ export async function startTurnGeneration<
       const saved = await sendToolJson(
         serialized.messages,
         encodeToolJsonInMessages,
-        (messages) =>
-          ctx.runMutation(component.messages.addMessages, {
+        (messages) => {
+          const save = {
             userId,
             threadId,
             agentName: opts.agentName,
@@ -1166,14 +1252,21 @@ export async function startTurnGeneration<
             onSaveMessages,
             generationId,
             replyKey,
-            ...(turn
-              ? {
-                  turn: turn.handle,
-                  generation: turn.generation,
-                  step,
-                }
-              : {}),
-          }),
+          };
+          // A turn's generation saves its open step under its handle and
+          // number; a plain generation saves messages.
+          return turn
+            ? ctx.runMutation(component.generations.saveStep, {
+                ...save,
+                turn: turn.handle,
+                generation: turn.generation,
+                step,
+              })
+            : ctx.runMutation(component.messages.addMessages, {
+                ...save,
+                idempotencyKey: `${generationId}:${number}`,
+              });
+        },
       );
       const opened = (saved.resume as { step?: number } | undefined)?.step;
       if (opened !== undefined) queue.push({ step: opened, replayed: false });
@@ -1199,6 +1292,27 @@ export async function startTurnGeneration<
       }
     }
     return undefined;
+  };
+  // A generation's saves run one at a time, in the order they are made, so
+  // each names the pending message the one before it left. A save made again
+  // after its reply was lost gets what it committed: a turn's is named by its
+  // step, a plain one's by the number its step or object got when first saved.
+  let saves: Promise<unknown> = Promise.resolve();
+  const numbers = new WeakMap<object, number>();
+  let numbered = 0;
+  const persist = <TOOLS extends ToolSet>(
+    toSave: ToSave<TOOLS>,
+    createPendingMessage: boolean | undefined,
+    options: Parameters<typeof persistAs>[3],
+  ): Promise<string | undefined> => {
+    const what = "step" in toSave ? toSave.step : toSave.object;
+    if (!numbers.has(what)) numbers.set(what, numbered++);
+    const number = numbers.get(what)!;
+    const saved = saves.then(() =>
+      persistAs(number, toSave, createPendingMessage, options),
+    );
+    saves = saved.catch(() => {});
+    return saved;
   };
   const report = async <TOOLS extends ToolSet>(toSave: ToSave<TOOLS>) => {
     const output = "object" in toSave ? toSave.object : toSave.step;
@@ -1242,7 +1356,14 @@ export async function startTurnGeneration<
     fail: async (reason, cause = reason) => {
       // The AI SDK checks a call's output after its end saved the reply. The
       // reply it rejects fails, so a call made again asks the model again.
-      if (answered && NoObjectGeneratedError.isInstance(cause)) {
+      // A step that ended on tool calls has no output yet: streamText's output
+      // rejects, but the calls stay for an approval or a client's output.
+      const savedStep = lastSaved.flatMap((row) =>
+        row.message === undefined ? [] : [row.message],
+      );
+      const replyWaitsOnApp = waitsOnApp(savedStep);
+      const outputRejected = NoObjectGeneratedError.isInstance(cause);
+      if (answered && !replyWaitsOnApp && outputRejected) {
         for (const message of lastSaved) {
           await ctx.runMutation(component.messages.updateMessage, {
             messageId: message._id,
