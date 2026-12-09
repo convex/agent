@@ -11,6 +11,7 @@ import {
   vProviderOptions,
   vProviderMetadata,
   vReasoningDetails,
+  vStreamSaved,
 } from "../validators.js";
 import { typedV } from "convex-helpers/validators";
 import vectorTables, { vVectorId } from "./vector/tables.js";
@@ -181,9 +182,7 @@ export const schema = defineSchema({
      * wrote and those its generation's earlier steps wrote hold what the stream
      * carried, and the reply it wrote has this status.
      */
-    saved: v.optional(
-      v.object({ status: v.union(v.literal("success"), v.literal("failed")) }),
-    ),
+    saved: v.optional(vStreamSaved),
     state: v.union(
       v.object({
         kind: v.literal("streaming"),
