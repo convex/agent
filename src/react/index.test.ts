@@ -83,3 +83,17 @@ test("useSmoothText streams a shorter replacement as it grows", async () => {
   await act(() => new Promise((resolve) => setTimeout(resolve, 600)));
   expect(hook.result.current[0]).toBe("Half an answer");
 });
+
+test("useSmoothText shows a replacement that comes in the same millisecond as the last update", async () => {
+  let now = 1_000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  const hook = renderHook(({ text }) => useSmoothText(text), {
+    initialProps: { text: "Hello" },
+  });
+  now += 100;
+  hook.rerender({ text: "Hello world" });
+  hook.rerender({ text: "Goodbye" });
+  clock.mockRestore();
+  await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+  expect(hook.result.current[0]).toBe("Goodbye");
+});

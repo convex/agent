@@ -71,8 +71,13 @@ export function useSmoothText(
     if (!isStreaming) {
       return;
     }
-    if (smoothState.current.lastUpdateLength !== text.length) {
-      const timeSinceLastUpdate = Date.now() - smoothState.current.lastUpdate;
+    const timeSinceLastUpdate = Date.now() - smoothState.current.lastUpdate;
+    // With no time since the last update there is no rate to measure: an
+    // update in the same millisecond would divide by zero.
+    if (
+      smoothState.current.lastUpdateLength !== text.length &&
+      timeSinceLastUpdate > 0
+    ) {
       const latestCharsPerMs =
         (text.length - smoothState.current.lastUpdateLength) /
         timeSinceLastUpdate;
