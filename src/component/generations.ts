@@ -8,7 +8,6 @@ import {
   type QueryCtx,
 } from "./_generated/server.js";
 import {
-  addMessagesArgs,
   addMessagesHandler,
   approvalClaim,
   deleteMessage,
@@ -32,12 +31,33 @@ import {
 } from "./streams.js";
 import { changeRefcount } from "./files.js";
 import { vFailureKind } from "./schema.js";
+import { addMessagesArgs, vOnSaveMessages, vSaved } from "./saveArgs.js";
+import { omit, pick } from "convex-helpers";
 import { cancelQueued, turnOfRow, turnsAt } from "./stamps.js";
 import type { MessageDoc, OnSaveMessagesArgs } from "../validators.js";
 import { approvalsAsked } from "../shared.js";
 
 // The durable module: a turn is answered by the one generation its job hands
 // the turn's handle. Nothing here infers which generation that is.
+//
+// The words used here:
+// - turn: the reply to one prompt, one row in `turns`. `send` creates it.
+// - job: the app's generateAction, scheduled once per attempt.
+// - attempt: one scheduling of the job. `turn.attempt` counts them.
+// - handle: the string `${turnId}#${attempt}` the job is scheduled with. An
+//   earlier attempt's handle reads as missing (turnOf).
+// - generation: one streamText call inside a job, numbered by `begin`. Only
+//   the generation whose number is `turn.job.generation` may write.
+// - step: one model call and its tool calls. `turn.openStep` is the step
+//   being written; `saveStep` closes it.
+// - segment: the steps between two approvals. `turn.firstStep` starts it.
+// - anchor: the decision message an approval continuation answers.
+//
+// A job calls three mutations in order: `begin`, `saveStep` once per step,
+// and `returned`. After a retry, an earlier attempt's handle no longer
+// matches, and a superseded generation's number no longer matches, so their
+// writes are refused. A stop ends the turn without refusing: a later save is
+// accepted and told the writer has ended (`writerEnded`).
 
 export const REFUSED = "The turn ended or was retried";
 export const USED =
@@ -422,7 +442,7 @@ async function endReturned(
  * A write into a turn's row from anything but a generation of the turn: as
  * on main, unless a stop took the row off its writer.
  */
-async function writeTurnRow(
+export async function writeTurnRow(
   ctx: MutationCtx,
   row: Doc<"messages">,
   args: Args,
@@ -550,16 +570,17 @@ export function approvalRequestOf(saved: MessageDoc[]) {
  * stays open, and leaves the turn as it was. A save that adds a pending row
  * opens the next step for it.
  */
-async function saveStep(
+async function saveTurnStep(
   ctx: MutationCtx,
   args: Args,
+  writer: { turn: string; generation: number; step?: number },
   pending: Doc<"messages"> | null,
 ): Promise<Saved> {
-  const turn = await turnOf(ctx, args.turn, args.threadId);
-  const step = args.step;
+  const turn = await turnOf(ctx, writer.turn, args.threadId);
+  const step = writer.step;
   if (
     !turn ||
-    turn.job.generation !== args.generation ||
+    turn.job.generation !== writer.generation ||
     (pending && pending.turnId !== turn._id)
   ) {
     throw new Error(REFUSED);
@@ -635,20 +656,16 @@ async function callsAt(ctx: QueryCtx, turnId: Id<"turns">, step: number) {
  * its mutation tools recorded. With none open, it replays only: its last save
  * answered the turn.
  */
-async function begin(
+async function beginGeneration(
   ctx: MutationCtx,
   args: Args,
+  handle: string,
   turn: Turn,
   at: Id<"messages">,
-  pending: Doc<"messages"> | null,
 ): Promise<Saved> {
-  if (args.messages.length !== 1 || args.messages[0].status !== "pending") {
-    throw new Error("A turn's generation saves no new messages");
-  }
   if (turn.job.generation !== undefined) {
     throw new Error(USED);
   }
-  const handle = args.turn!;
   const generation = turn.generations + 1;
   const atOrder = await rowsAt(ctx, turn);
   // The current segment's rows: after an approval, its continuation's.
@@ -685,7 +702,7 @@ async function begin(
       { ...args, promptMessageId: at, generationId: handle },
       undefined,
       { turnId: turn._id, step: open },
-      pending,
+      null,
     );
     return { ...saved, resume: { ...resume, steps } };
   }
@@ -752,7 +769,7 @@ async function begin(
 }
 
 /** A send with `generate`. Its turn becomes its prompt's answer. */
-async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
+export async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
   const { generate, ...rest } = args;
   if (rest.pendingMessageId !== undefined) {
     throw new Error(
@@ -857,30 +874,78 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
   return saved;
 }
 
-/** The saves addMessages routes here, with what it already read. */
-export async function save(
-  ctx: MutationCtx,
-  args: Args,
-  pending: Doc<"messages"> | null,
-): Promise<Saved> {
-  if (args.generate !== undefined) {
-    if (args.turn !== undefined) {
-      throw new Error("A save starts a turn or answers one, not both");
+/**
+ * A generation's first call, with the handle its job was scheduled with. It
+ * takes the turn's next generation number. Only when a step is open does it
+ * add the pending row its reply streams into, or reopen the one an earlier
+ * attempt left. It returns the saved steps, which the generation replays
+ * without a model call, and the open step, if any, which it runs first.
+ */
+export const begin = mutation({
+  args: {
+    turn: v.string(),
+    ...pick(addMessagesArgs, [
+      "threadId",
+      "userId",
+      "promptMessageId",
+      "failPendingSteps",
+      "createStream",
+    ]),
+    onSaveMessages: vOnSaveMessages,
+  },
+  returns: vSaved,
+  handler: async (ctx, { turn: handle, ...args }): Promise<Saved> => {
+    const turn = await turnOf(ctx, handle, args.threadId);
+    if (!turn || turn.status === "ended") throw new Error(REFUSED);
+    const at = promptOf(turn);
+    const pending = {
+      message: { role: "assistant" as const, content: [] },
+      status: "pending" as const,
+    };
+    return beginGeneration(
+      ctx,
+      atPrompt({ ...args, messages: [pending] }, at),
+      handle,
+      turn,
+      at,
+    );
+  },
+});
+
+/**
+ * A generation's save of the step it has open. `turn` and `generation` are
+ * the handle and number its begin returned. A save from an earlier attempt or
+ * an earlier generation, or of a step that isn't open, throws REFUSED.
+ */
+export const saveStep = mutation({
+  args: {
+    turn: v.string(),
+    generation: v.number(),
+    step: v.optional(v.number()),
+    ...omit(addMessagesArgs, [
+      "generate",
+      "idempotencyKey",
+      "order",
+      "reuseReply",
+      "replaceReply",
+      "createStream",
+    ]),
+  },
+  returns: vSaved,
+  handler: async (ctx, { turn, generation, step, ...args }): Promise<Saved> => {
+    const pending = args.pendingMessageId
+      ? await getInScope(ctx, "messages", args.pendingMessageId, {
+          threadId: args.threadId,
+        })
+      : null;
+    // The row is gone: a new answer to its prompt replaced the turn, or a
+    // delete took the row.
+    if (args.pendingMessageId !== undefined && !pending) {
+      throw new Error(REFUSED);
     }
-    return send(ctx, args);
-  }
-  // Its row is gone: a new answer to its prompt replaced the turn, or a
-  // delete took the row.
-  if (args.pendingMessageId !== undefined && !pending) {
-    throw new Error(REFUSED);
-  }
-  if (args.generation !== undefined) return saveStep(ctx, args, pending);
-  if (pending?.turnId) return writeTurnRow(ctx, pending, args);
-  const turn = await turnOf(ctx, args.turn, args.threadId);
-  if (!turn || turn.status === "ended") throw new Error(REFUSED);
-  const at = promptOf(turn);
-  return begin(ctx, atPrompt(args, at), turn, at, pending);
-}
+    return saveTurnStep(ctx, args, { turn, generation, step }, pending);
+  },
+});
 
 /** A save with a turn's handle answers the turn's prompt. */
 function atPrompt(args: Args, at: Id<"messages">): Args {
@@ -1372,7 +1437,8 @@ export const recordedOutput = query({
 export const runMutation = mutation({
   args: {
     ...vCallAt,
-    handle: v.string(),
+    // The tool's mutation, as a function handle, and the args to run it with.
+    mutation: v.string(),
     args: v.any(),
     content: v.optional(v.any()),
   },
@@ -1384,7 +1450,7 @@ export const runMutation = mutation({
         throw new Error(REFUSED);
       case "claimed":
         return await ctx.runMutation(
-          args.handle as FunctionHandle<"mutation">,
+          args.mutation as FunctionHandle<"mutation">,
           args.args,
         );
       case "keyed": {
@@ -1396,7 +1462,7 @@ export const runMutation = mutation({
         // key's effect already ran, so its record answers.
         if (record) return record.output;
         const output = await ctx.runMutation(
-          args.handle as FunctionHandle<"mutation">,
+          args.mutation as FunctionHandle<"mutation">,
           args.args,
         );
         // Recorded whatever the turn's status, for the turn's life: a plain

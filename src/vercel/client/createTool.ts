@@ -528,7 +528,7 @@ async function runRecorded(
     case "component":
       return ctx.runMutation(at.generation.component.generations.runMutation, {
         ...at.args,
-        handle: await createFunctionHandle(ref),
+        mutation: await createFunctionHandle(ref),
         args,
         content: await recordedContent(ctx, at.generation, options.toolCallId),
       });
