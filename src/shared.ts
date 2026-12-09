@@ -29,19 +29,11 @@ export function isTool(message: MessageLike) {
 
 /**
  * An assistant message that ends its reply: it has no call or approval request
- * the app has to answer. A provider runs its own calls.
+ * the app has to answer.
  */
 export function finishesAnswer(message: MessageLike | undefined): boolean {
   if (message === undefined || message.role !== "assistant") return false;
-  if (typeof message.content === "string") return true;
-  return !message.content.some(asksTheApp);
-}
-
-function asksTheApp(part: MessagePartLike): boolean {
-  const appToolCall =
-    part.type === "tool-call" && part.providerExecuted !== true;
-  const approvalRequest = part.type === "tool-approval-request";
-  return appToolCall || approvalRequest;
+  return callsAsked([message]).size === 0;
 }
 
 /**
@@ -53,14 +45,31 @@ export function waitsOnApp(messages: readonly MessageLike[]): boolean {
   return [...callsAsked(messages)].some((id) => !answered.has(id));
 }
 
-/** The calls these messages ask the app to run or decide on. */
+/**
+ * The calls these messages ask the app to run or decide on: each tool call a
+ * provider doesn't run itself. An approval request asks about its call, so it
+ * asks the app exactly when its call does.
+ */
 export function callsAsked(
   messages: readonly (MessageLike | undefined)[],
 ): Set<string | undefined> {
   return new Set(
     partsOf(messages)
-      .filter(asksTheApp)
+      .filter(
+        (part) => part.type === "tool-call" && part.providerExecuted !== true,
+      )
       .map((part) => part.toolCallId),
+  );
+}
+
+/** The approval requests these messages ask the app: one per call it asks. */
+export function approvalsAsked(
+  messages: readonly (MessageLike | undefined)[],
+): MessagePartLike[] {
+  const asked = callsAsked(messages);
+  return partsOf(messages).filter(
+    (part) =>
+      part.type === "tool-approval-request" && asked.has(part.toolCallId),
   );
 }
 

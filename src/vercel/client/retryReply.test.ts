@@ -561,6 +561,19 @@ test("a step whose approval was denied waits on nothing before its result is sav
   expect(waitsOnApp(step)).toBe(false);
 });
 
+test("a step whose provider-executed call asks for approval doesn't wait on the app", () => {
+  const step = [
+    {
+      role: "assistant" as const,
+      content: [
+        { type: "tool-call", toolCallId: "p1", providerExecuted: true },
+        { type: "tool-approval-request", toolCallId: "p1", approvalId: "a1" },
+      ],
+    },
+  ];
+  expect(waitsOnApp(step)).toBe(false);
+});
+
 test("two agents with one replyKey keep their own replies", async () => {
   const s = await setup(...["Mine", "Other", "New"].map(text));
   const key = { replyKey: "summary" };
