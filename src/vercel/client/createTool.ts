@@ -589,7 +589,7 @@ function callAtOf(
 
 /** What the call's mutation recorded, wherever the component recorded it. */
 async function recordOf(
-  ctx: Pick<ToolCtx, "runQuery">,
+  ctx: Pick<ToolCtx, "runMutation">,
   generation: GenerationState,
   options: ToolExecutionOptions<any>,
 ): Promise<{ output: unknown } | null> {
@@ -598,7 +598,7 @@ async function recordOf(
     case "caller":
       return null;
     case "component":
-      return ctx.runQuery(
+      return ctx.runMutation(
         generation.component.generations.recordedOutput,
         at.args,
       );
@@ -866,7 +866,7 @@ type ReplayPlan = {
  * step follows the saved ones in `plan.steps`.
  */
 export async function recordedOutputs(
-  ctx: Pick<ToolCtx, "runQuery">,
+  ctx: Pick<ToolCtx, "runMutation">,
   generation: Pick<GenerationState, "component" | "threadId" | "turn">,
   plan: ReplayPlan,
   openStep: number | undefined,
@@ -878,7 +878,7 @@ export async function recordedOutputs(
   const calls = openSteps.flatMap((step) => callsIn(step.content));
   const records = await Promise.all(
     calls.map((call) =>
-      ctx.runQuery(component.generations.recordedOutput, {
+      ctx.runMutation(component.generations.recordedOutput, {
         threadId,
         turn: turn.handle,
         generation: turn.generation,
@@ -907,7 +907,7 @@ export async function recordedOutputs(
  * the tool set, for the calls a continuation approved.
  */
 export function standInTools(
-  ctx: Pick<ToolCtx, "runQuery">,
+  ctx: Pick<ToolCtx, "runMutation">,
   generation: GenerationState,
   plan: ReplayPlan,
   tools: ToolSet,

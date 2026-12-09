@@ -1,3 +1,4 @@
+import { loadStoredToolOutputs } from "../mapping.js";
 import {
   asSchema,
   isStepCount,
@@ -434,7 +435,12 @@ function restoreApprovalIds(
 
 /** What a generation's save opened before its model call. */
 type Opened =
-  | { kind: "generation"; order: number; generation: number }
+  | {
+      kind: "generation";
+      generationId: string;
+      order: number;
+      generation: number;
+    }
   | { kind: "reply"; messageId: string }
   | { kind: "nothing" };
 
@@ -568,6 +574,8 @@ export async function startTurnGeneration<
           turn: turnHandle,
           createStream: opts.createStream && {
             ...opts.createStream,
+            // This client saves each tool result as a row of its own.
+            toolResultRows: "perResult" as const,
             agentName: opts.agentName,
             model: getModelName(model),
             provider: getProviderName(model),
@@ -585,6 +593,57 @@ export async function startTurnGeneration<
           streamId: undefined,
           resume: undefined,
         };
+  // What the save opened, which a failed read before the model call fails: a
+  // generation its begin opened reports it as it does a model's, and a plain
+  // reply its save made fails with it.
+  const opened: Opened =
+    resume !== undefined && resume.done !== true
+      ? {
+          kind: "generation",
+          generationId: resume.generationId,
+          order: resume.order,
+          generation: resume.generation,
+        }
+      : turnHandle === undefined && pendingMessage !== undefined
+        ? { kind: "reply", messageId: pendingMessage._id }
+        : { kind: "nothing" };
+  const failOpened = async (error: unknown): Promise<never> => {
+    const result = { status: "failed" as const, error: errorToString(error) };
+    switch (opened.kind) {
+      case "generation":
+        await ctx.runMutation(component.messages.finalizeGeneration, {
+          threadId: threadId!,
+          order: opened.order,
+          generationId: opened.generationId,
+          generation: opened.generation,
+          result,
+          onSaveMessages,
+          failure: failureOf(error),
+        });
+        break;
+      case "reply":
+        await ctx.runMutation(component.messages.finalizeMessage, {
+          messageId: opened.messageId,
+          result,
+          onSaveMessages,
+        });
+        break;
+      case "nothing":
+        break;
+    }
+    throw error;
+  };
+  if (resume) {
+    // A replayed call gives the value in its row. A file that can't be read
+    // fails the generation here, where it would otherwise stay open with no
+    // attempt running.
+    resume.replay = await Promise.all(
+      resume.replay.map(async ({ step, messages }) => ({
+        step,
+        messages: await loadStoredToolOutputs(ctx, component, messages),
+      })),
+    ).catch(failOpened);
+  }
   // The generation holding a turn's handle replays what an earlier attempt of
   // it did, and records what its mutation tools commit.
   let plan: ReturnType<typeof replayPlan> | undefined;
@@ -607,44 +666,6 @@ export async function startTurnGeneration<
       ? { handle: resume.generationId, generation: resume.generation }
       : undefined;
   const openStep = resume?.steps?.[0]?.step;
-  // What the save opened, which a failed read before the model call fails: a
-  // generation its begin opened reports it as it does a model's, and a plain
-  // reply its save made fails with it.
-  const opened: Opened =
-    resume !== undefined && resume.done !== true
-      ? {
-          kind: "generation",
-          order: resume.order,
-          generation: resume.generation,
-        }
-      : turnHandle === undefined && pendingMessage !== undefined
-        ? { kind: "reply", messageId: pendingMessage._id }
-        : { kind: "nothing" };
-  const failOpened = async (error: unknown) => {
-    const result = { status: "failed" as const, error: errorToString(error) };
-    switch (opened.kind) {
-      case "generation":
-        await ctx.runMutation(component.messages.finalizeGeneration, {
-          threadId: threadId!,
-          order: opened.order,
-          generationId,
-          generation: opened.generation,
-          result,
-          onSaveMessages,
-          failure: failureOf(error),
-        });
-        return;
-      case "reply":
-        await ctx.runMutation(component.messages.finalizeMessage, {
-          messageId: opened.messageId,
-          result,
-          onSaveMessages,
-        });
-        return;
-      case "nothing":
-        return;
-    }
-  };
   const read = async (): Promise<{
     prompt: Awaited<ReturnType<typeof contextFor>>;
     recorded: RecordedOutputs;
@@ -666,10 +687,7 @@ export async function startTurnGeneration<
           )
         : new Map(),
   });
-  const { prompt, recorded } = await read().catch(async (error: unknown) => {
-    await failOpened(error);
-    throw error;
-  });
+  const { prompt, recorded } = await read().catch(failOpened);
   const { savedCalls, decisions, ...context } = prompt;
   // The turn's step of each step of the generation's one AI SDK call, by its
   // stepNumber: the saved steps begin listed, replaying, then its open step,

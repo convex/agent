@@ -36,6 +36,7 @@ import {
 import {
   autoDenyUnresolvedApprovals,
   docsToModelMessages,
+  loadStoredToolOutputs,
   toModelMessage,
 } from "../mapping.js";
 import {
@@ -331,7 +332,13 @@ export async function fetchRecentAndSearchMessages(
     );
   }
   // Ensure we don't include tool messages without a corresponding tool call
-  return { recentMessages, searchMessages };
+  // Only an action can read file storage: a query or mutation returns a
+  // stored tool result as saved, with its empty value and the reference.
+  if (!("runAction" in ctx)) return { recentMessages, searchMessages };
+  return {
+    recentMessages: await loadStoredToolOutputs(ctx, component, recentMessages),
+    searchMessages: await loadStoredToolOutputs(ctx, component, searchMessages),
+  };
 }
 
 /**

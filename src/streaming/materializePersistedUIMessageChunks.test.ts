@@ -511,16 +511,31 @@ describe("projectPersistedUIMessageChunks", () => {
               providerExecuted: true,
             },
             {
-              type: "tool-result",
-              toolCallId: "static-call",
-              output: { type: "execution-denied" },
-            },
-            {
               type: "tool-approval-response",
               approvalId: "approval-2",
               approved: false,
               reason: "denied",
             },
+          ],
+        },
+      },
+      // Each result is a tool message of its own, as a step's save makes them.
+      {
+        message: {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "static-call",
+              output: { type: "execution-denied" },
+            },
+          ],
+        },
+      },
+      {
+        message: {
+          role: "tool",
+          content: [
             {
               type: "tool-result",
               toolCallId: "dynamic-call",
@@ -536,7 +551,9 @@ describe("projectPersistedUIMessageChunks", () => {
     expect(
       actual.flatMap((message) =>
         Array.isArray(message.message.content)
-          ? message.message.content.filter((part) => part.type === "tool-result")
+          ? message.message.content.filter(
+              (part) => part.type === "tool-result",
+            )
           : [],
       ),
     ).toHaveLength(2);

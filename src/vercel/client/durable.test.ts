@@ -148,6 +148,14 @@ const placeRef = makeFunctionReference<"mutation">(
   { item: string },
   string
 >;
+const bulkyRef = makeFunctionReference<"mutation">(
+  "chat:bulky",
+) as unknown as FunctionReference<
+  "mutation",
+  "internal",
+  { item: string },
+  string
+>;
 const soldOutRef = makeFunctionReference<"mutation">(
   "chat:soldOut",
 ) as unknown as FunctionReference<
@@ -319,6 +327,14 @@ const { createTest } = app.defineModules({
       handler: async (ctx, order) => {
         await ctx.db.insert("orders", order);
         return `placed ${order.item}`;
+      },
+    }),
+    // Places an order and returns 900 KB, near a document's size limit.
+    bulky: app.internalMutation({
+      args: { item: v.string() },
+      handler: async (ctx, order) => {
+        await ctx.db.insert("orders", order);
+        return "x".repeat(900_000);
       },
     }),
     who: app.internalMutation({
@@ -3691,4 +3707,142 @@ test("a plain continuation's approved mutation tool runs as the signed-in caller
       : [],
   );
   expect(outputs).toEqual([{ type: "text", value: "alice" }]);
+});
+
+/** A turn's generation with `bulky`, a mutation tool that returns 900 KB. */
+function bulkyRun(stopWhen?: (event: { steps: any[] }) => boolean) {
+  const bulky = createTool({
+    inputSchema: z.object({ item: z.string() }),
+    mutation: bulkyRef,
+  });
+  return async (ctx: ActionCtx, ids: Ids, model: MockModel) => {
+    const r = await chat.streamText(
+      ctx,
+      { threadId: ids.threadId },
+      {
+        ...turnOf(ids),
+        model,
+        tools: { ...tools, bulky },
+        stopWhen: stopWhen ?? stepCountIs(6),
+      },
+      deltas,
+    );
+    await r.consumeStream();
+  };
+}
+const threeBulky = toolStep(
+  ["b1", "b2", "b3"].map((id) => ({ id, tool: "bulky", input: { item: id } })),
+);
+
+test("a step whose three mutation tool results total 2.7 MB saves one tool message per result, each value in file storage", async () => {
+  job.push((ctx, ids) => bulkyRun()(ctx, ids, scripted(threeBulky, "Done.")));
+  const s = await sent(custom);
+  await s.drain();
+  const docs = await s.docs();
+  expect({
+    rows: await s.rows(),
+    orders: (await s.orders()).length,
+    // Each saved value is empty: its text is in the file its URL names.
+    values: docs
+      .filter((d) => d.message?.role === "tool")
+      .map((d) => {
+        const content = d.message!.content as {
+          output?: { value?: unknown };
+        }[];
+        return content.map((part) => part.output?.value);
+      }),
+    files: docs.map((d) => d.fileIds?.length ?? 0),
+  }).toEqual({
+    rows: [
+      ["user", "success", "Go."],
+      ["assistant", "success", undefined],
+      ["tool", "success", undefined],
+      ["tool", "success", undefined],
+      ["tool", "success", undefined],
+      ["assistant", "success", "Done."],
+    ],
+    orders: 3,
+    values: [[""], [""], [""]],
+    files: [0, 0, 1, 1, 1, 0],
+  });
+});
+
+test("a retry replays a saved step whose mutation tool results were moved to file storage: stopWhen gets each result whole and no mutation runs again", async () => {
+  const lengths: number[][] = [];
+  const stopWhen = ({ steps }: { steps: any[] }) => {
+    lengths.push(
+      steps.map((step) =>
+        step.toolResults.reduce(
+          (sum: number, result: { output: unknown }) =>
+            sum + String(result.output).length,
+          0,
+        ),
+      ),
+    );
+    return steps.length >= 6;
+  };
+  job.push(
+    (ctx, ids) =>
+      bulkyRun(stopWhen)(
+        ctx,
+        ids,
+        scripted(threeBulky, new Error("socket hang up")),
+      ),
+    async (ctx, ids) => {
+      lengths.length = 0;
+      await bulkyRun(stopWhen)(ctx, ids, scripted("Done."));
+    },
+  );
+  const s = await sent(custom);
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  expect({
+    lengths,
+    orders: (await s.orders()).length,
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    // The AI SDK asks stopWhen after the replayed step, which has tool
+    // calls, and not after the answer.
+    lengths: [[2_700_000]],
+    orders: 3,
+    last: ["assistant", "success", "Done."],
+  });
+});
+
+test("a retry that can't read a saved step's stored tool result fails the generation its begin opened", async () => {
+  const finalized: unknown[] = [];
+  let thrown: unknown;
+  job.push(
+    (ctx, ids) =>
+      bulkyRun()(ctx, ids, scripted(threeBulky, new Error("socket hang up"))),
+    async (ctx, ids) => {
+      // The mutations the retry runs after its begin: finalizeGeneration in
+      // component/messages.ts is the one that takes a `generation` and a
+      // `result`.
+      const runMutation = ctx.runMutation.bind(ctx);
+      ctx.runMutation = (async (fn: never, a: Record<string, unknown>) => {
+        if (a.generation !== undefined && a.result !== undefined) {
+          finalized.push(a.result);
+        }
+        return runMutation(fn, a as never);
+      }) as typeof ctx.runMutation;
+      // File storage answers the retry's read of the stored value with an
+      // error.
+      ctx.storage.get = async () => {
+        throw new Error("A stored tool result could not be read");
+      };
+      await bulkyRun()(ctx, ids, scripted("unused")).catch((error: unknown) => {
+        thrown = error;
+      });
+    },
+  );
+  const s = await sent(custom);
+  await s.drain();
+  await s.retry();
+  await s.drain();
+  expect({ thrown: String(thrown), finalized }).toMatchObject({
+    thrown: expect.stringContaining("A stored tool result could not be read"),
+    finalized: [{ status: "failed" }],
+  });
 });

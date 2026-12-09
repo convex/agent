@@ -686,6 +686,48 @@ test("a retry after a crash past many mutation tool calls with large results beg
   });
 });
 
+test("a mutation tool call whose result and step content together pass a document's size is recorded, and a retry gets the result back", async () => {
+  const s = await sent({ transactionLimits: true });
+  // The record's row holds the step's content and the call's output. With
+  // the 900 KB output inline the row would be 1.3 MB: `insertRecord` keeps
+  // the output in file storage, and the retry reads it.
+  const call = async (ctx: ActionCtx, ids: Ids) =>
+    (await ctx.runMutation(agent.generations.runMutation, {
+      threadId: ids.threadId,
+      handle: await createFunctionHandle(bulkyRef),
+      args: { item: "book" },
+      turn: ids.turn,
+      ...at(ids),
+      toolCallId: "p1",
+      content: [{ type: "text", text: "x".repeat(400_000) }],
+    })) as string;
+  const sizes: number[] = [];
+  jobs.push(async (ctx, ids) => {
+    await begin(ctx, ids);
+    sizes.push((await call(ctx, ids)).length);
+    return "crash";
+  });
+  await s.drain();
+  const retried = await s.retry();
+  jobs.push(async (ctx, ids) => {
+    const { messages } = await begin(ctx, ids);
+    sizes.push((await call(ctx, ids)).length);
+    await fill(ctx, ids, messages[0]._id, "Placed.");
+  });
+  await s.drain();
+  expect({
+    retried,
+    sizes,
+    orders: (await s.orders()).length,
+    reply: (await s.rows()).at(-1),
+  }).toEqual({
+    retried: true,
+    sizes: [900_000, 900_000],
+    orders: 1,
+    reply: ["assistant", "success", "Placed."],
+  });
+});
+
 test("a call that runs a different mutation at a recorded key, as after a deploy, gets the recorded output and runs nothing", async () => {
   const outcomes: unknown[] = [];
   const s = await sent();

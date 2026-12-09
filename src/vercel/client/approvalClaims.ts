@@ -7,7 +7,12 @@ import type {
   ToolSet,
 } from "ai";
 import { createToolModelOutput } from "ai/internal";
-import { serializeMessage, toModelMessage } from "../mapping.js";
+import {
+  loadStoredToolOutputs,
+  serializeMessage,
+  toModelMessage,
+} from "../mapping.js";
+import { inlineBudget } from "../fileMaterialization.js";
 import {
   resultDetails,
   withToolDetails,
@@ -105,10 +110,17 @@ export function approvalClaims(
       });
     if (claim.kind === "run") return { keyed: claim.keyed };
     if (claim.kind === "refused") throw STARTED_ELSEWHERE;
-    const [part] = toModelMessage({
-      role: "tool",
-      content: [claim.part],
-    }).content as ToolResultPart[];
+    // The saved result may keep its value in file storage. A failed read of
+    // that file is not the tool's error: recorded in `failed`, it fails the
+    // AI SDK call, where the execute wrapper's catch would save it as the
+    // call's result and give it to the model.
+    const [saved] = await loadStoredToolOutputs(ctx, component, [
+      { message: { role: "tool" as const, content: [claim.part] } },
+    ]).catch((error: unknown) => {
+      failed.set(toolCallId, error);
+      throw error;
+    });
+    const [part] = toModelMessage(saved.message).content as ToolResultPart[];
     const modelOutput = part.output;
     if (modelOutput.type === "error-text") throw modelOutput.value;
     return {
@@ -285,18 +297,31 @@ export function approvalClaims(
     return left;
   };
   const save = async (answered: ToolResultPart[]) => {
+    // `answerApprovals` puts each result in its decision's row, so the
+    // results of one row share its inline budget.
+    const budgets = new Map(
+      answered.map((part) => [
+        decisions.get(part.toolCallId)!.messageId,
+        inlineBudget(),
+      ]),
+    );
     const results = await Promise.all(
       answered.map(async (part) => {
-        const { message, fileIds } = await serializeMessage(ctx, component, {
-          role: "tool",
-          content: [
-            withToolDetails(
-              part,
-              resultDetails(savedCalls?.get(part.toolCallId) ?? {}),
-            ),
-          ],
-        });
         const { approvalId, messageId } = decisions.get(part.toolCallId)!;
+        const { message, fileIds } = await serializeMessage(
+          ctx,
+          component,
+          {
+            role: "tool",
+            content: [
+              withToolDetails(
+                part,
+                resultDetails(savedCalls?.get(part.toolCallId) ?? {}),
+              ),
+            ],
+          },
+          budgets.get(messageId),
+        );
         return {
           approvalId,
           messageId,

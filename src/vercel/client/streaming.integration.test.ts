@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test } from "vitest";
 import { createThread } from "../../client/threads.js";
 import type { GenericSchema, SchemaDefinition } from "convex/server";
 import { streamText } from "ai";
+import { getConvexSize } from "convex/values";
 import { components, initConvexTest } from "./setup.test.js";
 import { mockModel } from "./mockModel.js";
 import {
@@ -1143,5 +1144,37 @@ describe("Compression", () => {
     ];
     const compressed = compressUIMessageChunks(parts as any);
     expect(compressed).toHaveLength(3); // start, merged text, finish
+  });
+});
+
+describe("stream deltas with large tool results", () => {
+  test("ten 200 KB results in one write stream in order, each delta under a document's size", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const streamer = new DeltaStreamer(
+        components.agent,
+        ctx,
+        { ...defaultTestOptions },
+        { ...testMetadata, threadId },
+      );
+      const outputs = Array.from({ length: 10 }, (_, i) => ({
+        type: "tool-output-available" as const,
+        toolCallId: `c${i}`,
+        output: "x".repeat(200_000),
+      }));
+      await streamer.addParts(outputs);
+      await streamer.finish();
+      const deltas = await ctx.runQuery(components.agent.streams.listDeltas, {
+        threadId,
+        cursors: [{ cursor: 0, streamId: streamer.streamId! }],
+      });
+      const { parts } = collectContiguousStreamParts(deltas);
+      const largestDelta = Math.max(...deltas.map((d) => getConvexSize(d)));
+      expect(largestDelta).toBeLessThan(1024 * 1024);
+      expect(parts.map((p: any) => p.toolCallId)).toEqual(
+        outputs.map((p) => p.toolCallId),
+      );
+    });
   });
 });

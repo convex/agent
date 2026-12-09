@@ -14,6 +14,7 @@ import {
   vStreamSaved,
 } from "../validators.js";
 import { typedV } from "convex-helpers/validators";
+import { vStoredEncoding } from "../streaming/storedToolValue.js";
 import vectorTables, { vVectorId } from "./vector/tables.js";
 
 // A turn generation's failure: a transient one runs the job again by itself, a
@@ -153,6 +154,11 @@ export const schema = defineSchema({
     format: v.optional(
       v.union(v.literal("UIMessageChunk"), v.literal("TextStreamPart")),
     ),
+    // Set by a client whose step saves put each tool result in a row of its
+    // own. Recovery skips the rows a step already saved by counting them, so
+    // a stream without it, from an earlier client, recovers one tool row per
+    // step.
+    toolResultRows: v.optional(v.literal("perResult")),
 
     threadId: v.id("threads"),
     order: v.number(),
@@ -306,6 +312,10 @@ export const schema = defineSchema({
     turnId: v.id("turns"),
     step: v.number(),
     output: v.any(),
+    // Set when the output is kept in file storage, and `output` is null.
+    storedOutput: v.optional(
+      v.object({ storageId: v.id("_storage"), encoding: vStoredEncoding }),
+    ),
     // The step's model content as far as the client had read it.
     content: v.optional(v.any()),
     // Its parts: a step's content only grows, so the step's record with the

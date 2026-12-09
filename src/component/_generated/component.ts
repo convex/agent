@@ -158,7 +158,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
       recordedOutput: FunctionReference<
-        "query",
+        "mutation",
         "internal",
         {
           approvalId?: string;
@@ -216,6 +216,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             model?: string;
             provider?: string;
             providerOptions?: Record<string, Record<string, any>>;
+            toolResultRows?: "perResult";
           };
           embeddings?: {
             dimension:
@@ -7299,6 +7300,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           providerOptions?: Record<string, Record<string, any>>;
           stepOrder: number;
           threadId: string;
+          toolResultRows?: "perResult";
           userId?: string;
         },
         string,

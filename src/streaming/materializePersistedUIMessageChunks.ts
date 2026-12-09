@@ -1,4 +1,9 @@
 import {
+  storedChunkOutput,
+  storedRefsOf,
+  toolRows,
+} from "./storedToolValue.js";
+import {
   vToolResultOutput,
   type Message,
   type MessageContentParts,
@@ -44,6 +49,7 @@ export function projectPersistedUIMessageChunks(
   chunks: readonly unknown[],
   metadata: PersistedStreamMetadata,
   fileRefs: readonly { url: string; fileId: string }[] = [],
+  resultPerRow = true,
 ): MessageWithMetadataInternal[] {
   if (stream.format !== "UIMessageChunk") {
     throw new Error(
@@ -70,6 +76,7 @@ export function projectPersistedUIMessageChunks(
     stream,
     metadata,
     fileRefs,
+    resultPerRow,
   );
 }
 
@@ -103,6 +110,7 @@ export function projectPersistedUIMessageChunkParts(
   stream: StreamMessage,
   metadata: PersistedStreamMetadata,
   fileRefs: readonly { url: string; fileId: string }[] = [],
+  resultPerRow = true,
 ): MessageWithMetadataInternal[] {
   const blocks: PersistedUIMessagePart[][] = [];
   let block: PersistedUIMessagePart[] = [];
@@ -271,11 +279,12 @@ export function projectPersistedUIMessageChunkParts(
         toolContent.push(toolResult(part, "normal"));
       }
     }
-    if (toolContent.length > 0) {
-      messages.push({
-        message: { role: "tool", content: toolContent },
-        sources: [],
-      });
+    // Recovery skips the rows a step already saved by counting them, so it
+    // makes the rows `toolRows` makes. A stream an earlier client started
+    // saved one tool row per step.
+    const rows = resultPerRow ? toolRows(toolContent) : [toolContent];
+    for (const content of rows.filter((content) => content.length > 0)) {
+      messages.push({ message: { role: "tool", content }, sources: [] });
     }
   }
 
@@ -353,6 +362,9 @@ function referencedFileIds(
         }
       }
     }
+    if (part.type === "tool-result") {
+      for (const ref of storedRefsOf(part.output)) urls.add(ref.url);
+    }
   }
   return [
     ...new Set(
@@ -390,17 +402,28 @@ function toolResult(
             : typeof raw === "string"
               ? { type: "text" as const, value: raw }
               : { type: "json" as const, value: raw ?? null };
+  // A stored result streamed with an empty value and a reference to its
+  // file. A failed call's stored error is an `error-text` value in either
+  // mode: its file holds the text itself.
+  const stored =
+    mode === "execution-denied"
+      ? undefined
+      : storedChunkOutput(part.resultProviderMetadata);
   const providerOptions =
-    part.resultProviderMetadata ?? part.callProviderMetadata;
+    stored !== undefined
+      ? (stored.metadata ?? part.callProviderMetadata)
+      : (part.resultProviderMetadata ?? part.callProviderMetadata);
   return withToolDetails(
     {
       type: "tool-result" as const,
       toolCallId: part.toolCallId,
       toolName: getToolName(part),
       output:
-        output?.type === "json" || output?.type === "error-json"
-          ? encodeToolJsonFields(output, ["value"], "providerOptions")
-          : output,
+        stored !== undefined
+          ? (stored.output as typeof output)
+          : output?.type === "json" || output?.type === "error-json"
+            ? encodeToolJsonFields(output, ["value"], "providerOptions")
+            : output,
       ...(providerOptions ? { providerOptions } : {}),
     },
     resultDetails(toolPartDetails(part)),

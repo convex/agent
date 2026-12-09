@@ -41,6 +41,11 @@ import type {
   SourcePart,
   vSource,
 } from "../validators.js";
+import {
+  chunkMetadataWithRef,
+  isStorableOutput,
+  savedValueOf,
+} from "../streaming/storedToolValue.js";
 import { omit, pick } from "convex-helpers";
 import {
   decodeToolJsonFields,
@@ -713,8 +718,15 @@ function createAssistantUIMessage<
               : String(output)
             : undefined;
           const call = findToolPart(allParts, contentPart);
+          // A value kept in file storage shows as empty, with its reference
+          // in the part's metadata, as its stream chunk showed it.
+          const savedMetadata = metadataOf(contentPart).providerMetadata;
+          const savedOutput = typedPart.output;
+          const where = savedValueOf(savedOutput);
           const resultProviderMetadata =
-            metadataOf(contentPart).providerMetadata;
+            where.kind === "stored" && isStorableOutput(savedOutput)
+              ? chunkMetadataWithRef(savedMetadata, where.ref, savedOutput.type)
+              : savedMetadata;
           if (call) {
             if (resultProviderMetadata) {
               (

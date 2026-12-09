@@ -9,6 +9,8 @@ import {
 import type { PaginationResult } from "convex/server";
 import { v, type VObject } from "convex/values";
 import { errorToString } from "../../errors.js";
+import { MAX_STREAMED_STEP_RESULT_BYTES } from "../../streaming/valueSize.js";
+import { storeLargeStreamOutputs } from "../mapping.js";
 import {
   encodeToolJsonChunks,
   sendToolJson,
@@ -277,6 +279,8 @@ export class DeltaStreamer<T> {
       | null;
   };
   #nextParts: T[] = [];
+  // What the open step keeps inline of its tool results across its deltas.
+  #stepResults = { bytes: MAX_STREAMED_STEP_RESULT_BYTES };
   #latestWrite: number = 0;
   #ongoingWrite: Promise<void> | undefined;
   #flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -376,7 +380,7 @@ export class DeltaStreamer<T> {
       if (!this.#creatingStreamIdPromise) {
         this.#creatingStreamIdPromise = this.ctx.runMutation(
           this.component.streams.create,
-          this.metadata,
+          { ...this.metadata, toolResultRows: "perResult" },
         );
       }
       this.streamId = await this.#creatingStreamIdPromise;
@@ -715,9 +719,19 @@ export class DeltaStreamer<T> {
     const end = start + pendingParts.length;
     this.#cursor = end;
     this.#nextParts = [];
-    const materialized = this.config.materialize
+    const files = this.config.materialize
       ? await this.config.materialize(pendingParts)
       : { parts: pendingParts, fileRefs: [] };
+    const outputs = await storeLargeStreamOutputs(
+      this.ctx,
+      this.component,
+      files.parts,
+      this.#stepResults,
+    );
+    const materialized = {
+      parts: outputs.parts,
+      fileRefs: [...files.fileRefs, ...outputs.fileRefs],
+    };
     const parts = this.config.compress
       ? this.config.compress(materialized.parts)
       : materialized.parts;

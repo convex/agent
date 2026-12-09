@@ -462,6 +462,57 @@ describe("threads", () => {
     vi.useRealTimers();
   });
 
+  test("deleting a thread deletes the file a record keeps its output in", async () => {
+    vi.useFakeTimers();
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "Go." } }],
+    });
+    await t.run(async (ctx) => {
+      const turnId = await ctx.db.insert("turns", {
+        threadId,
+        order: 0,
+        promptMessageId: messages[0]._id as Id<"messages">,
+        action: "generate",
+        retries: 0,
+        status: "ended",
+        attempt: 1,
+        job: {},
+        generations: 0,
+        nextStep: 0,
+        firstStep: 0,
+      });
+      // A record whose output is over MAX_RECORD_INLINE_BYTES.
+      await ctx.db.insert("records", {
+        key: `${turnId}:0:c0`,
+        turnId,
+        step: 0,
+        output: null,
+        storedOutput: {
+          storageId: await ctx.storage.store(new Blob(["stored"])),
+          encoding: "text",
+        },
+        contentParts: 0,
+      });
+    });
+    const left = () =>
+      t.run(async (ctx) => ({
+        records: (await ctx.db.query("records").collect()).length,
+        files: (await ctx.db.system.query("_storage").collect()).length,
+      }));
+    const before = await left();
+    await t.mutation(api.threads.deleteAllForThreadIdAsync, { threadId });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect({ before, after: await left() }).toEqual({
+      before: { records: 1, files: 1 },
+      after: { records: 0, files: 0 },
+    });
+    vi.useRealTimers();
+  });
+
   test("deleting a thread a row at a time still makes progress through its turns' records", async () => {
     const t = convexTest(schema, modules);
     const thread = await t.mutation(api.threads.createThread, {});
