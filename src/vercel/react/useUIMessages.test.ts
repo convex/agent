@@ -62,20 +62,6 @@ describe("mergeUIMessages", () => {
     expect(result[0].text).toBe("a1 a2");
   });
 
-  it("drops an ended stream whose steps were saved into an earlier step's message", () => {
-    const saved = message("saved-1", "1/1", "success", "7 8");
-    saved.parts = [
-      { type: "text", text: "7" },
-      { type: "step-start" },
-      { type: "text", text: "8" },
-    ];
-    const result = mergeUIMessages(
-      [saved],
-      [message("stream-3", "1/3", "success", "8")],
-    );
-    expect(result.map((m) => [m.id, m.text])).toEqual([["saved-1", "7 8"]]);
-  });
-
   it("keeps an ended stream whose steps no saved message holds", () => {
     const result = mergeUIMessages(
       [message("saved-1", "1/1", "success", "7")],

@@ -11,6 +11,7 @@ import {
   vProviderOptions,
   vProviderMetadata,
   vReasoningDetails,
+  vStreamSaved,
 } from "../validators.js";
 import { typedV } from "convex-helpers/validators";
 import vectorTables, { vVectorId } from "./vector/tables.js";
@@ -175,6 +176,13 @@ export const schema = defineSchema({
      * the stepOrder of the result will be +1 of the tool call.
      */
     stepOrder: v.number(),
+    /**
+     * Set by the save that finishes the stream, whether that save ended it or
+     * something before it did, like a stop or a timeout: the messages the save
+     * wrote and those its generation's earlier steps wrote hold what the stream
+     * carried, and the reply it wrote has this status.
+     */
+    saved: v.optional(vStreamSaved),
     state: v.union(
       v.object({
         kind: v.literal("streaming"),

@@ -3,6 +3,7 @@ import { useMemo, useState, useEffect } from "react";
 import { type UIDataTypes, type UIMessageChunk, type UITools } from "ai";
 import type { StreamQuery, StreamQueryArgs } from "./types.js";
 import { type UIMessage } from "../UIMessages.js";
+import type { MessageStatus } from "../../validators.js";
 import {
   applyUIMessageChunksIncremental,
   blankUIMessage,
@@ -46,6 +47,8 @@ export function useStreamingUIMessages<
   options?: {
     startOrder?: number;
     skipStreamIds?: string[];
+    /** The statuses of the messages the query lists. All by default. */
+    statuses?: MessageStatus[];
   },
   // TODO: make generic on metadata, etc.
 ): UIMessage<METADATA, DATA_PARTS, TOOLS>[] | undefined {
