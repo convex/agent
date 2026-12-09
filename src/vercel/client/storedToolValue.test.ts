@@ -85,6 +85,50 @@ describe("a tool result too large for a document", () => {
     });
   });
 
+  // The AI SDK still accepts these part types, each deprecated for `file`.
+  test.each(["media", "file-data", "image-data"])(
+    "of type content keeps a large %s part in file storage, as it does a file part",
+    async (type) => {
+      const t = initConvexTest();
+      await t.action(async (ctx) => {
+        const { message, fileIds } = await serializeMessage(
+          ctx,
+          components.agent,
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: "c",
+                toolName: "t",
+                output: {
+                  type: "content",
+                  value: [
+                    {
+                      type,
+                      mediaType: "image/png",
+                      data: "A".repeat(1_500_000),
+                    },
+                  ],
+                },
+              },
+            ],
+          } as never,
+        );
+        const [{ output }] = message.content as { output: { value: any[] } }[];
+        expect({
+          part: { ...output.value[0], data: output.value[0].data.type },
+          fits: convexValueSize(message) < MEBIBYTE,
+          files: fileIds?.length,
+        }).toEqual({
+          part: { type: "file", mediaType: "image/png", data: "url" },
+          fits: true,
+          files: 1,
+        });
+      });
+    },
+  );
+
   test("saved in an assistant message, as a provider-executed tool's is, loads back", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
@@ -697,6 +741,45 @@ describe("a stream of large tool results", () => {
         ),
         fit: deltas.every((d) => convexValueSize(d) < MEBIBYTE),
       }).toEqual({ calls: ["a", "b", "c", "d", "e"], fit: true });
+    });
+  });
+
+  test("keeps a delta that holds many short steps under a document's size", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const streamer = new DeltaStreamer<Record<string, unknown>>(
+        components.agent,
+        ctx,
+        options,
+        { ...metadata, threadId, format: "UIMessageChunk" },
+      );
+      // Each step's 120 KB result fits what a step keeps inline, and the ten
+      // of them are 1.2 MB in the one delta this call writes.
+      await streamer.addParts(
+        Array.from({ length: 10 }, (_, i) => [
+          { type: "start-step" },
+          {
+            type: "tool-output-available",
+            toolCallId: `c${i}`,
+            output: big(120_000),
+          },
+          { type: "finish-step" },
+        ]).flat(),
+      );
+      await streamer.finish();
+      const deltas = await ctx.runQuery(components.agent.streams.listDeltas, {
+        threadId,
+        cursors: [{ cursor: 0, streamId: streamer.streamId! }],
+      });
+      const results = deltas
+        .flatMap((d) => d.parts as Record<string, unknown>[])
+        .filter((p) => p.type === "tool-output-available");
+      expect({
+        results: results.length,
+        inline: results.filter((p) => p.output !== "").length,
+        fit: deltas.every((d) => convexValueSize(d) < MEBIBYTE),
+      }).toEqual({ results: 10, inline: 2, fit: true });
     });
   });
 
