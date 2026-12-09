@@ -11,11 +11,15 @@ import {
   type PrepareStepFunction,
   type StepResult,
   type StopCondition,
+  type ToolApprovalConfiguration,
   type ToolCallRepairFunction,
   type ToolSet,
 } from "ai";
 import type { LanguageModelV4Content } from "@ai-sdk/provider";
-import type { Context } from "@ai-sdk/provider-utils";
+import {
+  convertUint8ArrayToBase64,
+  type Context,
+} from "@ai-sdk/provider-utils";
 import {
   serializeResponseMessages,
   serializeObjectResult,
@@ -33,6 +37,7 @@ import type {
 } from "./types.js";
 import type { Message, MessageDoc } from "../../validators.js";
 import {
+  finishesAnswer,
   getModelName,
   getProviderName,
   type ModelOrMetadata,
@@ -370,9 +375,19 @@ async function replyKeyOf(
   }
   const asked = [args.prompt, args.messages];
   if (output !== undefined) asked.push(output);
-  // JSON.stringify writes every ArrayBuffer, such as an image's, as {}.
-  const input = JSON.stringify(asked, (_, value) =>
-    value instanceof ArrayBuffer ? new Uint8Array(value) : value,
+  // JSON.stringify writes an ArrayBuffer as {} and a Uint8Array as an object
+  // with a key per byte, which for a 5 MB image takes hundreds of MB. `this`
+  // holds a Buffer as it was before its toJSON.
+  const input = JSON.stringify(
+    asked,
+    function (this: Record<string, unknown>, name, value) {
+      const data = this[name];
+      if (data instanceof ArrayBuffer) {
+        return convertUint8ArrayToBase64(new Uint8Array(data));
+      }
+      if (data instanceof Uint8Array) return convertUint8ArrayToBase64(data);
+      return value;
+    },
   );
   const digest = await crypto.subtle.digest(
     "SHA-256",
@@ -410,6 +425,23 @@ function savedApprovals(replay: Resume["replay"]) {
         toolCallId,
         signature === undefined ? { approvalId } : { approvalId, signature },
       ]),
+  );
+}
+
+/** The tools, each needing approval for exactly the calls that asked for it. */
+function toolsAskingAsBefore(
+  tools: ToolSet,
+  asked: Map<string, SavedApproval>,
+): ToolSet {
+  return Object.fromEntries(
+    Object.entries(tools).map(([name, tool]) => [
+      name,
+      {
+        ...tool,
+        needsApproval: (_: unknown, { toolCallId }: { toolCallId: string }) =>
+          asked.has(toolCallId),
+      },
+    ]),
   );
 }
 
@@ -856,7 +888,21 @@ export async function startTurnGeneration<
         })
       : undefined;
   const wrapped = wrapTools(toolCtx, generation, args.tools);
-  const current = (claims ? claims.tools(wrapped) : wrapped) ?? {};
+  type ToolApproval = ToolApprovalConfiguration<ToolSet, RUNTIME_CONTEXT>;
+  // A finished plain reply's calls wait for the decisions they asked for, even
+  // if toolApproval or needsApproval would now let execute run.
+  const finishedPlainReply = resume?.done === true && turn === undefined;
+  const callerToolApproval = (args as { toolApproval?: ToolApproval })
+    .toolApproval;
+  const approval: { tools: ToolSet; toolApproval: ToolApproval | undefined } =
+    finishedPlainReply
+      ? {
+          tools: toolsAskingAsBefore(wrapped, approvals),
+          toolApproval: undefined,
+        }
+      : { tools: wrapped, toolApproval: callerToolApproval };
+  const current =
+    (claims ? claims.tools(approval.tools) : approval.tools) ?? {};
   const openStep = resume?.steps?.[0]?.step;
   const recorded: RecordedOutputs = plan
     ? await recordedOutputs(toolCtx, generation, plan, openStep)
@@ -979,12 +1025,14 @@ export async function startTurnGeneration<
     [TURN]: _turn,
     regenerate: _regenerate,
     replyKey: _replyKey,
+    toolApproval: _toolApproval,
     ...aiCallArgs
   } = argsWithoutSystem as typeof argsWithoutSystem & {
     onStepFinish?: unknown;
     [TURN]?: string;
     regenerate?: boolean;
     replyKey?: string;
+    toolApproval?: ToolApproval;
   };
   const include = rawRequestResponseInclude(
     aiCallArgs as {
@@ -1015,14 +1063,7 @@ export async function startTurnGeneration<
       () => !!steps.at(-1)?.replayed && queue.length === 0,
     ],
     tools,
-    toolApproval: replayedToolApproval(
-      generation,
-      (
-        aiCallArgs as {
-          toolApproval?: Parameters<typeof replayedToolApproval>[1];
-        }
-      ).toolApproval,
-    ),
+    toolApproval: replayedToolApproval(generation, approval.toolApproval),
     ...(include ? { include } : {}),
     ...(repair ? { repairToolCall: recordingRepairs(repair, generation) } : {}),
     prepareStep,
@@ -1197,7 +1238,13 @@ export async function startTurnGeneration<
     fail: async (reason, cause = reason) => {
       // The AI SDK checks a call's output after its end saved the reply. The
       // reply it rejects fails, so a call made again asks the model again.
-      if (answered && NoObjectGeneratedError.isInstance(cause)) {
+      // A step that ended on tool calls has no output yet: streamText's output
+      // rejects, but the calls stay for an approval or a client's output.
+      const replyFinished = lastSaved.some((row) =>
+        finishesAnswer(row.message),
+      );
+      const outputRejected = NoObjectGeneratedError.isInstance(cause);
+      if (answered && replyFinished && outputRejected) {
         for (const message of lastSaved) {
           await ctx.runMutation(component.messages.updateMessage, {
             messageId: message._id,

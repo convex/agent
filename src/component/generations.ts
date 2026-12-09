@@ -1337,7 +1337,7 @@ export const callKey = mutation({
  * What a call's mutation returned in the runner's open step, if it ran: a
  * retry replays it for a call whose tool it no longer has.
  */
-export const recordedOutput = query({
+export const recordedOutput = mutation({
   args: {
     threadId: v.id("threads"),
     turn: v.string(),
@@ -1355,7 +1355,9 @@ export const recordedOutput = query({
         q.eq("key", `${stepKey(turn._id, args.step)}:${args.toolCallId}`),
       )
       .first();
-    return record && { output: record.output };
+    // A query has no `ctx.storage.get`, so this is a mutation: `outputOfRecord`
+    // reads an output that `insertRecord` kept in file storage.
+    return record && { output: await outputOfRecord(ctx, record) };
   },
 });
 

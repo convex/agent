@@ -815,7 +815,7 @@ export async function recordedOutputs(
   if (turn === undefined || openStep === undefined) return recorded;
   const openSteps = plan.steps.slice(plan.saved.length);
   for (const call of openSteps.flatMap((step) => callsIn(step.content))) {
-    const record = await ctx.runQuery(component.generations.recordedOutput, {
+    const record = await ctx.runMutation(component.generations.recordedOutput, {
       threadId,
       turn: turn.handle,
       generation: turn.generation,
