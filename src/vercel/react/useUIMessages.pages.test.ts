@@ -483,6 +483,46 @@ describe("useUIMessages when a stream ends", () => {
     ]);
   });
 
+  test("a saved stream left out by the statuses comes back when they change back", async () => {
+    const { promptDoc, pending, streamId } = await startReply(checking);
+    await addMessages({
+      promptMessageId: promptDoc._id,
+      pendingMessageId: pending._id,
+      finishStreamId: streamId,
+      messages: [
+        {
+          message: { role: "assistant", content: "checking" },
+          status: "failed",
+          error: "The model failed",
+        },
+      ],
+    });
+    const hook = renderHook(
+      ({ statuses }: { statuses?: MessageStatus[] }) =>
+        useUIMessages(
+          queries.uiWithoutFailedAllStreams as never,
+          { threadId } as never,
+          { initialNumItems: 10, stream: true as never, statuses },
+        ),
+      {
+        initialProps: { statuses: withoutFailed } as {
+          statuses?: MessageStatus[];
+        },
+      },
+    );
+    const show = async (statuses?: MessageStatus[]) => {
+      await sync(() => hook.rerender({ statuses }));
+      return summarize(hook.result.current.results as UIMessage[]);
+    };
+    const stopped = [
+      prompt,
+      { role: "assistant", status: "failed", parts: ["checking"] },
+    ];
+    expect(await show(withoutFailed)).toEqual(stopped);
+    expect(await show(undefined)).toEqual([prompt]);
+    expect(await show(withoutFailed)).toEqual(stopped);
+  });
+
   test("a later generation's reply saved with citations it didn't stream shows once", async () => {
     const generation = await startLaterGeneration();
     const ui = renderUIMessages("uiAllStreams", 10);
