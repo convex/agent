@@ -37,7 +37,15 @@ import {
   getProviderName,
   type ModelOrMetadata,
 } from "../../shared.js";
-import { wrapTools, type ToolCtx } from "./createTool.js";
+import {
+  callReplay,
+  recordedOutputs,
+  replayedExecution,
+  replayedToolApproval,
+  standInTools,
+  wrapTools,
+  type ToolCtx,
+} from "./createTool.js";
 import type { Agent } from "../index.js";
 import { assert, omit } from "convex-helpers";
 import { saveInputMessages } from "./saveInputMessages.js";
@@ -54,7 +62,9 @@ import {
   stepModels,
   TURN,
   type GenerationState,
+  type RecordedOutputs,
   type Resume,
+  type StepReplay,
 } from "./durable.js";
 import {
   encodeToolJsonInMessages,
@@ -423,6 +433,17 @@ function restoreApprovalIds(
   }
 }
 
+/** What a generation's save opened before its model call. */
+type Opened =
+  | {
+      kind: "generation";
+      generationId: string;
+      order: number;
+      generation: number;
+    }
+  | { kind: "reply"; messageId: string }
+  | { kind: "nothing" };
+
 export async function startTurnGeneration<
   T,
   Tools extends ToolSet = ToolSet,
@@ -504,7 +525,7 @@ export async function startTurnGeneration<
   // A turn's generation reads its context after its begin, which names the
   // turn's prompt and the steps that replay. A generation at a prompt reads it
   // after its save, which replaces the prompt's finished answer.
-  let fetched =
+  const unprompted =
     turnHandle === undefined && !args.promptMessageId
       ? await contextFor(undefined)
       : undefined;
@@ -572,20 +593,43 @@ export async function startTurnGeneration<
           streamId: undefined,
           resume: undefined,
         };
-  // `saveInputMessages` opened the generation, so a failure from here on
-  // reports to it as a model's failure does. A finished generation
-  // (`resume.done`) has nothing open to fail.
-  const failGeneration = async (error: unknown): Promise<never> => {
-    if (resume && !resume.done) {
-      await ctx.runMutation(component.messages.finalizeGeneration, {
-        threadId: threadId!,
-        order: resume.order,
-        generationId: resume.generationId,
-        generation: resume.generation,
-        result: { status: "failed", error: errorToString(error) },
-        onSaveMessages,
-        failure: failureOf(error),
-      });
+  // What the save opened, which a failed read before the model call fails: a
+  // generation its begin opened reports it as it does a model's, and a plain
+  // reply its save made fails with it.
+  const opened: Opened =
+    resume !== undefined && resume.done !== true
+      ? {
+          kind: "generation",
+          generationId: resume.generationId,
+          order: resume.order,
+          generation: resume.generation,
+        }
+      : turnHandle === undefined && pendingMessage !== undefined
+        ? { kind: "reply", messageId: pendingMessage._id }
+        : { kind: "nothing" };
+  const failOpened = async (error: unknown): Promise<never> => {
+    const result = { status: "failed" as const, error: errorToString(error) };
+    switch (opened.kind) {
+      case "generation":
+        await ctx.runMutation(component.messages.finalizeGeneration, {
+          threadId: threadId!,
+          order: opened.order,
+          generationId: opened.generationId,
+          generation: opened.generation,
+          result,
+          onSaveMessages,
+          failure: failureOf(error),
+        });
+        break;
+      case "reply":
+        await ctx.runMutation(component.messages.finalizeMessage, {
+          messageId: opened.messageId,
+          result,
+          onSaveMessages,
+        });
+        break;
+      case "nothing":
+        break;
     }
     throw error;
   };
@@ -598,7 +642,7 @@ export async function startTurnGeneration<
         step,
         messages: await loadStoredToolOutputs(ctx, component, messages),
       })),
-    ).catch(failGeneration);
+    ).catch(failOpened);
   }
   // The generation holding a turn's handle replays what an earlier attempt of
   // it did, and records what its mutation tools commit.
@@ -616,37 +660,38 @@ export async function startTurnGeneration<
         ),
       }));
     }
-    // A plain generation's finished reply stays in the context, read below: with
-    // a decided approval last instead, the AI SDK would run the approved call
-    // again.
-    if (!resume.done) {
-      fetched = await contextFor(
-        resume.promptMessageId,
-        reemitted(resume.replay),
-      ).catch(failGeneration);
-    }
   }
-  fetched ??= await contextFor(args.promptMessageId).catch(
-    async (error: unknown) => {
-      // The reply its save made fails with the read.
-      if (turnHandle === undefined && pendingMessage) {
-        await ctx.runMutation(component.messages.finalizeMessage, {
-          messageId: pendingMessage._id,
-          result: { status: "failed", error: errorToString(error) },
-          onSaveMessages,
-        });
-      }
-      throw error;
-    },
-  );
-  const { savedCalls, decisions, ...context } = fetched;
-  // The turn's step of each step of the generation's one AI SDK call, by its
-  // stepNumber: the saved steps begin listed, replaying, then its open step,
-  // then each the component opens with the save before it, in order.
   const turn =
     resume && turnHandle !== undefined
       ? { handle: resume.generationId, generation: resume.generation }
       : undefined;
+  const openStep = resume?.steps?.[0]?.step;
+  const read = async (): Promise<{
+    prompt: Awaited<ReturnType<typeof contextFor>>;
+    recorded: RecordedOutputs;
+  }> => ({
+    // A plain generation's finished reply stays in the context: with a
+    // decided approval last instead, the AI SDK would run the approved call
+    // again.
+    prompt:
+      resume !== undefined && resume.done !== true
+        ? await contextFor(resume.promptMessageId, reemitted(resume.replay))
+        : (unprompted ?? (await contextFor(args.promptMessageId))),
+    recorded:
+      plan !== undefined
+        ? await recordedOutputs(
+            ctx,
+            { component, threadId: threadId!, turn },
+            plan,
+            openStep,
+          )
+        : new Map(),
+  });
+  const { prompt, recorded } = await read().catch(failOpened);
+  const { savedCalls, decisions, ...context } = prompt;
+  // The turn's step of each step of the generation's one AI SDK call, by its
+  // stepNumber: the saved steps begin listed, replaying, then its open step,
+  // then each the component opens with the save before it, in order.
   const [first] = resume?.steps ?? [];
   const queue = [
     ...(resume?.replay ?? []).map(({ step }) => ({ step, replayed: true })),
@@ -812,7 +857,7 @@ export async function startTurnGeneration<
     content: [],
     repairs: new Map(),
     ran: new Set(),
-    known: plan?.known[0] ?? new Map(),
+    replay: { kind: "approved" },
   };
   // The SDK's verdict on each repair: a call it refused is invalid.
   const contentOf = (step: StepResult<ToolSet, RUNTIME_CONTEXT>) =>
@@ -847,7 +892,35 @@ export async function startTurnGeneration<
         })
       : undefined;
   const wrapped = wrapTools(toolCtx, generation, args.tools);
-  const tools = (claims ? claims.tools(wrapped) : wrapped) as Tools;
+  const claimed = (toolSet: ToolSet) =>
+    (claims ? claims.tools(toolSet) : toolSet) ?? {};
+  const current = claimed(wrapped);
+  const approvedCalls = context.messages.flatMap((message) =>
+    message.role === "assistant" && typeof message.content !== "string"
+      ? message.content.flatMap((part) =>
+          part.type === "tool-call" && decisions?.has(part.toolCallId) === true
+            ? [{ toolCallId: part.toolCallId, toolName: part.toolName }]
+            : [],
+        )
+      : [],
+  );
+  const standIns = plan
+    ? standInTools(toolCtx, generation, plan, current, recorded, approvedCalls)
+    : { tools: {}, byStep: [] };
+  const standInSet = claimed(standIns.tools);
+  const tools = { ...current, ...standInSet } as Tools;
+  // Called once its turn's step is known: a replayed step's calls give the
+  // model what they gave it, and the open step's committed calls what their
+  // mutations recorded.
+  const stepReplay = (at: number): StepReplay => {
+    if (plan !== undefined && steps[at]?.replayed === true) {
+      return { kind: "saved", step: plan.saved[at] };
+    }
+    if (openStep !== undefined && generation.step === openStep) {
+      return { kind: "open", recorded };
+    }
+    return { kind: "live" };
+  };
   if (turn) {
     const runsExecute = (tool: ToolSet[string] | undefined) =>
       !!tool?.execute && !(MUTATION in tool);
@@ -856,9 +929,13 @@ export async function startTurnGeneration<
       "repairToolCall" in args || "experimental_repairToolCall" in args;
     let heldStep: number | undefined;
     generation.beforeCalls = async (calls) => {
-      const { step, known } = generation;
+      const { step } = generation;
       const reruns = calls
-        .filter((call) => !known.has(call.toolCallId))
+        .filter(
+          (call) =>
+            replayedExecution(callReplay(generation.replay, call.toolCallId))
+              .kind === "run",
+        )
         .some((call) =>
           repairs
             ? Object.values(wrapped).some(runsExecute)
@@ -907,7 +984,18 @@ export async function startTurnGeneration<
         (await ends(new Error("The turn ended or was retried")));
       generation.step = steps[at].step;
     }
-    generation.known = plan?.known[at] ?? new Map();
+    generation.replay = stepReplay(at);
+    // The AI SDK has no per-step tools: it reads this step's after
+    // prepareStep, from the call's own tool set.
+    for (const name of Object.keys(standInSet)) {
+      if (standIns.byStep[at]?.has(name)) {
+        (tools as ToolSet)[name] = standInSet[name];
+      } else if (Object.hasOwn(current, name)) {
+        (tools as ToolSet)[name] = current[name];
+      } else {
+        delete (tools as ToolSet)[name];
+      }
+    }
     const chosen = await chosenPrepareStep?.(step as never);
     // A plain step the app's prepareStep chose no model for keeps the AI SDK
     // call's, which may wrap args.model.
@@ -917,7 +1005,7 @@ export async function startTurnGeneration<
       // A replayed step's calls were made: their tools stay callable,
       // whatever tools the app's step settings name.
       ...(plan?.steps[at] && {
-        activeTools: Object.keys(tools ?? {}),
+        activeTools: Object.keys(tools),
         toolChoice: "auto" as const,
       }),
       ...(stepModel !== undefined && { model: modelFor(at, stepModel) }),
@@ -972,6 +1060,14 @@ export async function startTurnGeneration<
       () => !!steps.at(-1)?.replayed && queue.length === 0,
     ],
     tools,
+    toolApproval: replayedToolApproval(
+      generation,
+      (
+        aiCallArgs as {
+          toolApproval?: Parameters<typeof replayedToolApproval>[1];
+        }
+      ).toolApproval,
+    ),
     ...(include ? { include } : {}),
     ...(repair ? { repairToolCall: recordingRepairs(repair, generation) } : {}),
     prepareStep,

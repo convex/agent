@@ -2186,7 +2186,7 @@ describe("late saves racing a failed pending message (issue #320)", () => {
     const stream = await t.run((ctx) =>
       ctx.db.get("streamingMessages", streamId),
     );
-    expect(stream?.state.kind).toBe("aborted");
+    expect(stream?.state.kind).toBe("awaitingFill");
   });
 });
 

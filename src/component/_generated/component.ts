@@ -157,6 +157,21 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      recordedOutput: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          approvalId?: string;
+          generation?: number;
+          generationId?: string;
+          step?: number;
+          threadId: string;
+          toolCallId: string;
+          turn?: string;
+        },
+        null | { output: any },
+        Name
+      >;
       returned: FunctionReference<
         "mutation",
         "internal",
@@ -7373,6 +7388,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           order: number;
           provider?: string;
           providerOptions?: Record<string, Record<string, any>>;
+          saved?: { status: "success" | "failed" };
           status: "streaming" | "finished" | "aborted";
           stepOrder: number;
           streamId: string;

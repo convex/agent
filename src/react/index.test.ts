@@ -5,6 +5,7 @@ import { useSmoothText, useStreamingText } from "./index.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 test("useStreamingText decodes characters split across chunks", async () => {
@@ -82,4 +83,57 @@ test("useSmoothText streams a shorter replacement as it grows", async () => {
   hook.rerender({ text: "Half an answer" });
   await act(() => new Promise((resolve) => setTimeout(resolve, 600)));
   expect(hook.result.current[0]).toBe("Half an answer");
+});
+
+test("useSmoothText shows a replacement that comes in the same millisecond as the last update", async () => {
+  let now = 1_000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  const hook = renderHook(({ text }) => useSmoothText(text), {
+    initialProps: { text: "Hello" },
+  });
+  now += 100;
+  hook.rerender({ text: "Hello world" });
+  hook.rerender({ text: "Goodbye" });
+  clock.mockRestore();
+  await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
+  expect(hook.result.current[0]).toBe("Goodbye");
+});
+
+test("useSmoothText never blanks a text cut back to a shorter one it still starts", () => {
+  vi.useFakeTimers();
+  const hook = renderHook(({ text }) => useSmoothText(text), {
+    initialProps: { text: "Hello" },
+  });
+  act(() => vi.advanceTimersByTime(100));
+  hook.rerender({ text: "Hello world, and a long reply after it" });
+  act(() => vi.advanceTimersByTime(20));
+  hook.rerender({ text: "Hello world, and a long" });
+  const shown: string[] = [];
+  for (let frame = 0; frame < 20; frame++) {
+    act(() => vi.advanceTimersByTime(50));
+    shown.push(hook.result.current[0]);
+  }
+  expect(shown).not.toContain("");
+  expect(shown.at(-1)).toBe("Hello world, and a long");
+});
+
+test("useSmoothText keeps streaming forward after the clock steps back", () => {
+  vi.useFakeTimers({ now: 1_000 });
+  const hook = renderHook(({ text }) => useSmoothText(text), {
+    initialProps: { text: "Hello" },
+  });
+  vi.setSystemTime(1_100);
+  hook.rerender({ text: "Hello world" });
+  vi.setSystemTime(1_099);
+  const full = `Hello world ${"x".repeat(600)}`;
+  hook.rerender({ text: full });
+  const shown = [hook.result.current[0]];
+  for (let frame = 0; frame < 200; frame++) {
+    act(() => vi.advanceTimersByTime(50));
+    shown.push(hook.result.current[0]);
+  }
+  for (let i = 1; i < shown.length; i++) {
+    expect(shown[i].length).toBeGreaterThanOrEqual(shown[i - 1].length);
+  }
+  expect(shown.at(-1)).toBe(full);
 });
