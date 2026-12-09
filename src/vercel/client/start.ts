@@ -464,7 +464,9 @@ type ToolApproval<RUNTIME_CONTEXT> = ToolApprovalConfiguration<
 /**
  * The caller's toolApproval, where a call that asked for approval asks again
  * whatever the caller's policy would now say. Every other call gets the
- * caller's policy, and a tool the policy doesn't name asks as the tool says.
+ * caller's policy. A tool the policy doesn't name, or names as undefined,
+ * asks as its needsApproval says, which toolsAskingAsBefore already makes ask
+ * again for a call that asked.
  */
 function toolApprovalAsBefore<RUNTIME_CONTEXT>(
   toolApproval: ToolApproval<RUNTIME_CONTEXT> | undefined,
@@ -480,16 +482,20 @@ function toolApprovalAsBefore<RUNTIME_CONTEXT>(
   return Object.fromEntries(
     Object.entries(toolApproval).map(([name, status]) => [
       name,
-      async (
-        input: unknown,
-        options: Parameters<
-          Extract<typeof status, (...args: never[]) => unknown>
-        >[1],
-      ) => {
-        if (asked(options.toolCallId)) return "user-approval" as const;
-        if (typeof status === "function") return await status(input, options);
-        return status;
-      },
+      status === undefined
+        ? undefined
+        : async (
+            input: unknown,
+            options: Parameters<
+              Extract<typeof status, (...args: never[]) => unknown>
+            >[1],
+          ) => {
+            if (asked(options.toolCallId)) return "user-approval" as const;
+            if (typeof status === "function") {
+              return await status(input, options);
+            }
+            return status;
+          },
     ]),
   );
 }
