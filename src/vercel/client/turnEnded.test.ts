@@ -101,6 +101,35 @@ const { createTest } = app.defineModules({
 const job = (name: string) =>
   makeFunctionReference<"action">(`shop:${name}`) as unknown as GenerateAction;
 
+/**
+ * Until restored, the heard Agent's jobs die without recording their return,
+ * and with what else `also` names missing, as in a crash.
+ */
+function crashing(also: { messages?: string[]; generations?: string[] } = {}) {
+  const real = heard.component;
+  const without = <T extends object>(module: T, ...names: string[]) =>
+    new Proxy(module, {
+      get: (target, key) =>
+        (target as Record<string | symbol, unknown>)[
+          names.includes(key as string) ? "missing" : key
+        ],
+    });
+  const hidden = {
+    generations: without(
+      real.generations,
+      "returned",
+      ...(also.generations ?? []),
+    ),
+    messages: without(real.messages, ...(also.messages ?? [])),
+  };
+  heard.component = new Proxy(real, {
+    get: (target, key) =>
+      (hidden as Record<string | symbol, unknown>)[key] ??
+      (target as Record<string | symbol, unknown>)[key],
+  });
+  return () => (heard.component = real);
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   vi.spyOn(console, "error").mockImplementation(() => {});
@@ -328,6 +357,77 @@ test("a thread deleted through another Agent reports to the deleter's hook only"
   }).toEqual({ turns: [], deleter: ["deleted"] });
 });
 
+test("a job that died after its last save, before recording its return, ends its turn at the thread's next send", async () => {
+  const s = await sent();
+  steps.push(answer("Hello."));
+  const restore = crashing();
+  await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
+  restore();
+  await s.drain();
+  const before = endings();
+  steps.push(answer("Next."), answer("Hello."));
+  const next = await s.send("Next?");
+  await s.drain();
+  expect({
+    before,
+    after: Object.fromEntries(
+      endings().map((e) => [e.promptMessageId, e.outcome]),
+    ),
+  }).toEqual({
+    before: [],
+    after: { [next]: "answered", [s.promptMessageId]: "answered" },
+  });
+});
+
+test("a job that died after a transient failure, before recording its return, runs again at the thread's next send", async () => {
+  const s = await sent();
+  steps.push(new Error("socket hang up"));
+  const restore = crashing();
+  await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
+  restore();
+  await s.drain();
+  const before = endings();
+  steps.push(answer("Next."), answer("Hello."));
+  const next = await s.send("Next?");
+  await s.drain();
+  expect({
+    before,
+    after: Object.fromEntries(
+      endings().map((e) => [e.promptMessageId, e.outcome]),
+    ),
+    unused: steps.length,
+  }).toEqual({
+    before: [],
+    after: { [next]: "answered", [s.promptMessageId]: "answered" },
+    unused: 0,
+  });
+});
+
+test("a continuation's job that crashed before its begin runs again at the thread's next send", async () => {
+  const s = await sent();
+  steps.push(refund);
+  await s.drain();
+  const restore = crashing({ generations: ["begin"] });
+  await s.decide(true);
+  await s.drain();
+  restore();
+  const before = endings();
+  steps.push(answer("Next."), answer("Refunded."));
+  const next = await s.send("Next?");
+  await s.drain();
+  expect({
+    before,
+    after: Object.fromEntries(
+      endings().map((e) => [e.promptMessageId, e.outcome]),
+    ),
+    unused: steps.length,
+  }).toEqual({
+    before: [],
+    after: { [next]: "answered", [s.promptMessageId]: "answered" },
+    unused: 0,
+  });
+});
+
 test("a retry that finds the job succeeded reports to the retrying Agent's hook", async () => {
   const s = await sent(heard, "noop");
   await s.drain();
@@ -339,7 +439,7 @@ test("a retry that finds the job succeeded reports to the retrying Agent's hook"
     retried,
     turns: endings(),
     retrier: endings(otherReports).map((e) => e.outcome),
-  }).toEqual({ retried: false, turns: [], retrier: ["answered"] });
+  }).toEqual({ retried: true, turns: [], retrier: ["failed"] });
 });
 
 test("deleting a failed reply during its automatic retry delay ends the turn deleted, and nothing runs again", async () => {

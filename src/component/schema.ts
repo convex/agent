@@ -11,6 +11,7 @@ import {
   vProviderOptions,
   vProviderMetadata,
   vReasoningDetails,
+  vStreamSaved,
 } from "../validators.js";
 import { typedV } from "convex-helpers/validators";
 import vectorTables, { vVectorId } from "./vector/tables.js";
@@ -175,6 +176,13 @@ export const schema = defineSchema({
      * the stepOrder of the result will be +1 of the tool call.
      */
     stepOrder: v.number(),
+    /**
+     * Set by the save that finishes the stream, whether that save ended it or
+     * something before it did, like a stop or a timeout: the messages the save
+     * wrote and those its generation's earlier steps wrote hold what the stream
+     * carried, and the reply it wrote has this status.
+     */
+    saved: v.optional(vStreamSaved),
     state: v.union(
       v.object({
         kind: v.literal("streaming"),
@@ -185,6 +193,14 @@ export const schema = defineSchema({
         kind: v.literal("finished"),
         endedAt: v.number(),
         cleanupFnId: v.optional(v.id("_scheduled_functions")),
+      }),
+      // Ended by a stop or by its reply's ending, and kept with no deletion
+      // scheduled until the reply's fill reads it and makes it "aborted",
+      // scheduling one. It reads as "aborted", and streams.list shows it with
+      // the live ones too.
+      v.object({
+        kind: v.literal("awaitingFill"),
+        reason: v.string(),
       }),
       v.object({
         kind: v.literal("aborted"),

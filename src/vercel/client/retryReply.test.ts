@@ -405,6 +405,85 @@ test("a retry while a tool call waits for approval asks nothing again, and the d
   expect(s.counts).toMatchObject({ model: 2, guarded: 1 });
 });
 
+test("a retry while a tool call waits for approval keeps asking, even when its toolApproval now approves", async () => {
+  const s = await setup(call("guarded"), text("Again"));
+  const replay = (args: object) =>
+    s.run(async (ctx) => {
+      const result = await s.agent.generateText(
+        ctx,
+        { threadId: s.threadId },
+        { ...s.at, ...args },
+      );
+      return result.content.flatMap(
+        (part): { type: string; approvalId?: string }[] => {
+          if (part.type === "tool-approval-request") {
+            return [{ type: part.type, approvalId: part.approvalId }];
+          }
+          if (part.type === "tool-error") return [{ type: part.type }];
+          return [];
+        },
+      );
+    });
+  const asked = await replay({});
+  expect({
+    retried: await replay({ toolApproval: () => "approved" }),
+    counts: s.counts,
+  }).toMatchObject({ retried: asked, counts: { model: 1, guarded: 0 } });
+  expect(asked).toEqual([
+    { type: "tool-approval-request", approvalId: expect.any(String) },
+  ]);
+});
+
+test("a retry of a reply waiting on a call that asked nothing asks for approval if the tool now needs it", async () => {
+  const s = await setup(call("ask"));
+  await s.generate();
+  const asked = await s.run(async (ctx) => {
+    const result = await s.agent.generateText(
+      ctx,
+      { threadId: s.threadId },
+      {
+        ...s.at,
+        tools: {
+          ask: createTool({
+            inputSchema: z.object({}),
+            needsApproval: true,
+            execute: async () => {
+              s.counts.guarded++;
+              return "ran";
+            },
+          }),
+        },
+      },
+    );
+    return result.content.some((part) => part.type === "tool-approval-request");
+  });
+  expect({ asked, ran: s.counts.guarded, model: s.counts.model }).toEqual({
+    asked: true,
+    ran: 0,
+    model: 1,
+  });
+});
+
+test("a retry of a reply waiting on a client tool that was removed says the client's output never came", async () => {
+  const s = await setup(call("ask"), text("Again"));
+  await s.generate();
+  const errors = await s.run(async (ctx) => {
+    const result = await s.agent.generateText(
+      ctx,
+      { threadId: s.threadId },
+      { ...s.at, tools: {} },
+    );
+    return result.steps.flatMap((step) =>
+      step.content.flatMap((part) =>
+        part.type === "tool-error" ? [String(part.error)] : [],
+      ),
+    );
+  });
+  expect(errors).toEqual([
+    "Error: The client's output for this call never came, and the tool ask is no longer available",
+  ]);
+});
+
 test("a retry waiting for approval returns its request after another agent answers the prompt", async () => {
   const s = await setup(call("guarded"), text("Other"), text("Again"));
   const approvalOf = () =>
@@ -522,4 +601,25 @@ test("two runs of the call at once save one reply", async () => {
   expect(
     (await s.rows()).filter((r) => r[0] === "assistant" && r[1] === "success"),
   ).toHaveLength(1);
+});
+
+test("a retry of a reply waiting for approval doesn't run the tool, even if it no longer needs approval", async () => {
+  const s = await setup(call("guarded"));
+  const tools = (needsApproval: boolean) => ({
+    guarded: createTool({
+      inputSchema: z.object({}),
+      needsApproval: async () => needsApproval,
+      execute: async () => {
+        s.counts.guarded++;
+        return "guarded";
+      },
+    }),
+  });
+  await s.generate({ tools: tools(true) });
+  await s.generate({ tools: tools(false) });
+  await s.generate({
+    tools: tools(false),
+    toolApproval: { guarded: "approved" },
+  });
+  expect(s.counts).toMatchObject({ model: 1, guarded: 0 });
 });

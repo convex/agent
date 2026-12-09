@@ -3,6 +3,7 @@ import type { FunctionHandle } from "convex/server";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
   mutation,
+  query,
   type MutationCtx,
   type QueryCtx,
 } from "./_generated/server.js";
@@ -100,7 +101,7 @@ async function turnOf(
  * refused. A plain caller, with no handle, has none.
  */
 export async function runnerOf(
-  ctx: MutationCtx,
+  ctx: QueryCtx,
   args: { threadId: Id<"threads">; turn?: string; generation?: number },
 ): Promise<Turn | null> {
   if (args.turn === undefined) return null;
@@ -424,10 +425,13 @@ async function endReturned(
     await endTurn(ctx, turn, failed, error, how);
   } else if (failure) {
     await endTurn(ctx, turn, failed, failure.reason, how);
+  } else if (turn.openStep !== undefined) {
+    // It returned with its step open, as a retry whose stopWhen ends before
+    // it does: a retry may answer it.
+    await endTurn(ctx, turn, failed, UNANSWERED, how);
   } else {
     // Its last save closed its step: it answered.
-    const reason = turn.openStep === undefined ? ANSWERED : UNANSWERED;
-    await endTurn(ctx, turn, "answered", reason, how);
+    await endTurn(ctx, turn, "answered", ANSWERED, how);
   }
 }
 
@@ -814,7 +818,7 @@ export async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
     prompt = doc;
   }
   // Turns at the prompt's order, and waiting turns before it, end. Both use
-  // the sending call's hook. No live turn at another order is read.
+  // the sending call's hook.
   const waiting = await ctx.db
     .query("turns")
     .withIndex("threadId_status_order", (q) =>
@@ -832,6 +836,18 @@ export async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
       hook: rest.onSaveMessages,
     });
   }
+  // Every live turn of the thread is read, at any order: a job that crashed
+  // with no stream left to time out, before its begin or after its
+  // generation ended, is noticed only here, and its turn runs again or ends
+  // as a stream's timeout would do. A live turn whose job didn't crash is
+  // left as it is.
+  const live = await ctx.db
+    .query("turns")
+    .withIndex("threadId_status_order", (q) =>
+      q.eq("threadId", rest.threadId).eq("status", "live"),
+    )
+    .collect();
+  for (const turn of live) await crashed(ctx, turn);
   // A retry reaches only a prompt's newest turn. A continuation's prompt is
   // its anchor. The prompt's open turns ended above.
   for (const old of await turnsAt(ctx, prompt._id)) {
@@ -1340,76 +1356,133 @@ export const callKey = mutation({
   },
 });
 
+/** Where a call's mutation is recorded, as its caller names it. */
+const vCallAt = {
+  threadId: v.id("threads"),
+  // The runner's turn's handle and generation, and the open step it runs.
+  turn: v.optional(v.string()),
+  generation: v.optional(v.number()),
+  step: v.optional(v.number()),
+  // An approved call's: its approval, and the generation that claimed it.
+  approvalId: v.optional(v.string()),
+  generationId: v.optional(v.string()),
+  toolCallId: v.string(),
+};
+
+type RecordAt =
+  /** Its record's key: the open step's, or an approved call's claim's. */
+  | { kind: "keyed"; key: string; turnId: Id<"turns">; step: number }
+  /** A plain request's approved call: its claim alone keeps it to one run. */
+  | { kind: "claimed" }
+  | { kind: "refused" };
+
+/**
+ * Where a call's mutation is recorded: the step the runner's generation `k`
+ * has open, or an approved call's, the step that asked for it, which its
+ * claim holds, whichever step the retry now runs. Only the claimer reaches
+ * an approved call's record, and only while its own turn's generation is
+ * `k`.
+ */
+async function recordAt(
+  ctx: QueryCtx,
+  args: ObjectType<typeof vCallAt>,
+): Promise<RecordAt> {
+  const runner = await runnerOf(ctx, args);
+  let at: { turnId: Id<"turns">; step: number };
+  if (args.approvalId !== undefined) {
+    const claim = await approvalClaim(ctx, args.threadId, args.approvalId);
+    if (!claim || claim.generationId !== args.generationId) {
+      return { kind: "refused" };
+    }
+    if (!claim.key) return { kind: "claimed" };
+    // A claim whose turn is gone has lost its records.
+    if (!(await ctx.db.get("turns", claim.key.turnId))) {
+      return { kind: "refused" };
+    }
+    at = claim.key;
+  } else if (args.step !== undefined && runner?.openStep === args.step) {
+    at = { turnId: runner._id, step: args.step };
+  } else {
+    return { kind: "refused" };
+  }
+  return {
+    kind: "keyed",
+    key: `${stepKey(at.turnId, at.step)}:${args.toolCallId}`,
+    ...at,
+  };
+}
+
+/**
+ * What a call's mutation returned, if it ran, wherever it was recorded: a
+ * retry replays it for a call whose tool it no longer has.
+ */
+export const recordedOutput = query({
+  args: vCallAt,
+  returns: v.union(v.null(), v.object({ output: v.any() })),
+  handler: async (ctx, args) => {
+    const at = await recordAt(ctx, args);
+    switch (at.kind) {
+      case "keyed": {
+        const record = await ctx.db
+          .query("records")
+          .withIndex("key", (q) => q.eq("key", at.key))
+          .first();
+        return record && { output: record.output };
+      }
+      case "claimed":
+      case "refused":
+        return null;
+    }
+  },
+});
+
 /**
  * Durable mutation tools: each call's mutation runs once per key, its result
- * recorded in the same transaction. The key is a turn's step and the call's:
- * the step the runner's generation `k` has open, or an approved call's, the
- * step that asked for it, which its claim holds. Only the claimer runs an
- * approved call, and only while its own turn's generation is `k`. Anything
- * else is refused, never run unrecorded.
+ * recorded in the same transaction, where recordAt puts it. Anything else is
+ * refused, never run unrecorded.
  */
 export const runMutation = mutation({
   args: {
-    threadId: v.id("threads"),
+    ...vCallAt,
     // The tool's mutation, as a function handle, and the args to run it with.
     mutation: v.string(),
     args: v.any(),
-    // The runner's turn's handle and generation, and the open step it runs.
-    turn: v.optional(v.string()),
-    generation: v.optional(v.number()),
-    step: v.optional(v.number()),
-    // An approved call's: its approval, and the generation that claimed it.
-    approvalId: v.optional(v.string()),
-    generationId: v.optional(v.string()),
-    toolCallId: v.string(),
     content: v.optional(v.any()),
   },
   returns: v.any(),
   handler: async (ctx, args) => {
-    const runner = await runnerOf(ctx, args);
-    let at: { turnId: Id<"turns">; step: number } | undefined;
-    if (args.approvalId !== undefined) {
-      const claim = await approvalClaim(ctx, args.threadId, args.approvalId);
-      if (!claim || claim.generationId !== args.generationId) {
+    const at = await recordAt(ctx, args);
+    switch (at.kind) {
+      case "refused":
         throw new Error(REFUSED);
-      }
-      at = claim.key;
-      // A plain request's: its claim alone keeps it to one run.
-      if (!at) {
+      case "claimed":
         return await ctx.runMutation(
           args.mutation as FunctionHandle<"mutation">,
           args.args,
         );
+      case "keyed": {
+        const record = await ctx.db
+          .query("records")
+          .withIndex("key", (q) => q.eq("key", at.key))
+          .first();
+        // A deploy between attempts may change the call's mutation: the
+        // key's effect already ran, so its record answers.
+        if (record) return record.output;
+        const output = await ctx.runMutation(
+          args.mutation as FunctionHandle<"mutation">,
+          args.args,
+        );
+        // Recorded whatever the turn's status, for the turn's life: a plain
+        // continuation that reaches the key after the turn ended finds it.
+        await insertRecord(ctx, {
+          key: at.key,
+          turnId: at.turnId,
+          step: at.step,
+          output: output ?? null,
+          content: args.content,
+        });
+        return output;
       }
-      // A claim whose turn is gone has lost its records.
-      if (!(await ctx.db.get("turns", at.turnId))) throw new Error(REFUSED);
-    } else if (args.step !== undefined && runner?.openStep === args.step) {
-      at = { turnId: runner._id, step: args.step };
     }
-    if (!at) {
-      throw new Error(REFUSED);
-    }
-    const key = `${stepKey(at.turnId, at.step)}:${args.toolCallId}`;
-    const record = await ctx.db
-      .query("records")
-      .withIndex("key", (q) => q.eq("key", key))
-      .first();
-    // A deploy between attempts may change the call's mutation: the key's
-    // effect already ran, so its record answers.
-    if (record) return record.output;
-    const output = await ctx.runMutation(
-      args.mutation as FunctionHandle<"mutation">,
-      args.args,
-    );
-    // Recorded whatever the turn's status, for the turn's life: a plain
-    // continuation that reaches the key after the turn ended finds it.
-    await insertRecord(ctx, {
-      key,
-      turnId: at.turnId,
-      step: at.step,
-      output: output ?? null,
-      content: args.content,
-    });
-    return output;
   },
 });
