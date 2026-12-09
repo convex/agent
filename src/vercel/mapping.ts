@@ -76,6 +76,7 @@ import {
 import {
   convexValueSize,
   MAX_STEP_INLINE_BYTES,
+  MAX_STREAMED_DELTA_RESULT_BYTES,
   MAX_STREAMED_STEP_RESULT_BYTES,
 } from "../streaming/valueSize.js";
 import {
@@ -288,6 +289,10 @@ export async function storeLargeStreamOutputs<T>(
   step: InlineBudget,
 ): Promise<{ parts: T[]; fileRefs: MaterializedFileRef[] }> {
   const fileRefs: MaterializedFileRef[] = [];
+  // `parts` is one delta. `keepInline` counts a result against the delta and
+  // against `step`, so a `start-step` refilling `step` doesn't let the delta
+  // keep more than MAX_STREAMED_DELTA_RESULT_BYTES.
+  const delta: InlineBudget = { bytes: MAX_STREAMED_DELTA_RESULT_BYTES, step };
   const storeLarge = async (part: T): Promise<T> => {
     if (!isRecord(part)) return part;
     if (part.type === "start-step") {
@@ -300,7 +305,7 @@ export async function storeLargeStreamOutputs<T>(
       ctx,
       component,
       result.output,
-      step,
+      delta,
     );
     for (const ref of storedRefsOf(saved)) {
       fileRefs.push({ url: ref.url, fileId: ref.fileId });

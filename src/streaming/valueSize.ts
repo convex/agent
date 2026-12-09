@@ -22,6 +22,15 @@ export const MAX_STEP_INLINE_BYTES = 4 * 1024 * 1024;
 export const MAX_STREAMED_STEP_RESULT_BYTES = 128 * 1024;
 
 /**
+ * One stream delta keeps at most this of tool results inline, whatever steps
+ * its parts belong to: twice a step's share, for the end of one step and the
+ * start of the next. With MAX_INLINE_BYTES of files the delta's document
+ * stays under 1 MiB even when one write holds many short steps.
+ */
+export const MAX_STREAMED_DELTA_RESULT_BYTES =
+  2 * MAX_STREAMED_STEP_RESULT_BYTES;
+
+/**
  * A mutation tool's recorded output over this goes to file storage: a record
  * also holds its step's model content, and a thread's deletion reads every
  * record of a turn.

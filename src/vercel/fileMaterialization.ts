@@ -92,6 +92,20 @@ export async function materializeCanonicalToolResultContentFiles(
   const fileRefs: MaterializedFileRef[] = [];
   const value = await Promise.all(
     output.value.map(async (part): Promise<unknown> => {
+      if (isDeprecatedInlineFile(part)) {
+        const file = await materializeInlineFile(
+          ctx,
+          component,
+          part.data,
+          part.mediaType,
+          budget,
+          typeof part.filename === "string" ? part.filename : undefined,
+        );
+        if (!file) return part;
+        fileRefs.push({ url: file.url, fileId: file.fileId });
+        const { type: _, data: __, ...rest } = part;
+        return { ...rest, type: "file", data: { type: "url", url: file.url } };
+      }
       if (!isCanonicalToolResultFile(part)) return part;
       const file = await materializeInlineFile(
         ctx,
@@ -201,6 +215,25 @@ function isCanonicalToolResultFile(value: unknown): value is {
     ((value.data.type === "url" && typeof value.data.url === "string") ||
       value.data.type === "data" ||
       (value.data.type === "text" && typeof value.data.text === "string"))
+  );
+}
+
+/**
+ * A `media`, `file-data` or `image-data` part of a tool result's content: the
+ * AI SDK deprecates each for a `file` part, and still accepts them. Its base64
+ * `data` is stored as a `file` part's is, and the part saved as a `file` part
+ * with the stored file's URL.
+ */
+function isDeprecatedInlineFile(
+  value: unknown,
+): value is Record<string, unknown> & { data: string; mediaType: string } {
+  return (
+    isRecord(value) &&
+    (value.type === "media" ||
+      value.type === "file-data" ||
+      value.type === "image-data") &&
+    typeof value.data === "string" &&
+    typeof value.mediaType === "string"
   );
 }
 
