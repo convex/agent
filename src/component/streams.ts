@@ -8,7 +8,7 @@ import {
   vStreamMessage,
 } from "../validators.js";
 import { internal } from "./_generated/api.js";
-import { endOrphanedReply, pendingAt } from "./messages.js";
+import { endOrphanedReply, pendingAt, rowsAt } from "./messages.js";
 import * as generations from "./generations.js";
 import { cancelQueued } from "./stamps.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
@@ -279,6 +279,7 @@ export const create = mutation({
     "fileRefs",
     "onSaveMessages",
     "turnId",
+    "saved",
   ]),
   returns: v.id("streamingMessages"),
   handler: async (ctx, args) => {
@@ -294,7 +295,7 @@ export async function createStream(
   ctx: MutationCtx,
   fields: Omit<
     WithoutSystemFields<Doc<"streamingMessages">>,
-    "state" | "fileRefs"
+    "state" | "fileRefs" | "saved"
   >,
 ) {
   const state = { kind: "streaming" as const, lastHeartbeat: Date.now() };
@@ -314,6 +315,20 @@ export async function createStream(
   return streamId;
 }
 
+/**
+ * The stream states each public status lists. A stream awaiting its reply's
+ * fill reads as "aborted", and is listed with the live ones too: it shows in
+ * the reply's place until the fill writes what it streamed into the reply.
+ */
+const LISTED: Record<
+  StreamMessage["status"],
+  Doc<"streamingMessages">["state"]["kind"][]
+> = {
+  streaming: ["streaming", "awaitingFill"],
+  finished: ["finished"],
+  aborted: ["aborted", "awaitingFill"],
+};
+
 export const list = query({
   args: {
     threadId: v.id("threads"),
@@ -330,15 +345,17 @@ export const list = query({
   },
   returns: v.array(vStreamMessage),
   handler: async (ctx, args) => {
-    const statuses = args.statuses ?? ["streaming"];
+    const kinds = new Set(
+      (args.statuses ?? ["streaming"]).flatMap((status) => LISTED[status]),
+    );
     const messages = await mergedStream(
-      statuses.map((status) =>
+      [...kinds].map((kind) =>
         stream(ctx.db, schema)
           .query("streamingMessages")
           .withIndex("threadId_state_order_stepOrder", (q) =>
             q
               .eq("threadId", args.threadId)
-              .eq("state.kind", status)
+              .eq("state.kind", kind)
               .gte("order", args.startOrder ?? 0),
           )
           .order("desc"),
@@ -353,12 +370,14 @@ export const list = query({
 function publicStreamMessage(m: Doc<"streamingMessages">): StreamMessage {
   return {
     streamId: m._id,
-    status: m.state.kind,
-    ...(m.state.kind === "aborted" ? { abortReason: m.state.reason } : {}),
+    ...(m.state.kind === "streaming" || m.state.kind === "finished"
+      ? { status: m.state.kind }
+      : { status: "aborted", abortReason: m.state.reason }),
     ...pick(m, [
       "format",
       "order",
       "stepOrder",
+      "saved",
       "userId",
       "agentName",
       "model",
@@ -368,20 +387,27 @@ function publicStreamMessage(m: Doc<"streamingMessages">): StreamMessage {
   };
 }
 
+function liveStreamsAt(
+  ctx: QueryCtx,
+  at: { threadId: Id<"threads">; order: number },
+) {
+  return ctx.db
+    .query("streamingMessages")
+    .withIndex("threadId_state_order_stepOrder", (q) =>
+      q
+        .eq("threadId", at.threadId)
+        .eq("state.kind", "streaming")
+        .eq("order", at.order),
+    )
+    .take(100);
+}
+
 export async function abortStreamsAtOrder(
   ctx: MutationCtx,
   args: { threadId: Id<"threads">; order: number; reason: string },
   keep?: Set<Id<"streamingMessages">>,
 ) {
-  const streams = await ctx.db
-    .query("streamingMessages")
-    .withIndex("threadId_state_order_stepOrder", (q) =>
-      q
-        .eq("threadId", args.threadId)
-        .eq("state.kind", "streaming")
-        .eq("order", args.order),
-    )
-    .take(100);
+  const streams = await liveStreamsAt(ctx, args);
   const ending = streams.filter((stream) => !keep?.has(stream._id));
   for (const stream of ending) {
     await settleStream(ctx, stream, { kind: "aborted", reason: args.reason });
@@ -395,7 +421,11 @@ export const abortByOrder = mutation({
   handler: async (ctx, args): Promise<boolean> => {
     const turns = await generations.openTurnsAt(ctx, args.threadId, args.order);
     const stopped = await generations.stop(ctx, turns, args.reason);
-    return (await abortStreamsAtOrder(ctx, args)) || stopped;
+    const streams = await liveStreamsAt(ctx, args);
+    for (const stream of streams) {
+      await stopStream(ctx, stream, args.reason);
+    }
+    return streams.length > 0 || stopped;
   },
 });
 
@@ -408,6 +438,9 @@ export const abort = mutation({
   returns: v.boolean(),
   handler: async (ctx, args) => {
     const stream = await getStream(ctx, args.streamId);
+    if (!stream.turnId) {
+      return stopStream(ctx, stream, args.reason, args.finalDelta);
+    }
     const aborted = await settleStream(
       ctx,
       stream,
@@ -415,7 +448,7 @@ export const abort = mutation({
       args.finalDelta,
     );
     // A stream that already ended, like an earlier step's, stops nothing.
-    if (aborted && stream.turnId) {
+    if (aborted) {
       const turn = await ctx.db.get("turns", stream.turnId);
       await generations.stop(ctx, [turn], args.reason);
     }
@@ -446,6 +479,52 @@ export async function abortById(
 export type Scope =
   | { threadId: Id<"threads">; userId?: string }
   | { threadId?: Id<"threads">; userId: string };
+
+/**
+ * Stops a plain stream that is still streaming. The pending reply carrying it
+ * ends with it, keeping what it streamed, in _endStoppedReply: the stop reads
+ * only the stream, as its writer may still be adding deltas, and a read of
+ * them here would conflict with every one it adds.
+ */
+async function stopStream(
+  ctx: MutationCtx,
+  stream: Doc<"streamingMessages">,
+  reason: string,
+  finalDelta?: WithoutSystemFields<Doc<"streamDeltas">>,
+) {
+  const end = { kind: "awaitingFill" as const, reason };
+  if (!(await settleStream(ctx, stream, end, finalDelta))) {
+    return false;
+  }
+  await ctx.scheduler.runAfter(0, internal.streams._endStoppedReply, {
+    streamId: stream._id,
+  });
+  return true;
+}
+
+/**
+ * Ends the reply a stop left pending, filled with what its stream carried, in
+ * one transaction. Its writer adds no delta once the stop committed. Until
+ * then the stream is listed with the live ones, in the pending reply's place.
+ * Whatever ends the reply first, like the writer's save or a restart, ends it
+ * with the stop's reason (stopOf), and that ending's own fill, if any, writes
+ * what streamed. A reply this fill can't read the stream for in one
+ * transaction is filled by a later one, or ends unfilled.
+ */
+export const _endStoppedReply = internalMutation({
+  args: { streamId: v.id("streamingMessages") },
+  returns: v.null(),
+  handler: async (ctx, { streamId }) => {
+    const stream = await ctx.db.get("streamingMessages", streamId);
+    // A fill since, for an ending of the reply that came first, made it
+    // "aborted".
+    if (stream?.state.kind !== "awaitingFill") return null;
+    if (!(await endStreamReply(ctx, stream, stream.state.reason, "now"))) {
+      await scheduleStreamCleanup(ctx, streamId);
+    }
+    return null;
+  },
+});
 
 /**
  * Reads a message or stream in a scope. One outside it reads as missing, before
@@ -488,9 +567,9 @@ export async function settleStream(
   stream: Doc<"streamingMessages">,
   end:
     | { kind: "finished"; endedAt: number }
-    | { kind: "aborted"; reason: string },
+    | { kind: "aborted"; reason: string }
+    | { kind: "awaitingFill"; reason: string },
   finalDelta?: WithoutSystemFields<Doc<"streamDeltas">>,
-  cleanup: "now" | "after fill" = "now",
 ) {
   if (finalDelta && finalDelta.streamId !== stream._id) {
     throw new Error(
@@ -504,7 +583,7 @@ export async function settleStream(
     await ctx.db.insert("streamDeltas", finalDelta);
   }
   await cleanupTimeoutFn(ctx, stream);
-  if (cleanup === "after fill") {
+  if (end.kind === "awaitingFill") {
     await ctx.db.patch("streamingMessages", stream._id, { state: end });
     return true;
   }
@@ -516,31 +595,27 @@ export async function settleStream(
 }
 
 /**
- * Ends the stream of a reply an orphan's ending fails, leaving its deletion
- * to the reply's fill, which reads its deltas: a deletion scheduled before,
- * like a stop's, is called off.
+ * Holds the stream of a reply an orphan's ending fails for the reply's fill,
+ * which reads its deltas and then schedules its deletion: a deletion scheduled
+ * before is called off.
  */
 export async function holdForFill(
   ctx: MutationCtx,
   stream: Doc<"streamingMessages">,
   reason: string,
 ) {
-  if (stream.state.kind === "streaming") {
-    await settleStream(
-      ctx,
-      stream,
-      { kind: "aborted", reason },
-      undefined,
-      "after fill",
-    );
-    return;
-  }
-  const { cleanupFnId } = stream.state;
-  const cleanup =
-    cleanupFnId &&
-    (await ctx.db.system.get("_scheduled_functions", cleanupFnId));
-  if (cleanup && cleanup.state.kind === "pending") {
-    await ctx.scheduler.cancel(cleanup._id);
+  switch (stream.state.kind) {
+    case "streaming":
+      await settleStream(ctx, stream, { kind: "awaitingFill", reason });
+      return;
+    case "awaitingFill":
+      return;
+    case "finished":
+    case "aborted":
+      await cancelQueued(ctx, stream.state.cleanupFnId);
+      await ctx.db.patch("streamingMessages", stream._id, {
+        state: { kind: "awaitingFill", reason },
+      });
   }
 }
 
@@ -553,7 +628,10 @@ export async function scheduleStreamCleanup(
   if (!stream || stream.state.kind === "streaming") return;
   const cleanupFnId = await scheduleStreamDeletion(ctx, streamId);
   await ctx.db.patch("streamingMessages", streamId, {
-    state: { ...stream.state, cleanupFnId },
+    state:
+      stream.state.kind === "awaitingFill"
+        ? { kind: "aborted", reason: stream.state.reason, cleanupFnId }
+        : { ...stream.state, cleanupFnId },
   });
 }
 
@@ -640,7 +718,7 @@ export async function removeStream(
 ) {
   await releaseStreamFileOwnership(ctx, stream);
   await cleanupTimeoutFn(ctx, stream);
-  if (stream.state.kind !== "streaming") {
+  if (stream.state.kind === "finished" || stream.state.kind === "aborted") {
     await cancelQueued(ctx, stream.state.cleanupFnId);
   }
   await ctx.db.delete("streamingMessages", stream._id);
@@ -710,10 +788,7 @@ export async function timeoutStreamHandler(
     console.warn("Stream not found", args.streamId);
     return;
   }
-  // The pending reply carrying the stream ends with it, keeping what it streamed.
-  const reply = (await pendingAt(ctx, stream)).find(
-    (m) => m.streamId === stream._id,
-  );
+  const reply = await replyCarrying(ctx, stream);
   // A crashed job reports nothing: its reply's stream timing out is the sign.
   // It stays armed until a rerun's begin replaces it, so a rerun that crashes
   // before then is noticed too.
@@ -1031,9 +1106,10 @@ async function deleteStreamBatch(
  * A reply still pending when its stream is deleted has lost its writer, or is
  * about to: it ends failed, with the abort's reason if a stop ended the
  * stream. A stream's own deletion leaves it and its deltas until the reply's
- * fill has read them, and the fill schedules their deletion: returns whether
- * it ended a reply so. A thread's stream deletion does not wait, and the fill
- * finds the stream gone.
+ * fill has read them, whether the deletion, a stop or a timeout ended the
+ * reply, and the fill schedules their deletion: returns whether a fill holds
+ * the stream so. A thread's stream deletion does not wait, and the fill finds
+ * the stream gone.
  */
 async function endDeletedStreamReply(
   ctx: MutationCtx,
@@ -1041,16 +1117,36 @@ async function endDeletedStreamReply(
 ) {
   const stream = await ctx.db.get("streamingMessages", streamId);
   if (!stream) return false;
-  const reply = (await pendingAt(ctx, stream)).find(
-    (m) => m.streamId === stream._id,
-  );
-  if (!reply) return false;
-  await endOrphanedReply(
+  return endStreamReply(
     ctx,
-    reply,
-    stream.state.kind === "aborted" ? stream.state.reason : "Stream deleted",
+    stream,
+    stream.state.kind === "aborted" || stream.state.kind === "awaitingFill"
+      ? stream.state.reason
+      : "Stream deleted",
   );
+}
+
+/**
+ * Ends the pending reply a stream carries, if any: returns whether a fill
+ * holds the stream, this ending's or an earlier one's.
+ */
+async function endStreamReply(
+  ctx: MutationCtx,
+  stream: Doc<"streamingMessages">,
+  error: string,
+  fill?: "now",
+) {
+  const reply = await replyCarrying(ctx, stream);
+  if (!reply) {
+    const ended = await rowsAt(ctx, stream, "failed");
+    return ended.some((m) => m.fillFrom === stream._id);
+  }
+  await endOrphanedReply(ctx, reply, error, fill);
   return true;
+}
+
+async function replyCarrying(ctx: QueryCtx, stream: Doc<"streamingMessages">) {
+  return (await pendingAt(ctx, stream)).find((m) => m.streamId === stream._id);
 }
 
 export const deleteAllStreamsForThreadIdSync = action({
@@ -1081,17 +1177,18 @@ export async function getStreamingMessages(
   stepOrder: number,
 ): Promise<Doc<"streamingMessages">[]> {
   return mergedStream(
-    (["aborted", "streaming", "finished"] as const).map((state) =>
-      stream(ctx.db, schema)
-        .query("streamingMessages")
-        .withIndex("threadId_state_order_stepOrder", (q) =>
-          q
-            .eq("threadId", threadId)
-            .eq("state.kind", state)
-            .eq("order", order)
-            .lte("stepOrder", stepOrder),
-        )
-        .order("desc"),
+    (["aborted", "awaitingFill", "streaming", "finished"] as const).map(
+      (state) =>
+        stream(ctx.db, schema)
+          .query("streamingMessages")
+          .withIndex("threadId_state_order_stepOrder", (q) =>
+            q
+              .eq("threadId", threadId)
+              .eq("state.kind", state)
+              .eq("order", order)
+              .lte("stepOrder", stepOrder),
+          )
+          .order("desc"),
     ),
     ["stepOrder"],
   ).take(MAX_MATERIALIZATION_STREAMS + 1);

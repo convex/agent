@@ -11,6 +11,7 @@ import type {
   LanguageModelV4Prompt,
   LanguageModelV4StreamPart,
 } from "@ai-sdk/provider";
+import { convertUint8ArrayToBase64 } from "@ai-sdk/provider-utils";
 import { stepCountIs } from "ai";
 import { z } from "zod/v4";
 import componentTest from "../../test.js";
@@ -24,6 +25,8 @@ import {
 } from "../index.js";
 import type { MessageDoc } from "../../validators.js";
 import type { ActionCtx } from "./types.js";
+import { limitDocumentSize } from "./setup.test.js";
+import { STARTED_ELSEWHERE } from "./approvalClaims.js";
 
 const usage = {
   inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
@@ -70,6 +73,11 @@ let contextFails = 0;
 let charges: [string, number][] = [];
 let cutAfterCharge = false;
 let repairs = 0;
+/** What transfers sent, which a transfer over 100 in all needs approval for. */
+let spent = 0;
+let transfers = 0;
+// The planned job's step limit, read as each of its attempts starts.
+let stepLimit = 3;
 
 const app = defineTestApp({
   schema: defineSchema({ orders: defineTable({ item: v.string() }) }),
@@ -118,6 +126,11 @@ const chat = new Agent(components.agent, {
         return "found";
       },
     }),
+    approvedPlace: createTool({
+      inputSchema: z.object({ item: z.string() }),
+      needsApproval: true,
+      mutation: placeRef,
+    }),
     charge: createTool({
       inputSchema: z.object({ amount: z.number() }),
       execute: async (_ctx, { amount }, { idempotencyKey }) => {
@@ -138,6 +151,15 @@ const chat = new Agent(components.agent, {
       execute: async (_ctx, { amount }, { idempotencyKey }) => {
         charges.push([await idempotencyKey(), amount]);
         return "charged";
+      },
+    }),
+    transfer: createTool({
+      inputSchema: z.object({ amount: z.number() }),
+      needsApproval: async (_ctx, { amount }) => spent + amount > 100,
+      execute: async (_ctx, { amount }) => {
+        transfers++;
+        spent += amount;
+        return "sent";
       },
     }),
     lookup: createTool({
@@ -174,6 +196,16 @@ const { createTest } = app.defineModules({
         toolName: "lookup",
       }),
     }),
+    planned: chat.generateAction({
+      prepareCall: async () => ({ stopWhen: stepCountIs(stepLimit) }),
+    }),
+    // Its policy asks for approval of any lookup after the first.
+    policed: chat.generateAction({
+      toolApproval: {
+        lookup: () => (lookups > 0 ? "user-approval" : undefined),
+      },
+    }),
+    unset: chat.generateAction({ toolApproval: { approvedCharge: undefined } }),
     repairedCharge: chat.generateAction({
       repairToolCall: async ({ toolCall }) => ({
         ...toolCall,
@@ -195,6 +227,7 @@ const job = (name: string) =>
 
 beforeEach(() => {
   vi.useFakeTimers();
+  limitDocumentSize();
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(console, "warn").mockImplementation(() => {});
   steps = [];
@@ -205,6 +238,9 @@ beforeEach(() => {
   charges = [];
   cutAfterCharge = false;
   repairs = 0;
+  spent = 0;
+  transfers = 0;
+  stepLimit = 3;
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -219,6 +255,35 @@ async function sent(name = "respond") {
   await t.mutation((ctx) =>
     chat.saveMessage(ctx, { threadId, prompt: "Go.", generate: job(name) }),
   );
+  const assistantDocs = async () =>
+    (
+      (
+        await t.query((ctx) =>
+          ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+            threadId,
+            order: "asc",
+          }),
+        )
+      ).page as MessageDoc[]
+    ).filter((m) => m.message?.role === "assistant");
+  /** A storage URL's bytes, as the deployment serves them. */
+  const served = async (url: string) => {
+    const sha256 = decodeURIComponent(url.split("/api/storage/")[1] ?? "");
+    const bytes = await t.run(async (ctx) => {
+      const [file] = (await ctx.db.system.query("_storage").collect()).filter(
+        (f) => f.sha256 === sha256,
+      );
+      return file && (await (await ctx.storage.get(file._id))?.arrayBuffer());
+    });
+    return bytes && new Uint8Array(bytes);
+  };
+  // A replayed step's generated file is downloaded from its URL.
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const bytes = await served(
+      String(input instanceof Request ? input.url : input),
+    );
+    return bytes ? new Response(bytes) : new Response(null, { status: 404 });
+  });
   const approvalId = async () => {
     const docs = (
       await t.query((ctx) =>
@@ -272,6 +337,38 @@ async function sent(name = "respond") {
         .filter((m) => m.message?.role === "assistant")
         .map((m) => [m.status, m.text]),
     orders: () => t.run((ctx) => ctx.db.query("orders").collect()),
+    /** Each generated file the replies hold, and whether a reply owns it. */
+    files: async () =>
+      Promise.all(
+        (await assistantDocs()).flatMap((doc) =>
+          (Array.isArray(doc.message?.content)
+            ? (doc.message.content as { type: string; data?: unknown }[])
+            : []
+          )
+            .filter((part) => part.type === "file")
+            .map(async ({ data }) => {
+              const bytes =
+                typeof data === "string" && data.startsWith("https://")
+                  ? await served(data)
+                  : undefined;
+              return {
+                picture:
+                  !!bytes && convertUint8ArrayToBase64(bytes) === picture,
+                owned: (doc.fileIds ?? []).length,
+              };
+            }),
+        ),
+      ),
+    /** The files nothing owns, which an app's cleanup would delete. */
+    unused: async () =>
+      (
+        await t.query((ctx) =>
+          ctx.runQuery(components.agent.files.getFilesToDelete, {
+            paginationOpts: { cursor: null, numItems: 10 },
+            lastTouchedBefore: Date.now(),
+          }),
+        )
+      ).page.length,
     retry: () => t.mutation((ctx) => chat.retryGeneration(ctx, { threadId })),
     failReply: async () => {
       const [reply] = (
@@ -375,6 +472,110 @@ test("a mutation tool runs once when the app fails the reply during its step", a
   expect({ modelCalls, orders: (await s.orders()).length }).toEqual({
     modelCalls: 2,
     orders: 1,
+  });
+});
+
+test("a replayed call that ran isn't asked for approval again when its needsApproval now says yes", async () => {
+  const s = await sent();
+  spent = 50;
+  steps.push(
+    call("transfer", { amount: 40 }),
+    new Error("socket hang up"),
+    answer("Sent."),
+  );
+  await s.drain();
+  expect({ transfers, last: (await s.replies()).at(-1) }).toEqual({
+    transfers: 1,
+    last: ["success", "Sent."],
+  });
+});
+
+test("a replayed call that ran isn't asked for approval again when the call's toolApproval now says yes", async () => {
+  const s = await sent("policed");
+  steps.push(call("lookup"), new Error("socket hang up"), answer("Found."));
+  await s.drain();
+  expect({ lookups, last: (await s.replies()).at(-1) }).toEqual({
+    lookups: 1,
+    last: ["success", "Found."],
+  });
+});
+
+test("a toolApproval entry left undefined still asks the tool's needsApproval", async () => {
+  const s = await sent("unset");
+  steps.push(call("approvedCharge", { amount: 9 }));
+  await s.drain();
+  expect({ charges, asked: !!(await s.approvalId()) }).toEqual({
+    charges: [],
+    asked: true,
+  });
+});
+
+test("a plain call's toolApproval entry left undefined still asks the tool's needsApproval", async () => {
+  const s = await sent();
+  steps.push(call("approvedCharge", { amount: 9 }));
+  const approvals = await s.t.action(async (ctx) => {
+    const result = await chat.streamText(
+      ctx as unknown as ActionCtx,
+      { threadId: s.threadId },
+      { prompt: "Pay.", toolApproval: { approvedCharge: undefined } },
+    );
+    await result.consumeStream();
+    return (await result.steps).flatMap((step) =>
+      step.content.filter((part) => part.type === "tool-approval-request"),
+    ).length;
+  });
+  expect({ charges, approvals }).toEqual({ charges: [], approvals: 1 });
+});
+
+test("a retry that returns with its step still open leaves the turn failed, for retryGeneration", async () => {
+  const s = await sent("planned");
+  steps.push(call("lookup"), new Error("socket hang up"), answer("Found."));
+  await s.now();
+  stepLimit = 1;
+  await s.drain();
+  const failed = (await s.replies()).at(-1)![0];
+  stepLimit = 3;
+  const retried = await s.retry();
+  await s.drain();
+  expect({ failed, retried, last: (await s.replies()).at(-1) }).toEqual({
+    failed: "failed",
+    retried: true,
+    last: ["success", "Found."],
+  });
+});
+
+test("a retry after a saved step's tool result was deleted doesn't run that call again", async () => {
+  const s = await sent("manual");
+  let prompt: LanguageModelV4Prompt = [];
+  steps.push(call("lookup"), new Error("socket hang up"), async (p) => {
+    prompt = p;
+    return answer("Found.");
+  });
+  await s.drain();
+  const { page } = await s.t.query((ctx) =>
+    ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+      threadId: s.threadId,
+      order: "asc",
+    }),
+  );
+  const result = page.find((m) => m.message?.role === "tool")!;
+  await s.t.mutation((ctx) =>
+    chat.deleteMessage(ctx, { messageId: result._id }),
+  );
+  const retried = await s.retry();
+  await s.drain();
+  expect({
+    retried,
+    lookups,
+    output: prompt
+      .flatMap((m) => (m.role === "tool" ? m.content : []))
+      .map((p) => p.type === "tool-result" && p.output.type),
+    last: (await s.replies()).at(-1),
+  }).toEqual({
+    retried: true,
+    lookups: 1,
+    output: ["error-text"],
+    last: ["success", "Found."],
   });
 });
 
@@ -504,8 +705,16 @@ test("a timeout runs again by itself, even after a step that ran an execute tool
  * Until restored, a job dies where its generation fails, reporting nothing:
  * no return, no failure, and its stream left streaming, as in a crash.
  */
-function crashing(also: { messages?: string[]; threads?: string[] } = {}) {
+function crashing(
+  also: {
+    messages?: string[];
+    threads?: string[];
+    /** Functions that work this many times before the crash. */
+    streams?: Record<string, number>;
+  } = {},
+) {
   const real = chat.component;
+  const left = { ...also.streams };
   const without = <T extends object>(module: T, ...names: string[]) =>
     new Proxy(module, {
       get: (target, key) =>
@@ -520,7 +729,12 @@ function crashing(also: { messages?: string[]; threads?: string[] } = {}) {
       "finalizeGeneration",
       ...(also.messages ?? []),
     ),
-    streams: without(real.streams, "fail", "finish"),
+    streams: new Proxy(without(real.streams, "fail", "finish"), {
+      get: (target, key) =>
+        typeof key === "string" && key in left && left[key]-- <= 0
+          ? undefined
+          : (target as Record<string | symbol, unknown>)[key],
+    }),
     threads: without(real.threads, ...(also.threads ?? [])),
   };
   chat.component = new Proxy(real, {
@@ -637,6 +851,143 @@ test("a crash after an approved execute tool ran waits for retryGeneration", asy
     lookups: 1,
     last: ["success", "Done."],
   });
+});
+
+const startedElsewhere = { type: "error-text", value: STARTED_ELSEWHERE };
+const docsOf = async (s: Awaited<ReturnType<typeof sent>>) =>
+  (
+    await s.t.query((ctx) =>
+      ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+        threadId: s.threadId,
+        order: "asc",
+      }),
+    )
+  ).page as MessageDoc[];
+type AnyPart = { type: string; output?: unknown };
+const savedResults = async (s: Awaited<ReturnType<typeof sent>>) =>
+  (await docsOf(s))
+    .flatMap((m): AnyPart[] =>
+      Array.isArray(m.message?.content) ? (m.message.content as never) : [],
+    )
+    .filter((p) => p.type === "tool-result")
+    .map((p) => p.output);
+const givenResults = (prompt: LanguageModelV4Prompt) =>
+  prompt.flatMap((m) =>
+    Array.isArray(m.content)
+      ? (m.content as AnyPart[]).flatMap((p) =>
+          p.type === "tool-result" ? [p.output] : [],
+        )
+      : [],
+  );
+
+test("a durable turn's retry after a crash past its approved execute call saves the stand-in result, and a later turn's model gets it", async () => {
+  const s = await sent();
+  steps.push(call("approvedLookup"));
+  await s.drain();
+  await s.approve();
+  const restore = crashing({ messages: ["answerApprovals"] });
+  await s.now();
+  restore();
+  let retryGot: unknown[] = [];
+  steps.push(async (prompt) => {
+    retryGot = givenResults(prompt);
+    return answer("Done.");
+  });
+  await s.drain();
+  expect(await s.retry()).toBe(true);
+  await s.drain();
+  const saved = await savedResults(s);
+  let laterGot: unknown[] = [];
+  steps.push(async (prompt) => {
+    laterGot = givenResults(prompt);
+    return answer("Later.");
+  });
+  await s.t.mutation((ctx) =>
+    chat.saveMessage(ctx, {
+      threadId: s.threadId,
+      prompt: "Again.",
+      generate: job("respond"),
+    }),
+  );
+  await s.drain();
+  expect({ lookups, retryGot, saved, laterGot }).toEqual({
+    lookups: 1,
+    retryGot: [startedElsewhere],
+    saved: [startedElsewhere],
+    laterGot: [startedElsewhere],
+  });
+});
+
+test("a plain continuation of a durable turn's request, after an earlier one died past its approved execute call, saves the stand-in result", async () => {
+  const s = await sent();
+  steps.push(call("approvedLookup"));
+  await s.drain();
+  const approvalId = await s.approvalId();
+  const { messageId } = await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, { threadId: s.threadId, approvalId }),
+  );
+  const continueAt = () =>
+    s.t.action(async (ctx) => {
+      const result = await chat.streamText(
+        ctx as unknown as ActionCtx,
+        { threadId: s.threadId },
+        { promptMessageId: messageId },
+      );
+      await result.consumeStream();
+    });
+  const restore = crashing({ messages: ["answerApprovals"] });
+  await continueAt().catch(() => {});
+  restore();
+  steps.push(answer("Done."));
+  await continueAt();
+  expect({ lookups, saved: await savedResults(s) }).toEqual({
+    lookups: 1,
+    saved: [startedElsewhere],
+  });
+});
+
+test("a continuation after a deploy made an approved mutation tool an execute tool saves the stand-in result, not running it again", async () => {
+  const s = await sent();
+  steps.push(call("approvedPlace", { item: "book" }));
+  await s.drain();
+  const approvalId = await s.approvalId();
+  const { messageId } = await s.t.mutation((ctx) =>
+    chat.approveToolCall(ctx, { threadId: s.threadId, approvalId }),
+  );
+  let executed = 0;
+  const redeployed = new Agent(components.agent, {
+    name: "chat",
+    languageModel: chat.options.languageModel,
+    tools: {
+      approvedPlace: createTool({
+        inputSchema: z.object({ item: z.string() }),
+        needsApproval: true,
+        execute: async () => {
+          executed++;
+          return "placed";
+        },
+      }),
+    },
+  });
+  const continueWith = (agent: Agent) =>
+    s.t.action(async (ctx) => {
+      const result = await agent.streamText(
+        ctx as unknown as ActionCtx,
+        { threadId: s.threadId },
+        { promptMessageId: messageId },
+      );
+      await result.consumeStream();
+    });
+  const restore = crashing({ messages: ["answerApprovals"] });
+  await continueWith(chat).catch(() => {});
+  restore();
+  steps.push(answer("Done."));
+  await continueWith(redeployed);
+  expect({
+    orders: (await s.orders()).length,
+    executed,
+    saved: await savedResults(s),
+  }).toEqual({ orders: 1, executed: 0, saved: [startedElsewhere] });
 });
 
 test("a retry runs the charge its crashed step started with the same key and input", async () => {
@@ -775,4 +1126,132 @@ test("a charge's key never answers a mutation call whose id ends like it", async
     charges: charges.length,
     orders: (await s.orders()).length,
   }).toEqual({ charges: 1, orders: 1 });
+});
+
+// A generated picture past the 1 MiB a document holds, once base64 encoded.
+const picture = convertUint8ArrayToBase64(
+  Uint8Array.from({ length: 800_000 }, (_, i) => i % 251),
+);
+const pictured = (
+  parts: LanguageModelV4StreamPart[],
+): LanguageModelV4StreamPart[] => [
+  parts[0],
+  {
+    type: "file",
+    mediaType: "image/png",
+    data: { type: "data", data: picture },
+  },
+  ...parts.slice(1),
+];
+
+test("a step's generated file past a document's size is saved in file storage", async () => {
+  const s = await sent();
+  steps.push(pictured(answer("Here.")));
+  await s.now();
+  expect({ replies: await s.replies(), files: await s.files() }).toEqual({
+    replies: [["success", "Here."]],
+    files: [{ picture: true, owned: 1 }],
+  });
+});
+
+test("a mutation tool runs once in a step with a generated file past a document's size, and its retry replays the file", async () => {
+  const s = await sent();
+  const placeOnce = async (prompt: LanguageModelV4Prompt) =>
+    prompt.some((m) => m.role === "tool")
+      ? answer("Placed.")
+      : pictured(call("place", { item: "book" }));
+  steps.push(async (prompt) => {
+    await s.failReply();
+    return placeOnce(prompt);
+  }, placeOnce);
+  await s.now();
+  await s.after(2_000);
+  expect({
+    modelCalls,
+    orders: (await s.orders()).length,
+    replies: await s.replies(),
+    files: await s.files(),
+  }).toEqual({
+    modelCalls: 2,
+    orders: 1,
+    replies: [
+      ["success", undefined],
+      ["success", "Placed."],
+    ],
+    files: [{ picture: true, owned: 1 }],
+  });
+});
+
+test("a crashed step's generated file past a document's size is kept for retryGeneration, which replays it with its charge's key", async () => {
+  const s = await sent();
+  cutAfterCharge = true;
+  // It crashes after its stream's first write, before the next has the file.
+  const [start, ...rest] = pictured(call("charge", { amount: 5 }));
+  steps.push([start, ...answer("Painting.").slice(1, 4), ...rest]);
+  const restore = crashing({ streams: { addDelta: 1 } });
+  await s.now();
+  restore();
+  // Its stream times out, and a day passes.
+  await s.after(10 * 60_000);
+  vi.advanceTimersByTime(25 * 60 * 60_000);
+  const unused = await s.unused();
+  const next = async (prompt: LanguageModelV4Prompt) =>
+    prompt.some((m) => m.role === "tool")
+      ? answer("Paid.")
+      : call("charge", { amount: 7 }, "charge2");
+  steps.push(next, next);
+  expect(await s.retry()).toBe(true);
+  await s.now();
+  const after = {
+    charges,
+    last: (await s.replies()).at(-1),
+    files: await s.files(),
+  };
+  // Its thread's deletion lets the file go.
+  await s.t.mutation((ctx) => chat.deleteThreadAsync(ctx, s));
+  await s.after(1);
+  expect({ unused, ...after, deleted: await s.unused() }).toEqual({
+    unused: 0,
+    deleted: 1,
+    charges: [
+      [expect.any(String), 5],
+      [charges[0]?.[0], 5],
+    ],
+    last: ["success", "Paid."],
+    files: [{ picture: true, owned: 1 }],
+  });
+});
+
+test("a step with many generated files, each small, runs its mutation tool and saves its reply", async () => {
+  const s = await sent();
+  // Twenty pictures under 64 KiB each, past 1 MiB together once base64 encoded.
+  const many = (parts: LanguageModelV4StreamPart[]) => [
+    parts[0],
+    ...Array.from(
+      { length: 20 },
+      (_, n): LanguageModelV4StreamPart => ({
+        type: "file",
+        mediaType: "image/png",
+        data: {
+          type: "data",
+          data: convertUint8ArrayToBase64(
+            Uint8Array.from({ length: 60_000 }, (_, i) => (i * n) % 251),
+          ),
+        },
+      }),
+    ),
+    ...parts.slice(1),
+  ];
+  steps.push(many(call("place", { item: "book" })), answer("Placed."));
+  await s.now();
+  expect({
+    orders: (await s.orders()).length,
+    replies: await s.replies(),
+  }).toEqual({
+    orders: 1,
+    replies: [
+      ["success", undefined],
+      ["success", "Placed."],
+    ],
+  });
 });

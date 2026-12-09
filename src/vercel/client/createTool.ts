@@ -1,4 +1,4 @@
-import type { JSONObject } from "@ai-sdk/provider";
+import type { JSONObject, LanguageModelV4Content } from "@ai-sdk/provider";
 import type {
   Context,
   Experimental_SandboxSession,
@@ -8,10 +8,12 @@ import type {
   FlexibleSchema,
   ModelMessage,
   Tool,
+  ToolApprovalStatus,
   ToolExecutionOptions,
   ToolSet,
 } from "ai";
-import { tool } from "ai";
+import { jsonSchema, tool } from "ai";
+import { createToolModelOutput, resolveToolApproval } from "ai/internal";
 import type {
   DefaultFunctionArgs,
   FunctionReference,
@@ -24,11 +26,15 @@ import { createFunctionHandle } from "convex/server";
 import {
   acceptedContent,
   APPROVED,
+  callsIn,
   GENERATION,
   recordable,
   MUTATION,
   type Approved,
   type GenerationState,
+  type RecordedOutputs,
+  type SavedStep,
+  type StepReplay,
 } from "./durable.js";
 
 const MIGRATION_URL = "node_modules/@convex-dev/agent/MIGRATION.md";
@@ -515,34 +521,99 @@ async function runRecorded(
   args: unknown,
 ): Promise<unknown> {
   const generation = (ctx as { [GENERATION]?: GenerationState })[GENERATION];
+  const at = callAtOf(generation, options);
+  switch (at.kind) {
+    case "caller":
+      return ctx.runMutation(ref, args as DefaultFunctionArgs);
+    case "component":
+      return ctx.runMutation(at.generation.component.generations.runMutation, {
+        ...at.args,
+        handle: await createFunctionHandle(ref),
+        args,
+        content: await recordedContent(ctx, at.generation, options.toolCallId),
+      });
+  }
+}
+
+/** Where a call's mutation is recorded, as the component's `vCallAt` names it. */
+type CallAt =
+  | {
+      kind: "component";
+      generation: GenerationState;
+      args: {
+        threadId: string;
+        turn?: string;
+        generation?: number;
+        step?: number;
+        approvalId?: string;
+        generationId?: string;
+        toolCallId: string;
+      };
+    }
+  /** A plain generation's call: it runs its mutation with the caller's ctx. */
+  | { kind: "caller" };
+
+/**
+ * Where the component records a call's mutation, for its run and for a read
+ * of what it recorded: an approved call's claim's step, or the step the call
+ * started in.
+ */
+function callAtOf(
+  generation: GenerationState | undefined,
+  options: ToolExecutionOptions<any>,
+): CallAt {
+  if (generation === undefined) return { kind: "caller" };
   const approved = (options as { [APPROVED]?: Approved })[APPROVED];
-  const turn = generation?.turn;
-  const step = generation?.step;
-  const keyed =
-    generation &&
-    (approved ? approved.keyed || turn : turn && step !== undefined);
-  if (!keyed) return ctx.runMutation(ref, args as DefaultFunctionArgs);
-  const { component, threadId } = generation!;
-  return ctx.runMutation(component.generations.runMutation, {
+  const { threadId, turn, step } = generation;
+  const args = {
     threadId,
     turn: turn?.handle,
     generation: turn?.generation,
-    ...(approved
-      ? {
-          approvalId: approved.approvalId,
-          generationId: approved.generationId,
-        }
-      : { step }),
-    handle: await createFunctionHandle(ref),
-    args,
-    content: recordedContent(generation!, options.toolCallId),
     toolCallId: options.toolCallId,
-  });
+  };
+  if (approved !== undefined) {
+    if (!approved.keyed && turn === undefined) return { kind: "caller" };
+    return {
+      kind: "component",
+      generation,
+      args: {
+        ...args,
+        approvalId: approved.approvalId,
+        generationId: approved.generationId,
+      },
+    };
+  }
+  if (turn === undefined || step === undefined) return { kind: "caller" };
+  return { kind: "component", generation, args: { ...args, step } };
+}
+
+/** What the call's mutation recorded, wherever the component recorded it. */
+async function recordOf(
+  ctx: Pick<ToolCtx, "runQuery">,
+  generation: GenerationState,
+  options: ToolExecutionOptions<any>,
+): Promise<{ output: unknown } | null> {
+  const at = callAtOf(generation, options);
+  switch (at.kind) {
+    case "caller":
+      return null;
+    case "component":
+      return ctx.runQuery(
+        generation.component.generations.recordedOutput,
+        at.args,
+      );
+  }
 }
 
 /** The step's content as a call's record keeps it: what a retry replays. */
-const recordedContent = (generation: GenerationState, toolCallId: string) =>
+const recordedContent = (
+  ctx: ToolCtx,
+  generation: GenerationState,
+  toolCallId: string,
+) =>
   recordable(
+    ctx,
+    generation.component,
     acceptedContent(
       generation,
       (id) => id === toolCallId || generation.ran.has(id),
@@ -573,9 +644,109 @@ function keyOf(
       generation: turn.generation,
       step,
       toolCallId: options.toolCallId,
-      content: recordedContent(generation, options.toolCallId),
+      content: await recordedContent(ctx, generation, options.toolCallId),
     });
   };
+}
+
+/** What an earlier attempt has for a call of the running step. */
+type CallReplay =
+  /** A replayed step's call: what it gave the model, from its saved rows. */
+  | { kind: "saved"; output: ToolResultOutput }
+  /** A replayed step's call that ran, whose saved result was deleted. */
+  | { kind: "deleted" }
+  /** A replayed step's call its saved rows left waiting for approval. */
+  | { kind: "awaitingApproval" }
+  /**
+   * A replayed step's call its saved rows left waiting for the client's
+   * output, without asking approval: it never ran.
+   */
+  | { kind: "awaitingOutput" }
+  /** The open step's call whose mutation committed: what it returned. */
+  | { kind: "recorded"; output: unknown }
+  /**
+   * An approved call, run under its claim: its claim holds what an earlier
+   * attempt's mutation recorded, if one committed.
+   */
+  | { kind: "claimed" }
+  /** A call no earlier attempt ran. */
+  | { kind: "none" };
+
+export function callReplay(replay: StepReplay, toolCallId: string): CallReplay {
+  switch (replay.kind) {
+    case "approved":
+      return { kind: "claimed" };
+    case "saved": {
+      const output = replay.step.outputs.get(toolCallId);
+      if (output !== undefined) return { kind: "saved", output };
+      if (replay.step.awaitingApproval.has(toolCallId)) {
+        return { kind: "awaitingApproval" };
+      }
+      if (replay.step.awaitingOutput.has(toolCallId)) {
+        return { kind: "awaitingOutput" };
+      }
+      return { kind: "deleted" };
+    }
+    case "open": {
+      const record = replay.recorded.get(toolCallId);
+      if (record !== undefined) {
+        return { kind: "recorded", output: record.output };
+      }
+      return { kind: "none" };
+    }
+    case "live":
+      return { kind: "none" };
+  }
+}
+
+type ReplayedExecution =
+  | { kind: "run" }
+  | { kind: "return"; output: unknown }
+  | { kind: "throw"; error: unknown };
+
+/** What a call's execute does on a retry: only a call that never ran runs. */
+export function replayedExecution(replay: CallReplay): ReplayedExecution {
+  switch (replay.kind) {
+    case "none":
+    case "awaitingOutput":
+    case "claimed":
+      return { kind: "run" };
+    case "recorded":
+      return { kind: "return", output: replay.output };
+    case "saved":
+      return savedExecution(replay.output);
+    case "deleted":
+      return {
+        kind: "throw",
+        error: new Error("The saved result of this call was deleted"),
+      };
+    case "awaitingApproval":
+      // Never reached: replayedToolApproval asks a waiting call again, and
+      // the SDK runs no call that waits for approval.
+      return {
+        kind: "throw",
+        error: new Error("A call waiting for approval isn't run"),
+      };
+  }
+}
+
+/**
+ * A saved result as the call's execute gives it back. An error returns too:
+ * the SDK formats a thrown error itself, without toModelOutput, which gives
+ * the model the saved output.
+ */
+function savedExecution(output: ToolResultOutput): ReplayedExecution {
+  switch (output.type) {
+    case "text":
+    case "json":
+    case "content":
+    case "error-text":
+    case "error-json":
+      return { kind: "return", output: output.value };
+    case "execution-denied":
+      // A denial has no value: toolApproval gives it again before execute.
+      return { kind: "return", output: undefined };
+  }
 }
 
 export function wrapTools(
@@ -600,17 +771,7 @@ export function wrapTools(
       }
       const out: Tool = { ...own };
       const reruns = !(MUTATION in tool);
-      // A replayed step's calls give the model what they gave it, errors
-      // included, with toModelOutput applied once; a crashed step's
-      // unrecorded calls run again. An error rethrows its recorded text, which
-      // the SDK sends as it is.
-      const replayed = (toolCallId: string) => {
-        const known = generation.known.get(toolCallId);
-        if (known?.type === "error-text" || known?.type === "error-json") {
-          throw known.value;
-        }
-        return known && { output: "value" in known ? known.value : undefined };
-      };
+      // A replayed call's toModelOutput is applied once.
       out.execute = (
         yieldsOutputs(execute)
           ? async function* (
@@ -618,10 +779,17 @@ export function wrapTools(
               options: ToolExecutionOptions<any>,
             ) {
               generation.ran.add(options.toolCallId);
-              const known = replayed(options.toolCallId);
-              if (known) {
-                yield known.output;
-                return;
+              const replayed = replayedExecution(
+                callReplay(generation.replay, options.toolCallId),
+              );
+              switch (replayed.kind) {
+                case "return":
+                  yield replayed.output;
+                  return;
+                case "throw":
+                  throw replayed.error;
+                case "run":
+                  break;
               }
               if (reruns) generation.executed = true;
               yield* execute.call(
@@ -632,30 +800,267 @@ export function wrapTools(
             }
           : function (input: unknown, options: ToolExecutionOptions<any>) {
               generation.ran.add(options.toolCallId);
-              try {
-                const known = replayed(options.toolCallId);
-                if (known) return Promise.resolve(known.output);
-              } catch (error) {
-                return Promise.reject(error);
+              const replayed = replayedExecution(
+                callReplay(generation.replay, options.toolCallId),
+              );
+              switch (replayed.kind) {
+                case "return":
+                  return Promise.resolve(replayed.output);
+                case "throw":
+                  return Promise.reject(replayed.error);
+                case "run":
+                  break;
               }
               if (reruns) generation.executed = true;
               return execute.call(out, input, options);
             }
       ) as typeof execute;
-      // Without toModelOutput, the SDK's default turns the value execute
-      // returned for a replayed call back into the output it recorded.
+      // A saved output is given as it was saved: execute's return can't
+      // carry every output type, such as `content`, back through formatting.
       const toModelOutput = tool.toModelOutput;
-      if (toModelOutput) {
-        out.toModelOutput = (options: {
-          toolCallId: string;
-          input: unknown;
-          output: unknown;
-        }) =>
-          generation.known.get(options.toolCallId) ??
-          toModelOutput.call(out, options as never);
-      }
+      out.toModelOutput = (options: ModelOutputOptions) => {
+        const replay = callReplay(generation.replay, options.toolCallId);
+        if (replay.kind === "saved") return replay.output;
+        if (toModelOutput !== undefined) {
+          return toModelOutput.call(out, options as never);
+        }
+        return defaultModelOutput(options);
+      };
       output[name] = out;
     }
   }
   return output;
+}
+
+/**
+ * The current tool's toModelOutput, for a tool that lost its execute. It is
+ * bound to its tool: `createTool`'s toModelOutput reads the ctx from `this`.
+ */
+function formatter(tools: ToolSet, name: string) {
+  if (!Object.hasOwn(tools, name)) return undefined;
+  return tools[name].toModelOutput?.bind(tools[name]);
+}
+
+type ModelOutputOptions = {
+  toolCallId: string;
+  input: unknown;
+  output: unknown;
+};
+
+/** The AI SDK's model output for a tool without toModelOutput. */
+function defaultModelOutput(options: ModelOutputOptions) {
+  return createToolModelOutput({
+    ...options,
+    tool: undefined,
+    errorMode: "none",
+  });
+}
+
+type ReplayPlan = {
+  steps: { content: LanguageModelV4Content[] }[];
+  saved: SavedStep[];
+};
+
+/**
+ * What the open step's mutations recorded for its calls, by call: the open
+ * step follows the saved ones in `plan.steps`.
+ */
+export async function recordedOutputs(
+  ctx: Pick<ToolCtx, "runQuery">,
+  generation: Pick<GenerationState, "component" | "threadId" | "turn">,
+  plan: ReplayPlan,
+  openStep: number | undefined,
+): Promise<RecordedOutputs> {
+  const recorded: RecordedOutputs = new Map();
+  const { component, threadId, turn } = generation;
+  if (turn === undefined || openStep === undefined) return recorded;
+  const openSteps = plan.steps.slice(plan.saved.length);
+  const calls = openSteps.flatMap((step) => callsIn(step.content));
+  const records = await Promise.all(
+    calls.map((call) =>
+      ctx.runQuery(component.generations.recordedOutput, {
+        threadId,
+        turn: turn.handle,
+        generation: turn.generation,
+        step: openStep,
+        toolCallId: call.toolCallId,
+      }),
+    ),
+  );
+  for (const [i, call] of calls.entries()) {
+    const record = records[i];
+    if (record !== null) recorded.set(call.toolCallId, record);
+  }
+  return recorded;
+}
+
+/**
+ * Stand-ins for the tools an earlier attempt's calls used that this call
+ * lacks, or that lost their execute. A stand-in gives a call what it gave the
+ * model, or what its mutation recorded, and refuses any other. `byStep[at]`
+ * names the stand-ins step `at` uses. In any other step a removed tool is
+ * left out of the tool set, and a kept tool without an execute is the app's
+ * own, whose calls wait for the client's output. The AI SDK decides by tool,
+ * not by call, whether a call runs or waits, so a kept tool without an
+ * execute is stood in for only in a step where each of its calls is
+ * answered without the client. Before the first step every stand-in is in
+ * the tool set, for the calls a continuation approved.
+ */
+export function standInTools(
+  ctx: Pick<ToolCtx, "runQuery">,
+  generation: GenerationState,
+  plan: ReplayPlan,
+  tools: ToolSet,
+  recorded: RecordedOutputs,
+  approvedCalls: ToolCall[],
+): { tools: ToolSet; byStep: Set<string>[] } {
+  const byStep = plan.steps.map((step, at) => {
+    const saved: SavedStep | undefined = plan.saved[at];
+    return standInNames(
+      callsIn(step.content),
+      tools,
+      saved !== undefined
+        ? { kind: "saved", step: saved }
+        : { kind: "open", recorded },
+    );
+  });
+  const approved = standInNames(approvedCalls, tools, { kind: "approved" });
+  const names = new Set([...approved, ...byStep.flatMap((step) => [...step])]);
+  const standIns: ToolSet = {};
+  for (const name of names) {
+    const standIn = tool({
+      inputSchema: jsonSchema({}),
+      execute: async (_input: unknown, options) => {
+        generation.ran.add(options.toolCallId);
+        const replay = callReplay(generation.replay, options.toolCallId);
+        const replayed = replayedExecution(replay);
+        switch (replayed.kind) {
+          case "return":
+            return replayed.output;
+          case "throw":
+            throw replayed.error;
+          case "run": {
+            const record = await recordOf(ctx, generation, options);
+            if (record === null) throw unavailable(name, replay);
+            return record.output;
+          }
+        }
+      },
+      toModelOutput: (options) => {
+        const replay = callReplay(generation.replay, options.toolCallId);
+        if (replay.kind === "saved") return replay.output;
+        // A removed tool's formatting is gone and a cut-off step saved none.
+        const format = formatter(tools, name);
+        if (format !== undefined) return format(options as never);
+        return defaultModelOutput(options);
+      },
+    });
+    // It runs nothing: it reads what a mutation recorded, so an approved
+    // call's mutation claim passes to it.
+    (standIn as { [MUTATION]?: true })[MUTATION] = true;
+    standIns[name] = standIn;
+  }
+  return { tools: standIns, byStep };
+}
+
+/** Why a stand-in has no result for a call that never ran. */
+function unavailable(name: string, replay: CallReplay): Error {
+  switch (replay.kind) {
+    case "awaitingOutput":
+      return new Error(
+        `The client's output for this call never came, and the tool ${name} is no longer available`,
+      );
+    case "none":
+    case "saved":
+    case "deleted":
+    case "awaitingApproval":
+    case "recorded":
+    case "claimed":
+      return new Error(`The tool ${name} is no longer available`);
+  }
+}
+
+type ToolCall = { toolCallId: string; toolName: string };
+
+/**
+ * Whether a call's output is answered without the client: what it gave the
+ * model, or what its mutation recorded, under its step or its claim.
+ */
+function answersWithoutClient(replay: CallReplay): boolean {
+  switch (replay.kind) {
+    case "saved":
+    case "recorded":
+    case "claimed":
+      return true;
+    case "deleted":
+    case "awaitingApproval":
+    case "awaitingOutput":
+    case "none":
+      return false;
+  }
+}
+
+/**
+ * The names among `calls`, made in `replay`'s step, that a stand-in answers:
+ * each removed tool's, and each kept tool's without an execute whose calls
+ * are all answered without the client. A tool with an execute replays its
+ * own calls.
+ */
+function standInNames(
+  calls: ToolCall[],
+  tools: ToolSet,
+  replay: StepReplay,
+): Set<string> {
+  const names = new Set<string>();
+  for (const name of new Set(calls.map((call) => call.toolName))) {
+    const current = Object.hasOwn(tools, name) ? tools[name] : undefined;
+    const callsOfName = calls.filter((call) => call.toolName === name);
+    const standsIn =
+      current === undefined ||
+      (current.execute === undefined &&
+        callsOfName.every((call) =>
+          answersWithoutClient(callReplay(replay, call.toolCallId)),
+        ));
+    if (standsIn) names.add(name);
+  }
+  return names;
+}
+
+type ApprovalArgs = Parameters<typeof resolveToolApproval<ToolSet, Context>>[0];
+
+/**
+ * The approval the AI SDK asks of every call, whatever the app configured:
+ * `toolApproval`, an entry of it, or a tool's `needsApproval`. Only a call no
+ * earlier attempt ran, one it left waiting for the client's output, or an
+ * approved call the SDK checks again before running it, is decided as the
+ * app configured it. A saved denial is
+ * given again, so the SDK sends the model that denial instead of running the
+ * call's execute, and a call that asked keeps asking, under its saved
+ * approval id, whatever the app's configuration now says.
+ */
+export function replayedToolApproval(
+  generation: GenerationState,
+  toolApproval: ApprovalArgs["toolApproval"],
+) {
+  return async (
+    request: Omit<ApprovalArgs, "toolApproval">,
+  ): Promise<ToolApprovalStatus> => {
+    const replay = callReplay(generation.replay, request.toolCall.toolCallId);
+    switch (replay.kind) {
+      case "saved":
+        if (replay.output.type === "execution-denied") {
+          return { type: "denied", reason: replay.output.reason };
+        }
+        return { type: "not-applicable" };
+      case "deleted":
+      case "recorded":
+        return { type: "not-applicable" };
+      case "awaitingApproval":
+        return { type: "user-approval" };
+      case "none":
+      case "awaitingOutput":
+      case "claimed":
+        return resolveToolApproval({ ...request, toolApproval });
+    }
+  };
 }

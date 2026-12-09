@@ -170,7 +170,7 @@ export async function fromUIMessages<METADATA = unknown>(
             : [],
         ),
       );
-      return modelMessages
+      const docs = modelMessages
         .map((modelMessage, i) => {
           if (modelMessage.content.length === 0) {
             return undefined;
@@ -210,7 +210,6 @@ export async function fromUIMessages<METADATA = unknown>(
               text: extractText(message),
               ...deriveReasoning(message),
               finishReason: tool ? "tool-calls" : "stop",
-              sources: fromSourceParts(uiMessage.parts),
             };
           if (Array.isArray(modelMessage.content)) {
             // convertToModelMessages changes providerMetadata to providerOptions
@@ -225,6 +224,10 @@ export async function fromUIMessages<METADATA = unknown>(
           return doc;
         })
         .filter((d) => d !== undefined);
+      // The sources of every step go on one doc, as a step's are saved on one
+      // message, so toUIMessages shows each once.
+      if (docs.length) docs[0].sources = fromSourceParts(uiMessage.parts);
+      return docs;
     }),
   );
   return nested.flat();

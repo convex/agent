@@ -149,12 +149,16 @@ function sameMediaType(
   return expected === undefined || actual === undefined || actual === expected;
 }
 
-/** Transfer ownership between two durable records. */
+/**
+ * Transfer ownership between two durable records. Returns the files it read,
+ * for a caller that budgets its reads.
+ */
 export async function changeRefcount(
   ctx: MutationCtx,
   previous: Id<"files">[],
   next: Id<"files">[],
 ) {
+  const read: Doc<"files">[] = [];
   const previousSet = new Set(previous);
   const nextSet = new Set(next);
   for (const fileId of new Set([...previousSet, ...nextSet])) {
@@ -162,6 +166,7 @@ export async function changeRefcount(
     const decrement = Number(previousSet.has(fileId) && !nextSet.has(fileId));
     if (increment === 0 && decrement === 0) continue;
     const file = await ctx.db.get("files", fileId);
+    if (file) read.push(file);
     if (!file) {
       if (increment === 0) {
         console.error(`File ${fileId} not found when decrementing refcount`);
@@ -180,6 +185,7 @@ export async function changeRefcount(
       lastTouchedAt: Date.now(),
     });
   }
+  return read;
 }
 
 export const copyFile = mutation({

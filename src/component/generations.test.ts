@@ -1914,6 +1914,7 @@ test("only an approved call's claimant writes its first result: a taken-over cla
           {
             approvalId: "a0",
             messageId,
+            tool: "mutation",
             part: {
               type: "tool-result",
               toolCallId: "c0",
@@ -2128,6 +2129,7 @@ test("a job whose generation failed retryably and whose next generation is still
   });
   await s.drain();
   expect(await s.retry()).toBe(true);
+  await s.drain();
 });
 
 test("a final failure stays its attempt's answer through a later generation of it: once its job crashed, a retry runs nothing", async () => {
@@ -2168,4 +2170,61 @@ test("a turn a call with no hook ended keeps the turn's hook: its writer's late 
     late: "ran",
     endings: ["sender"],
   });
+});
+
+test("a thread whose records own many files deletes within a transaction's limits", async () => {
+  const t = convexTest({ schema, modules, transactionLimits: true });
+  const thread = await t.mutation(api.threads.createThread, {});
+  const threadId = thread._id as Id<"threads">;
+  await t.run(async (ctx) => {
+    const { messages } = await ctx.runMutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "Go." } }],
+    });
+    const turnId = await ctx.db.insert("turns", {
+      threadId,
+      order: 0,
+      promptMessageId: messages[0]._id as Id<"messages">,
+      action: "generate",
+      retries: 0,
+      status: "ended",
+      attempt: 1,
+      job: { generation: 1 },
+      generations: 1,
+      nextStep: 1,
+      firstStep: 0,
+    });
+    const fileIds = [];
+    for (let i = 0; i < 200; i++) {
+      fileIds.push(
+        await ctx.db.insert("files", {
+          storageId: `storage${i}`,
+          hash: `hash${i}`,
+          refcount: 100,
+          lastTouchedAt: 0,
+        }),
+      );
+    }
+    for (let i = 0; i < 100; i++) {
+      await ctx.db.insert("records", {
+        key: `${turnId}:0:call${i}`,
+        turnId,
+        step: 0,
+        output: null,
+        contentParts: 0,
+        fileIds,
+      });
+    }
+  });
+  vi.useFakeTimers();
+  await t.mutation(api.threads.deleteAllForThreadIdAsync, { threadId });
+  await t.finishAllScheduledFunctions(vi.runAllTimers);
+  vi.useRealTimers();
+  const left = await t.run(async (ctx) => ({
+    thread: !!(await ctx.db.get("threads", threadId)),
+    records: (await ctx.db.query("records").collect()).length,
+    owned: (await ctx.db.query("files").collect()).filter((f) => f.refcount)
+      .length,
+  }));
+  expect(left).toEqual({ thread: false, records: 0, owned: 0 });
 });

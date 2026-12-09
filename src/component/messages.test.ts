@@ -2096,7 +2096,7 @@ describe("late saves racing a failed pending message (issue #320)", () => {
     const stream = await t.run((ctx) =>
       ctx.db.get("streamingMessages", streamId),
     );
-    expect(stream?.state.kind).toBe("aborted");
+    expect(stream?.state.kind).toBe("awaitingFill");
   });
 });
 
@@ -2613,6 +2613,43 @@ describe("abandoning a save whose prompt was deleted (issue #300)", () => {
     expect(await t.run((ctx) => ctx.db.query("savedKeys").collect())).toEqual(
       [],
     );
+  });
+
+  test("a keyed save with no userId repeats a key 0.7.12-beta.0 kept under the thread's owner", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "alice",
+    });
+    const threadId = thread._id as Id<"threads">;
+    const save = () =>
+      t.mutation(api.messages.addMessages, {
+        threadId,
+        idempotencyKey: "evt1",
+        messages: [{ message: { role: "user", content: "hello" } }],
+      });
+    const first = await save();
+    // As beta.0 kept it: under the owner the save's messages got.
+    await t.run(async (ctx) => {
+      const { _id, threadId, key, messageIds } = (await ctx.db
+        .query("savedKeys")
+        .first())!;
+      await ctx.db.replace("savedKeys", _id, {
+        threadId,
+        userId: "alice",
+        key,
+        messageIds,
+      });
+    });
+    const again = await save();
+    const { page } = await t.query(api.messages.listMessagesByThreadId, {
+      threadId,
+      order: "asc",
+    });
+    expect({
+      repeated: again.repeated,
+      same: again.messages[0]._id === first.messages[0]._id,
+      rows: page.length,
+    }).toEqual({ repeated: true, same: true, rows: 1 });
   });
 
   test("still throws for a caller that did not opt in", async () => {

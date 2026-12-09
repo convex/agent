@@ -71,6 +71,8 @@ export function approvalClaims(
   // didn't commit or a conversion of a result it gave. It fails the AI SDK
   // call instead of being saved as the call's result.
   const failed = new Map<string, unknown>();
+  // By the call's id: the kind of tool it was claimed as.
+  const kinds = new Map<string, "execute" | "mutation">();
 
   // Resolves to the result to reuse, or to the claim this generation runs the
   // call under.
@@ -85,6 +87,7 @@ export function approvalClaims(
     // Error's would gain an "Error: " prefix.
     if (begun.has(toolCallId)) throw SECOND_CALL;
     begun.add(toolCallId);
+    kinds.set(toolCallId, kind);
     const claim = await ctx
       .runMutation(component.messages.claimApproval, {
         tool: kind,
@@ -298,6 +301,7 @@ export function approvalClaims(
           approvalId,
           messageId,
           message,
+          tool: kinds.get(part.toolCallId),
           ...(fileIds?.length ? { fileIds } : {}),
         };
       }),
