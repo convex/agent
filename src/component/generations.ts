@@ -821,9 +821,11 @@ async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
       hook: rest.onSaveMessages,
     });
   }
-  // The thread's other live turns whose job crashed with no stream left to
-  // time out, before its begin or after its generation ended, are noticed
-  // here.
+  // Every live turn of the thread is read, at any order: a job that crashed
+  // with no stream left to time out, before its begin or after its
+  // generation ended, is noticed only here, and its turn runs again or ends
+  // as a stream's timeout would do. A live turn whose job didn't crash is
+  // left as it is.
   const live = await ctx.db
     .query("turns")
     .withIndex("threadId_status_order", (q) =>
