@@ -68,6 +68,46 @@ export async function storeFile(
   if (sha256 !== undefined && sha256.toLowerCase() !== hash) {
     throw new Error(`sha256 mismatch: expected ${sha256}, got ${hash}`);
   }
+  return oneAtATime(hash, () =>
+    storeHashedFile(ctx, component, blob, { filename, hash, digest }),
+  );
+}
+
+/**
+ * The `storeFile` calls in flight in this action, by the hash they store.
+ * `files.useExistingFile` patches the hash's one `files` row, so a step that
+ * saves forty identical tool results at once made forty writes to that row,
+ * and Convex's retries of the conflict ran out. Each call waits for the one
+ * before it with its hash, whether that one stored its file or threw.
+ */
+const storing = new Map<string, Promise<unknown>>();
+
+async function oneAtATime<T>(hash: string, store: () => Promise<T>) {
+  const earlier = storing.get(hash) ?? Promise.resolve();
+  const mine = earlier.then(store, store);
+  storing.set(hash, mine);
+  try {
+    return await mine;
+  } finally {
+    if (storing.get(hash) === mine) storing.delete(hash);
+  }
+}
+
+async function storeHashedFile(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  blob: Blob,
+  {
+    filename,
+    hash,
+    digest,
+  }: { filename: string | undefined; hash: string; digest: Uint8Array },
+): Promise<{
+  file: File;
+  filePart: FilePart;
+  /** @deprecated Use `filePart`, which has the image `mediaType`. */
+  imagePart: ImagePart | undefined;
+}> {
   const reused = await ctx.runMutation(component.files.useExistingFile, {
     hash,
     filename,

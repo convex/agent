@@ -148,4 +148,60 @@ describe("storeFile", () => {
       honestReuse: true,
     });
   });
+  test("stores identical blobs one at a time, and different ones together", async () => {
+    // Forty saves of one hash each patch the same `files` row. Run together
+    // on a deployment, Convex's retries of that write conflict run out.
+    const inFlight = new Map<string, number>();
+    const most = new Map<string, number>();
+    let stored = 0;
+    const ctx = {
+      runAction: async () => null,
+      runMutation: async (_ref: unknown, args: { hash: string }) => {
+        const now = (inFlight.get(args.hash) ?? 0) + 1;
+        inFlight.set(args.hash, now);
+        most.set(args.hash, Math.max(most.get(args.hash) ?? 0, now));
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        inFlight.set(args.hash, now - 1);
+        return { fileId: `file-${args.hash}`, storageId: `s-${args.hash}` };
+      },
+      storage: {
+        store: async () => `new-${stored++}`,
+        getUrl: async (id: string) => `https://files.test/${id}`,
+        delete: async () => {},
+      },
+    } as unknown as Parameters<typeof storeFile>[0];
+    const component = {
+      files: { useExistingFile: {}, addFile: {} },
+    } as unknown as Parameters<typeof storeFile>[1];
+    const files = await Promise.all([
+      ...Array.from({ length: 40 }, () =>
+        storeFile(ctx, component, new Blob(["same"])),
+      ),
+      storeFile(ctx, component, new Blob(["other"])),
+    ]);
+    expect({
+      files: new Set(files.map((f) => f.file.fileId)).size,
+      mostAtOnce: [...most.values()],
+    }).toEqual({ files: 2, mostAtOnce: [1, 1] });
+  });
+
+  test("stores a blob after an identical one failed", async () => {
+    let calls = 0;
+    const ctx = {
+      runAction: async () => null,
+      runMutation: async () => {
+        if (calls++ === 0) throw new Error("first save failed");
+        return { fileId: "file", storageId: "storage" };
+      },
+      storage: { getUrl: async () => "https://files.test/storage" },
+    } as unknown as Parameters<typeof storeFile>[0];
+    const component = {
+      files: { useExistingFile: {}, addFile: {} },
+    } as unknown as Parameters<typeof storeFile>[1];
+    const [first, second] = await Promise.allSettled([
+      storeFile(ctx, component, new Blob(["same"])),
+      storeFile(ctx, component, new Blob(["same"])),
+    ]);
+    expect([first.status, second.status]).toEqual(["rejected", "fulfilled"]);
+  });
 });
