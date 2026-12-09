@@ -803,14 +803,20 @@ export async function recordedOutputs(
   const { component, threadId, turn } = generation;
   if (turn === undefined || openStep === undefined) return recorded;
   const openSteps = plan.steps.slice(plan.saved.length);
-  for (const call of openSteps.flatMap((step) => callsIn(step.content))) {
-    const record = await ctx.runQuery(component.generations.recordedOutput, {
-      threadId,
-      turn: turn.handle,
-      generation: turn.generation,
-      step: openStep,
-      toolCallId: call.toolCallId,
-    });
+  const calls = openSteps.flatMap((step) => callsIn(step.content));
+  const records = await Promise.all(
+    calls.map((call) =>
+      ctx.runQuery(component.generations.recordedOutput, {
+        threadId,
+        turn: turn.handle,
+        generation: turn.generation,
+        step: openStep,
+        toolCallId: call.toolCallId,
+      }),
+    ),
+  );
+  for (const [i, call] of calls.entries()) {
+    const record = records[i];
     if (record !== null) recorded.set(call.toolCallId, record);
   }
   return recorded;
