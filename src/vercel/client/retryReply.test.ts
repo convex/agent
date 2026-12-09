@@ -692,7 +692,18 @@ test("a retry of a reply waiting on a call gets it back when another reply's cal
   );
   await s.generate({ replyKey: "waits" });
   expect(await s.generate({ replyKey: "looks" })).toBe("Found");
-  await s.generate({ replyKey: "waits" });
+  const retried = await s.run(async (ctx) => {
+    const result = await s.agent.generateText(
+      ctx,
+      { threadId: s.threadId },
+      { ...s.at, replyKey: "waits" },
+    );
+    return {
+      text: result.text,
+      calls: result.toolCalls.map((part) => part.toolName),
+    };
+  });
+  expect(retried).toEqual({ text: "", calls: ["ask"] });
   expect(s.counts).toMatchObject({ model: 3, lookup: 1 });
 });
 
