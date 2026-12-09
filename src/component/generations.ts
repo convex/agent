@@ -884,8 +884,9 @@ export async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
 
 /**
  * A generation's first call, with the handle its job was scheduled with. It
- * takes the turn's next generation number and adds the pending row its reply
- * streams into. It returns the saved steps, which the generation replays
+ * takes the turn's next generation number. Only when a step is open does it
+ * add the pending row its reply streams into, or reopen the one an earlier
+ * attempt left. It returns the saved steps, which the generation replays
  * without a model call, and the open step, if any, which it runs first.
  */
 export const begin = mutation({
