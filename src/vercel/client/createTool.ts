@@ -731,18 +731,18 @@ export function replayedExecution(replay: CallReplay): ReplayedExecution {
 }
 
 /**
- * A saved result as the call's execute gives it back. An error rethrows its
- * recorded text, which the SDK sends as it is.
+ * A saved result as the call's execute gives it back. An error returns too:
+ * the SDK formats a thrown error itself, without toModelOutput, which gives
+ * the model the saved output.
  */
 function savedExecution(output: ToolResultOutput): ReplayedExecution {
   switch (output.type) {
     case "text":
     case "json":
     case "content":
-      return { kind: "return", output: output.value };
     case "error-text":
     case "error-json":
-      return { kind: "throw", error: output.value };
+      return { kind: "return", output: output.value };
     case "execution-denied":
       // A denial has no value: toolApproval gives it again before execute.
       return { kind: "return", output: undefined };

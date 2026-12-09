@@ -760,3 +760,37 @@ test("a retry whose read of its cut-off step's records fails runs again by itsel
     prepared: 3,
   });
 });
+
+test("a retry gives the model a saved error-json output as it was saved", async () => {
+  firstTools = {
+    lookup: createTool({
+      inputSchema: z.object({}),
+      execute: async () => {
+        lookups++;
+        return "missing";
+      },
+      toModelOutput: (_ctx, { output }) => ({
+        type: "error-json",
+        value: { reason: output },
+      }),
+    }),
+  };
+  retryTools = { lookup };
+  steps = [
+    callLookup("first"),
+    new Error("socket hang up"),
+    [
+      { type: "stream-start", warnings: [] },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "Done." },
+      { type: "text-end", id: "t" },
+      finish("stop"),
+    ],
+  ];
+  await answer("research");
+  expect(lookups).toBe(1);
+  expect(resultsOf(prompts[2]).first).toEqual({
+    type: "error-json",
+    value: { reason: "missing" },
+  });
+});
