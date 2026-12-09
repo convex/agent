@@ -527,8 +527,8 @@ const messages = useStreamingUIMessages(api.example.listStreams, { threadId });
 You can pass in another parameter to either skip certain `streamId`s or to start
 at some `order` to ignore previous streams.
 
-A stream the save of its reply ended is left out, as the saved reply shows
-instead. If your query lists only some statuses of messages, like
+A stream whose reply has been saved is left out, as the saved reply shows
+instead, even when a stop or timeout ended the stream before the save. If your query lists only some statuses of messages, like
 `listMessages(ctx, components.agent, { ...args, statuses: ["success"] })`, pass
 the same `statuses` to `useUIMessages`, `useThreadMessages` or
 `useStreamingUIMessages`, so a reply whose save failed keeps its stream shown.

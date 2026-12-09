@@ -5,6 +5,7 @@ import { useSmoothText, useStreamingText } from "./index.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 test("useStreamingText decodes characters split across chunks", async () => {
@@ -96,4 +97,22 @@ test("useSmoothText shows a replacement that comes in the same millisecond as th
   clock.mockRestore();
   await act(() => new Promise((resolve) => setTimeout(resolve, 300)));
   expect(hook.result.current[0]).toBe("Goodbye");
+});
+
+test("useSmoothText never blanks a text cut back to a shorter one it still starts", () => {
+  vi.useFakeTimers();
+  const hook = renderHook(({ text }) => useSmoothText(text), {
+    initialProps: { text: "Hello" },
+  });
+  act(() => vi.advanceTimersByTime(100));
+  hook.rerender({ text: "Hello world, and a long reply after it" });
+  act(() => vi.advanceTimersByTime(20));
+  hook.rerender({ text: "Hello world, and a long" });
+  const shown: string[] = [];
+  for (let frame = 0; frame < 20; frame++) {
+    act(() => vi.advanceTimersByTime(50));
+    shown.push(hook.result.current[0]);
+  }
+  expect(shown).not.toContain("");
+  expect(shown.at(-1)).toBe("Hello world, and a long");
 });
