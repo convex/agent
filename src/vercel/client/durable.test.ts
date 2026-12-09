@@ -17,6 +17,7 @@ import {
   stepCountIs,
   streamText,
   tool,
+  type StepResult,
   type Tool,
   type ToolCallRepairFunction,
   type ToolExecutionOptions,
@@ -2589,6 +2590,58 @@ test("a plain start() generation's step save that fails can be saved again by th
       ["assistant", "success"],
     ],
     orders: 1,
+  });
+});
+
+test("a plain start() generation's step saves made at once each save their step (#608)", async () => {
+  const t = createTest();
+  const threadId = await t.mutation((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  const { messageId: promptMessageId } = await t.mutation((ctx) =>
+    chat.saveMessage(ctx, { threadId, prompt: "Go." }),
+  );
+  const answered = await t.action(async (ctx) => {
+    const { args, save } = await chat.start(
+      ctx,
+      {
+        promptMessageId,
+        model: scripted(
+          toolStep([{ id: "p0", tool: "place", input: { item: "book" } }]),
+          "Done.",
+        ),
+      },
+      { threadId },
+    );
+    const steps: StepResult<ToolSet>[] = [];
+    const r = streamText({
+      ...args,
+      onStepEnd: (step) => {
+        steps.push(step);
+      },
+    });
+    const text = await r.text;
+    await Promise.all(
+      steps.map((step) => save({ step }, step.finishReason === "tool-calls")),
+    );
+    return text;
+  });
+  const rows = (
+    await t.query((ctx) =>
+      ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+        threadId,
+        order: "asc",
+      }),
+    )
+  ).page.map((m) => [m.message?.role, m.status]);
+  expect({ answered, rows }).toEqual({
+    answered: "Done.",
+    rows: [
+      ["user", "success"],
+      ["assistant", "success"],
+      ["tool", "success"],
+      ["assistant", "success"],
+    ],
   });
 });
 

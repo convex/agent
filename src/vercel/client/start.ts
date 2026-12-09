@@ -975,8 +975,8 @@ export async function startTurnGeneration<
         responseMessages?: ModelMessage[];
       }
     | { object: GenerateObjectResult<unknown> };
-  let seen = 0;
-  const persist = async <TOOLS extends ToolSet>(
+  const persistAs = async <TOOLS extends ToolSet>(
+    number: number,
     toSave: ToSave<TOOLS>,
     createPendingMessage: boolean | undefined,
     {
@@ -1053,19 +1053,15 @@ export async function startTurnGeneration<
             onSaveMessages,
             generationId,
             replyKey,
-            // A save made again after one whose reply was lost gets what that
-            // one committed: a turn's is named by its step, a plain one's by
-            // how many saves before it the generation saw commit.
             ...(turn
               ? {
                   turn: turn.handle,
                   generation: turn.generation,
                   step,
                 }
-              : { idempotencyKey: `${generationId}:${seen}` }),
+              : { idempotencyKey: `${generationId}:${number}` }),
           }),
       );
-      seen += 1;
       const opened = (saved.resume as { step?: number } | undefined)?.step;
       if (opened !== undefined) queue.push({ step: opened, replayed: false });
       const lastMessage = saved.messages.at(-1);
@@ -1090,6 +1086,27 @@ export async function startTurnGeneration<
       }
     }
     return undefined;
+  };
+  // A generation's saves run one at a time, in the order they are made, so
+  // each names the pending message the one before it left. A save made again
+  // after its reply was lost gets what it committed: a turn's is named by its
+  // step, a plain one's by the number its step or object got when first saved.
+  let saves: Promise<unknown> = Promise.resolve();
+  const numbers = new WeakMap<object, number>();
+  let numbered = 0;
+  const persist = <TOOLS extends ToolSet>(
+    toSave: ToSave<TOOLS>,
+    createPendingMessage: boolean | undefined,
+    options: Parameters<typeof persistAs>[3],
+  ): Promise<string | undefined> => {
+    const what = "step" in toSave ? toSave.step : toSave.object;
+    if (!numbers.has(what)) numbers.set(what, numbered++);
+    const number = numbers.get(what)!;
+    const saved = saves.then(() =>
+      persistAs(number, toSave, createPendingMessage, options),
+    );
+    saves = saved.catch(() => {});
+    return saved;
   };
   const report = async <TOOLS extends ToolSet>(toSave: ToSave<TOOLS>) => {
     const output = "object" in toSave ? toSave.object : toSave.step;
