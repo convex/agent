@@ -213,12 +213,18 @@ describe("a tool result too large for a document", () => {
     });
   });
 
-  test("with a field name Convex refuses, and a bigint, loads back unchanged", async () => {
+  test("with field names Convex refuses or reserves, and a bigint, loads back unchanged", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
       const output = {
         type: "json",
-        value: { $ref: "#/a", count: 2n ** 60n, rows: big() },
+        value: {
+          $ref: "#/a",
+          count: 2n ** 60n,
+          looksEncoded: [{ $integer: "123" }, { $integer: "abc" }],
+          $$escaped: { $float: "x" },
+          rows: big(),
+        },
       };
       const stored = await storeLargeToolOutput(
         ctx,

@@ -90,7 +90,9 @@ export function encodeStoredValue(value: unknown): {
   const text = JSON.stringify(value, (_key, v: unknown) =>
     typeof v === "bigint" || typeof v === "number" || v instanceof ArrayBuffer
       ? convexToJson(v)
-      : v,
+      : isRecord(v) && !Array.isArray(v)
+        ? renameKeys(v, (key) => (key.startsWith("$") ? `$${key}` : key))
+        : v,
   );
   return { text: text ?? "null", encoding: "convex" };
 }
@@ -104,7 +106,11 @@ export function decodeStoredValue(
       return text;
     case "convex":
       return JSON.parse(text, (_key, v: unknown) =>
-        isEncodedValue(v) ? jsonToConvex(v) : v,
+        isEncodedValue(v)
+          ? jsonToConvex(v)
+          : isRecord(v) && !Array.isArray(v)
+            ? renameKeys(v, (key) => (key.startsWith("$") ? key.slice(1) : key))
+            : v,
       ) as unknown;
   }
 }
@@ -241,13 +247,25 @@ function isStoredEncoding(value: unknown): value is StoredEncoding {
   return value === "text" || value === "convex";
 }
 
+/**
+ * The value's own fields that start with "$" are written with one more "$",
+ * so a field of the value never reads back as one of Convex's encoded values.
+ */
 function isEncodedValue(value: unknown): value is JSONValue {
   if (!isRecord(value) || Array.isArray(value)) return false;
   const keys = Object.keys(value);
   return (
     keys.length === 1 &&
-    (keys[0] === "$integer" || keys[0] === "$bytes" || keys[0] === "$float") &&
-    typeof value[keys[0]] === "string"
+    (keys[0] === "$integer" || keys[0] === "$bytes" || keys[0] === "$float")
+  );
+}
+
+function renameKeys(
+  value: Record<string, unknown>,
+  rename: (key: string) => string,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(value).map(([key, v]) => [rename(key), v]),
   );
 }
 
