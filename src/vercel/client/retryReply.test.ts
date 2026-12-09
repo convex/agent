@@ -464,6 +464,26 @@ test("a retry of a reply waiting on a call that asked nothing asks for approval 
   });
 });
 
+test("a retry of a reply waiting on a client tool that was removed says the client's output never came", async () => {
+  const s = await setup(call("ask"), text("Again"));
+  await s.generate();
+  const errors = await s.run(async (ctx) => {
+    const result = await s.agent.generateText(
+      ctx,
+      { threadId: s.threadId },
+      { ...s.at, tools: {} },
+    );
+    return result.steps.flatMap((step) =>
+      step.content.flatMap((part) =>
+        part.type === "tool-error" ? [String(part.error)] : [],
+      ),
+    );
+  });
+  expect(errors).toEqual([
+    "Error: The client's output for this call never came, and the tool ask is no longer available",
+  ]);
+});
+
 test("a retry waiting for approval returns its request after another agent answers the prompt", async () => {
   const s = await setup(call("guarded"), text("Other"), text("Again"));
   const approvalOf = () =>

@@ -653,7 +653,7 @@ type CallReplay =
   /** A replayed step's call: what it gave the model, from its saved rows. */
   | { kind: "saved"; output: ToolResultOutput }
   /** A replayed step's call that ran, whose saved result was deleted. */
-  | { kind: "unsaved" }
+  | { kind: "deleted" }
   /** A replayed step's call its saved rows left waiting for approval. */
   | { kind: "awaitingApproval" }
   /**
@@ -681,7 +681,7 @@ export function callReplay(
       if (replay.step.awaitingOutput.has(toolCallId)) {
         return { kind: "awaitingOutput" };
       }
-      return { kind: "unsaved" };
+      return { kind: "deleted" };
     }
     case "open": {
       const record = replay.recorded.get(toolCallId);
@@ -710,7 +710,7 @@ export function replayedExecution(replay: CallReplay): ReplayedExecution {
       return { kind: "return", output: replay.output };
     case "saved":
       return savedExecution(replay.output);
-    case "unsaved":
+    case "deleted":
       return {
         kind: "throw",
         error: new Error("The saved result of this call was deleted"),
@@ -890,14 +890,16 @@ export async function recordedOutputs(
 }
 
 /**
- * Stand-ins for the tools of an earlier attempt's calls that ran but that this
- * call's tools can't replay: ones it lacks, or that lost their execute. A
- * stand-in gives a call what it gave the model and refuses any other.
- * `byStep[at]` names the stand-ins step `at` uses. The AI SDK decides by tool,
- * not by call, whether a call runs or waits for the client's output, and a
- * stand-in runs every call of its name. So a kept tool without an execute is
- * stood in for only in a step where each of its calls has a result: any other
- * step's calls to it wait for the client, as a live step's do.
+ * Stand-ins for the tools an earlier attempt's calls used that this call
+ * lacks, or that lost their execute. A stand-in gives a call what it gave the
+ * model, or what its mutation recorded, and refuses any other. `byStep[at]`
+ * names the stand-ins step `at` uses. In any other step a removed tool is
+ * left out of the tool set, and a kept tool without an execute is the app's
+ * own, whose calls wait for the client's output. The AI SDK decides by tool,
+ * not by call, whether a call runs or waits, so a kept tool without an
+ * execute is stood in for only in a step where each of its calls has a
+ * result. Before the first step every stand-in is in the tool set, for the
+ * calls a continuation approved.
  */
 export function standInTools(
   ctx: Pick<ToolCtx, "runQuery">,
@@ -925,9 +927,8 @@ export function standInTools(
       inputSchema: jsonSchema({}),
       execute: async (_input: unknown, options) => {
         generation.ran.add(options.toolCallId);
-        const replayed = replayedExecution(
-          callReplay(generation, options.toolCallId),
-        );
+        const replay = callReplay(generation, options.toolCallId);
+        const replayed = replayedExecution(replay);
         switch (replayed.kind) {
           case "return":
             return replayed.output;
@@ -935,9 +936,7 @@ export function standInTools(
             throw replayed.error;
           case "run": {
             const record = await recordOf(ctx, generation, options);
-            if (record === null) {
-              throw new Error(`The tool ${name} is no longer available`);
-            }
+            if (record === null) throw unavailable(name, replay);
             return record.output;
           }
         }
@@ -957,6 +956,22 @@ export function standInTools(
     standIns[name] = standIn;
   }
   return { tools: standIns, byStep };
+}
+
+/** Why a stand-in has no result for a call that never ran. */
+function unavailable(name: string, replay: CallReplay): Error {
+  switch (replay.kind) {
+    case "awaitingOutput":
+      return new Error(
+        `The client's output for this call never came, and the tool ${name} is no longer available`,
+      );
+    case "none":
+    case "saved":
+    case "deleted":
+    case "awaitingApproval":
+    case "recorded":
+      return new Error(`The tool ${name} is no longer available`);
+  }
 }
 
 type ToolCall = { toolCallId: string; toolName: string };
@@ -1009,7 +1024,7 @@ export function replayedToolApproval(
           return { type: "denied", reason: replay.output.reason };
         }
         return { type: "not-applicable" };
-      case "unsaved":
+      case "deleted":
       case "recorded":
         return { type: "not-applicable" };
       case "awaitingApproval":
