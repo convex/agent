@@ -154,7 +154,7 @@ test("a claim 0.7.12-beta.0 wrote, with no tool, passes to a mutation retry, whi
   const run = (generationId: string) =>
     t.mutation(api.generations.runMutation, {
       threadId,
-      handle,
+      mutation: handle,
       args: {},
       approvalId: "a0",
       generationId,
@@ -318,7 +318,7 @@ test("an approved call whose claim's turn a thread deletion took is refused, not
   const ran = await t
     .mutation(api.generations.runMutation, {
       threadId,
-      handle,
+      mutation: handle,
       args: {},
       approvalId: "a0",
       generationId: "first",

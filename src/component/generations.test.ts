@@ -134,11 +134,10 @@ const begin = async (
     onSaveMessages?: string;
   } = {},
 ) => {
-  const saved = await ctx.runMutation(agent.messages.addMessages, {
+  const saved = await ctx.runMutation(agent.generations.begin, {
     threadId: ids.threadId,
     promptMessageId: ids.promptMessageId,
     turn: ids.turn,
-    messages: [pending],
     ...extra,
   });
   const resume = saved.resume as
@@ -158,7 +157,7 @@ const fill = (
   pendingMessageId: string,
   text: string,
 ) =>
-  ctx.runMutation(agent.messages.addMessages, {
+  ctx.runMutation(agent.generations.saveStep, {
     threadId: ids.threadId,
     promptMessageId: ids.promptMessageId,
     pendingMessageId,
@@ -176,11 +175,10 @@ const fail = (ctx: ActionCtx, ids: Ids, failure: "retryable" | "final") =>
     result: { status: "failed", error: "socket hang up" },
     failure,
   });
-const byHand = (ctx: ActionCtx, ids: Ids, text: string, turn?: string) =>
+const byHand = (ctx: ActionCtx, ids: Ids, text: string) =>
   ctx.runMutation(agent.messages.addMessages, {
     threadId: ids.threadId,
     promptMessageId: ids.promptMessageId,
-    ...(turn ? { turn } : {}),
     messages: [{ message: { role: "assistant", content: text } }],
   });
 const place = async (
@@ -193,7 +191,7 @@ const place = async (
     turn: ids.turn,
     ...at(ids),
     toolCallId,
-    handle: await createFunctionHandle(placeRef),
+    mutation: await createFunctionHandle(placeRef),
     args: { item: "book" },
   });
 const refused = (p: Promise<unknown>) =>
@@ -293,7 +291,7 @@ test("a turn's handle opens one generation at a time; after it fails, its late s
     const k = at(ids).generation;
     const fallback = await begin(ctx, ids);
     seen.save = await refused(
-      ctx.runMutation(agent.messages.addMessages, {
+      ctx.runMutation(agent.generations.saveStep, {
         threadId: ids.threadId,
         pendingMessageId: first.messages[0]._id,
         turn: ids.turn,
@@ -309,7 +307,7 @@ test("a turn's handle opens one generation at a time; after it fails, its late s
         generation: k,
         step: 0,
         toolCallId: "p1",
-        handle: await createFunctionHandle(placeRef),
+        mutation: await createFunctionHandle(placeRef),
         args: { item: "book" },
       }),
     );
@@ -440,7 +438,7 @@ test("a retry reopens a failed step's first row, and the step's other failed row
   jobs.push(async (ctx, ids) => {
     const { messages } = await begin(ctx, ids);
     const failed = { status: "failed" as const, error: "cut off" };
-    await ctx.runMutation(agent.messages.addMessages, {
+    await ctx.runMutation(agent.generations.saveStep, {
       threadId: ids.threadId,
       promptMessageId: ids.promptMessageId,
       pendingMessageId: messages[0]._id,
@@ -562,11 +560,9 @@ test("a turn generation's failure after its thread's deletion took the turn ends
   });
 });
 
-test("a save with the handle is its generation's: a finished message with it is refused, and a plain save never answers the turn", async () => {
+test("a plain save at a failed turn's prompt never answers the turn", async () => {
   const s = await sent();
-  let byHandle: unknown;
   jobs.push(async (ctx, ids) => {
-    byHandle = await refused(byHand(ctx, ids, "Sorry.", ids.turn));
     await begin(ctx, ids);
     await fail(ctx, ids, "retryable");
     await byHand(ctx, ids, "Unavailable.");
@@ -574,10 +570,7 @@ test("a save with the handle is its generation's: a finished message with it is 
   await s.drain();
   const retried = await s.retry();
   await s.drain();
-  expect({ byHandle, retried }).toEqual({
-    byHandle: "A turn's generation saves no new messages",
-    retried: true,
-  });
+  expect(retried).toBe(true);
 });
 
 test.each(["user", "system", "assistant"] as const)(
@@ -614,7 +607,7 @@ test("a turn that ran more mutation tool calls than one transaction can read sti
     for (let i = 0; i < 20; i++) {
       await ctx.runMutation(agent.generations.runMutation, {
         threadId: ids.threadId,
-        handle: await createFunctionHandle(placeRef),
+        mutation: await createFunctionHandle(placeRef),
         args: { item: "book" },
         turn: ids.turn,
         ...at(ids),
@@ -645,7 +638,7 @@ test("a retry after a crash past many mutation tool calls with large results beg
   const call = async (ctx: ActionCtx, ids: Ids, i: number) =>
     (await ctx.runMutation(agent.generations.runMutation, {
       threadId: ids.threadId,
-      handle: await createFunctionHandle(bulkyRef),
+      mutation: await createFunctionHandle(bulkyRef),
       args: { item: `item ${i}` },
       turn: ids.turn,
       ...at(ids),
@@ -740,7 +733,7 @@ test("a call that runs a different mutation at a recorded key, as after a deploy
         turn: ids.turn,
         ...at(ids),
         toolCallId: "p1",
-        handle: await createFunctionHandle(refundRef),
+        mutation: await createFunctionHandle(refundRef),
         args: { item: "book" },
       }),
     );
@@ -980,11 +973,10 @@ test("a stopped reply whose job then crashed ends when its aborted stream is cle
     const s = await sent();
     const gates = { began: gate(), stopped: gate() };
     jobs.push(async (ctx, ids) => {
-      await ctx.runMutation(agent.messages.addMessages, {
+      await ctx.runMutation(agent.generations.begin, {
         threadId: ids.threadId,
         promptMessageId: ids.promptMessageId,
         turn: ids.turn,
-        messages: [pending],
         createStream: { format: "UIMessageChunk" },
         onSaveMessages: await createFunctionHandle(hookRef("writer")),
       });
@@ -1123,11 +1115,10 @@ test("a reply a later attempt reopened before the earlier ending's recovery ran 
     jobs.push(async () => {});
     const second = { ...first!, turn: first!.turn.replace(/#1$/, "#2") };
     await s.t.action(async (ctx) => {
-      await ctx.runMutation(agent.messages.addMessages, {
+      await ctx.runMutation(agent.generations.begin, {
         threadId: second.threadId,
         promptMessageId: second.promptMessageId,
         turn: second.turn,
-        messages: [pending],
       });
       await ctx.runMutation(agent.messages.finalizeGeneration, {
         threadId: second.threadId,
@@ -1321,7 +1312,7 @@ test("every row a turn's step saved without promptMessageId leaves with its answ
   const s = await sent();
   jobs.push(async (ctx, ids) => {
     const { messages } = await begin(ctx, ids);
-    await ctx.runMutation(agent.messages.addMessages, {
+    await ctx.runMutation(agent.generations.saveStep, {
       threadId: ids.threadId,
       pendingMessageId: messages[0]._id,
       generationId: ids.turn,
@@ -1354,11 +1345,10 @@ test("a stopped reply recovered from its stream after its job crashed leaves wit
     const s = await sent();
     const gates = { began: gate(), stopped: gate() };
     jobs.push(async (ctx, ids) => {
-      const saved = await ctx.runMutation(agent.messages.addMessages, {
+      const saved = await ctx.runMutation(agent.generations.begin, {
         threadId: ids.threadId,
         promptMessageId: ids.promptMessageId,
         turn: ids.turn,
-        messages: [pending],
         createStream: { format: "UIMessageChunk" },
       });
       await ctx.runMutation(agent.streams.addDelta, {
@@ -1430,7 +1420,7 @@ test("a turn's step saves at the turn's prompt: another prompt is refused, and a
       messages: [{ message: { role: "user", content: "Other." } }],
     });
     const step = (promptMessageId?: string) =>
-      ctx.runMutation(agent.messages.addMessages, {
+      ctx.runMutation(agent.generations.saveStep, {
         threadId: ids.threadId,
         ...(promptMessageId ? { promptMessageId } : {}),
         generationId: ids.turn,
@@ -1583,7 +1573,7 @@ test("a thread deletion between batches refuses a live turn's recorded key inste
 });
 
 const requestStep = (ctx: ActionCtx, ids: Ids, pendingMessageId: string) =>
-  ctx.runMutation(agent.messages.addMessages, {
+  ctx.runMutation(agent.generations.saveStep, {
     threadId: ids.threadId,
     promptMessageId: ids.promptMessageId,
     pendingMessageId,
@@ -1714,7 +1704,7 @@ test("a turn's generation can neither claim nor answer an approved call of anoth
     },
     async (ctx, ids) => {
       const { messages } = await begin(ctx, ids);
-      await ctx.runMutation(agent.messages.addMessages, {
+      await ctx.runMutation(agent.generations.saveStep, {
         threadId: ids.threadId,
         promptMessageId: ids.promptMessageId,
         pendingMessageId: messages[0]._id,
@@ -1881,7 +1871,7 @@ test("a stopped continuation's job can't take over the approved mutation call a 
           threadId: ids.threadId,
           approvalId: "a0",
           toolCallId: "c0",
-          handle: await createFunctionHandle(placeRef),
+          mutation: await createFunctionHandle(placeRef),
           args: { item: "book" },
           ...extra,
         }),
@@ -1939,7 +1929,7 @@ test("only an approved call's claimant writes its first result: a taken-over cla
           approvalId: "a0",
           generationId,
           toolCallId: "c0",
-          handle: await createFunctionHandle(placeRef),
+          mutation: await createFunctionHandle(placeRef),
           args: { item: "book" },
         }),
       )
@@ -2029,7 +2019,7 @@ test("a thread deletion's steps never let a plain continuation run again an appr
       generationId: ids.turn,
       ...fence,
       toolCallId: "c0",
-      handle: await createFunctionHandle(placeRef),
+      mutation: await createFunctionHandle(placeRef),
       args: { item: "book" },
     });
     return "crash";
@@ -2057,7 +2047,7 @@ test("a thread deletion's steps never let a plain continuation run again an appr
         approvalId: "a0",
         generationId,
         toolCallId: "c0",
-        handle: await createFunctionHandle(placeRef),
+        mutation: await createFunctionHandle(placeRef),
         args: { item: "book" },
       }),
     );
@@ -2113,7 +2103,7 @@ async function turnIn(state: Partial<Doc<"turns">>) {
 
 test("a turn's step saved with a pending message for the next opens that step", async () => {
   const { t, threadId, turn, openStep } = await turnIn({});
-  const saved = await t.mutation(api.messages.addMessages, {
+  const saved = await t.mutation(api.generations.saveStep, {
     threadId,
     turn,
     generation: 1,
@@ -2131,7 +2121,7 @@ test("a turn's step saved with a pending message for the next opens that step", 
 
 test("a turn's step that adds only a pending row opens the next step with it", async () => {
   const { t, threadId, turn, openStep } = await turnIn({});
-  const { messages } = await t.mutation(api.messages.addMessages, {
+  const { messages } = await t.mutation(api.generations.saveStep, {
     threadId,
     turn,
     generation: 1,
@@ -2152,7 +2142,7 @@ test("a turn's step that adds only a pending row opens the next step with it", a
 test("a save by the turn's generation that names no step is refused, even with no step open", async () => {
   const { t, threadId, turn } = await turnIn({ openStep: undefined });
   const saved = await refused(
-    t.mutation(api.messages.addMessages, {
+    t.mutation(api.generations.saveStep, {
       threadId,
       turn,
       generation: 1,
