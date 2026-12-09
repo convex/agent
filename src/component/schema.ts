@@ -186,6 +186,14 @@ export const schema = defineSchema({
         endedAt: v.number(),
         cleanupFnId: v.optional(v.id("_scheduled_functions")),
       }),
+      // Ended by a stop or by its reply's ending, and kept with no deletion
+      // scheduled until the reply's fill reads it and makes it "aborted",
+      // scheduling one. It reads as "aborted", and streams.list shows it with
+      // the live ones too.
+      v.object({
+        kind: v.literal("awaitingFill"),
+        reason: v.string(),
+      }),
       v.object({
         kind: v.literal("aborted"),
         reason: v.string(),
