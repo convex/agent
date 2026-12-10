@@ -241,7 +241,7 @@ const llmTool = createTool({
 
 ```ts
 const agentTool = createTool({
-  description: `Ask a question to agent ${agent.name}`,
+  description: `Ask a question to agent ${agent.options.name}`,
   inputSchema: z.object({
     message: z.string().describe("The message to ask the agent"),
   }),

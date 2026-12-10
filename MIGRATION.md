@@ -1,8 +1,8 @@
 # Migration Guide: v0.6.x to v0.7.0 (AI SDK v7)
 
 `@convex-dev/agent` v0.7 uses AI SDK 7 at runtime. Existing messages saved by
-v0.6 remain readable; applications must update their AI SDK runtime and
-provider packages together.
+v0.6 remain readable; applications must update their AI SDK runtime and provider
+packages together.
 
 ## 1. Update Node.js and dependencies
 
@@ -24,8 +24,8 @@ Update third-party providers to releases that support AI SDK 7. If your
 application uses `@convex-dev/rag` with Agent, use an AI SDK 7-compatible RAG
 release (0.7.6 or newer).
 
-Avoid installing with `--force`. Mixed AI SDK major versions can compile
-against incompatible model, tool, and message types.
+Avoid installing with `--force`. Mixed AI SDK major versions can compile against
+incompatible model, tool, and message types.
 
 ## 2. Rename top-level `system` to `instructions`
 
@@ -34,14 +34,19 @@ Agent continues to accept `system` temporarily, but it is deprecated. Use
 
 ```typescript
 const agent = new Agent(components.agent, {
+  name: "My Agent",
   languageModel: openai("gpt-5"),
   instructions: "You are a helpful assistant.",
 });
 
-await agent.generateText(ctx, { threadId }, {
-  prompt: "Hello",
-  instructions: "Answer concisely.",
-});
+await agent.generateText(
+  ctx,
+  { threadId },
+  {
+    prompt: "Hello",
+    instructions: "Answer concisely.",
+  },
+);
 ```
 
 Stored system messages remain supported. Passing system messages in assembled
@@ -49,16 +54,16 @@ history requires `allowSystemInMessages: true`.
 
 ## 3. Update AI SDK types and callbacks
 
-Agent's generation, streaming, tool, usage, warning, and provider types now
-come from AI SDK 7. Re-run TypeScript after updating dependencies and fix
-custom callbacks or wrappers that depend on AI SDK 6 types.
+Agent's generation, streaming, tool, usage, warning, and provider types now come
+from AI SDK 7. Re-run TypeScript after updating dependencies and fix custom
+callbacks or wrappers that depend on AI SDK 6 types.
 
 In particular:
 
 - Use `mediaType` for AI SDK image and file parts.
 - Update custom tools and provider options to their AI SDK 7 forms.
-- Review code that consumes usage, warnings, response metadata, or step
-  results; these now use AI SDK 7 shapes.
+- Review code that consumes usage, warnings, response metadata, or step results;
+  these now use AI SDK 7 shapes.
 
 Agent still supports `maxSteps`; `stopWhen` remains the preferred AI SDK API.
 
@@ -69,9 +74,9 @@ writes new streams in the AI SDK 7 `UIMessageChunk` format. The stream reader
 uses one reducer for the v0.6-compatible subset and the v0.7 superset.
 
 This release does not offload every oversized inline file encoding. Top-level
-`ArrayBuffer` image/file inputs and URL-backed files continue to work.
-Reasoning files, nested tool-result files, and tagged/base64/data-URL payloads
-will gain durable offloading separately.
+`ArrayBuffer` image/file inputs and URL-backed files continue to work. Reasoning
+files, nested tool-result files, and tagged/base64/data-URL payloads will gain
+durable offloading separately.
 
 ## 5. Verify
 
@@ -80,8 +85,8 @@ pnpm exec tsc --noEmit
 pnpm test
 ```
 
-See the [AI SDK migration guides](https://ai-sdk.dev/docs/migration-guides)
-for upstream breaking changes.
+See the [AI SDK migration guides](https://ai-sdk.dev/docs/migration-guides) for
+upstream breaking changes.
 
 ---
 
@@ -92,6 +97,7 @@ for upstream breaking changes.
 
 ## Earlier migration: v0.3.x to v0.6.0 (AI SDK v6)
 
-An earlier version of this guide to transition from AI SDK v5 to v6 can be found here:
+An earlier version of this guide to transition from AI SDK v5 to v6 can be found
+here:
 
 https://github.com/convex/agent/blob/2ac74487d69462b6575e21526e09d52a9371c578/MIGRATION.md
