@@ -1,5 +1,6 @@
 import { assert } from "convex-helpers";
 import { describe, expect, it } from "vitest";
+import { isToolUIPart } from "ai";
 import { combineUIMessages, toUIMessages } from "./UIMessages.js";
 import type { MessageDoc } from "../validators.js";
 import type { UIMessage } from "./UIMessages.js";
@@ -1429,6 +1430,7 @@ describe("toUIMessages", () => {
         type: "tool-approval-response",
         approvalId,
         approved,
+        reason: `reason ${approvalId}`,
       });
       const rows = [
         row(1, "assistant", [call("lookup", {})]),
@@ -1440,7 +1442,7 @@ describe("toUIMessages", () => {
             type: "tool-result",
             toolCallId: "call_0",
             toolName: "place",
-            output: { type: "execution-denied" },
+            output: { type: "execution-denied", reason: "reason a1" },
           },
         ]),
         row(5, "assistant", [call("place", { item: "b" }), request("a2")]),
@@ -1459,22 +1461,69 @@ describe("toUIMessages", () => {
       ];
       const shown = (messages: UIMessage[]) =>
         messages.flatMap((m) =>
-          m.parts.flatMap((p: any) =>
-            p.type.startsWith("tool-")
-              ? [
-                  `${p.type} ${JSON.stringify(p.input)} ${p.state} ${p.output ?? p.approval?.id}`,
-                ]
-              : [],
-          ),
+          m.parts.filter(isToolUIPart).map((p) => ({
+            type: p.type,
+            toolCallId: p.toolCallId,
+            state: p.state,
+            input: p.input,
+            output: p.output,
+            approval: p.approval && {
+              id: p.approval.id,
+              approved: p.approval.approved,
+              reason: p.approval.reason,
+            },
+          })),
         );
       const whole = toUIMessages(rows);
       expect(shown(whole)).toEqual([
-        "tool-lookup {} output-available found",
-        'tool-place {"item":"a"} output-denied a1',
-        'tool-place {"item":"b"} output-available placed b',
-        'tool-place {"item":"c"} approval-requested a3',
-        "tool-search {} output-available searched",
-        'tool-place {"item":"d"} approval-responded a5',
+        {
+          type: "tool-lookup",
+          toolCallId: "call_0",
+          state: "output-available",
+          input: {},
+          output: "found",
+          approval: undefined,
+        },
+        {
+          type: "tool-place",
+          toolCallId: "call_0",
+          state: "output-denied",
+          input: { item: "a" },
+          output: undefined,
+          approval: { id: "a1", approved: false, reason: "reason a1" },
+        },
+        {
+          type: "tool-place",
+          toolCallId: "call_0",
+          state: "output-available",
+          input: { item: "b" },
+          output: "placed b",
+          approval: { id: "a2", approved: true, reason: "reason a2" },
+        },
+        {
+          type: "tool-place",
+          toolCallId: "call_0",
+          state: "approval-requested",
+          input: { item: "c" },
+          output: undefined,
+          approval: { id: "a3", approved: undefined, reason: undefined },
+        },
+        {
+          type: "tool-search",
+          toolCallId: "call_0",
+          state: "output-available",
+          input: {},
+          output: "searched",
+          approval: { id: "a4", approved: false, reason: "reason a4" },
+        },
+        {
+          type: "tool-place",
+          toolCallId: "call_0",
+          state: "approval-responded",
+          input: { item: "d" },
+          output: undefined,
+          approval: { id: "a5", approved: true, reason: "reason a5" },
+        },
       ]);
       for (const size of [1, 2, 3, 4]) {
         const pages = [];
