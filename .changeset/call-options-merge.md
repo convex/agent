@@ -8,4 +8,4 @@ its `searchOptions` and `storageOptions` merge field by field. Before, passing
 `storageOptions: undefined` to an Agent set up with `saveMessages: "none"` saved
 the messages anyway, and a call's `{ recentMessages: 5 }` dropped the Agent's
 search options. `generateText`, `streamText`, `generateObject`, `streamObject`,
-`start` and `fetchContextMessages` all follow this one rule.
+`start` and `fetchContextMessages` all follow this one rule (#677).

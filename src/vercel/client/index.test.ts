@@ -483,6 +483,14 @@ describe("Agent option variations and normal behavior", () => {
     expect(result.sent).toContain("banana bread");
     expect(result.sent).not.toContain("apple pie");
   });
+
+  test("a partial call storageOptions keeps the Agent's saveMessages", async () => {
+    const t = createTest();
+    const result = await t.action(api.index.generateOverAgentDefaults, {
+      storageOptions: {},
+    });
+    expect(result.saved).toEqual(["apple pie", "banana bread"]);
+  });
 });
 
 describe("Agent thread management", () => {
