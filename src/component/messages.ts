@@ -2170,35 +2170,37 @@ export const cloneMessageBatch = internalMutation({
       upToAndIncludingMessageId: args.upToAndIncludingMessageId,
     });
 
-    const existing =
+    // A source row goes to (its order + insertAtOrder, its stepOrder), and
+    // is copied only if no target row is there, so a clone run again copies
+    // nothing twice.
+    const orders = result.page.map((m) => orderOffset + m.order);
+    const taken = new Set(
       result.page.length === 0
         ? []
-        : await mergedStream(
-            [true, false].flatMap((tool) =>
-              messageStatuses.map((status) =>
-                stream(ctx.db, schema)
-                  .query("messages")
-                  .withIndex("threadId_status_tool_order_stepOrder", (q) =>
-                    q
-                      .eq("threadId", args.targetThreadId)
-                      .eq("status", status)
-                      .eq("tool", tool)
-                      .gte("order", result.page[0].order)
-                      .lte("order", result.page[result.page.length - 1].order),
-                  ),
+        : (
+            await mergedStream(
+              [true, false].flatMap((tool) =>
+                messageStatuses.map((status) =>
+                  stream(ctx.db, schema)
+                    .query("messages")
+                    .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+                      q
+                        .eq("threadId", args.targetThreadId)
+                        .eq("status", status)
+                        .eq("tool", tool)
+                        .gte("order", Math.min(...orders))
+                        .lte("order", Math.max(...orders)),
+                    ),
+                ),
               ),
-            ),
-            ["order", "stepOrder"],
-          ).collect();
+              ["order", "stepOrder"],
+            ).collect()
+          ).map((e) => `${e.order}:${e.stepOrder}`),
+    );
 
     await Promise.all(
       result.page
-        .filter(
-          (m) =>
-            !existing.some(
-              (e) => e.order === m.order && e.stepOrder === m.stepOrder,
-            ),
-        )
+        .filter((m) => !taken.has(`${orderOffset + m.order}:${m.stepOrder}`))
         .map(async (m) => {
           // update file refs
           if (m.fileIds) {

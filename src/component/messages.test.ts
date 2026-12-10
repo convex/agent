@@ -2922,6 +2922,43 @@ describe("cloneThread", () => {
     expect(await targetRows()).toHaveLength(copied);
   });
 
+  test("cloning again, or at an offset, copies each source row to its own place once", async () => {
+    const { t, sourceThreadId, targetThreadId, targetRows } = await seed();
+    const place = async () =>
+      (await targetRows())
+        .map((m) => `${m.order}.${m.stepOrder} ${m.text}`)
+        .sort();
+    await t.action(api.messages.cloneThread, {
+      sourceThreadId,
+      targetThreadId,
+      limit: 1,
+    });
+    for (let i = 0; i < 2; i++) {
+      await t.action(api.messages.cloneThread, {
+        sourceThreadId,
+        targetThreadId,
+        batchSize: 3,
+      });
+    }
+    const copy = [
+      "0.0 one",
+      "0.1 one answer",
+      "1.0 two",
+      "1.1 two answer",
+      "2.0 three",
+    ];
+    expect(await place()).toEqual(copy);
+    await t.action(api.messages.cloneThread, {
+      sourceThreadId,
+      targetThreadId,
+      insertAtOrder: 3,
+    });
+    expect(await place()).toEqual([
+      ...copy,
+      ...copy.map((row) => `${Number(row[0]) + 3}${row.slice(1)}`),
+    ]);
+  });
+
   test("a cloned message never references a row outside its thread", async () => {
     const { t, sourceThreadId, targetThreadId, targetRows } = await seed();
     await t.action(api.messages.cloneThread, {
