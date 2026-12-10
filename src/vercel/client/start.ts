@@ -69,6 +69,7 @@ import {
   type GenerationState,
   type RecordedOutputs,
   type Resume,
+  type SavedStep,
   type StepReplay,
 } from "./durable.js";
 import {
@@ -492,10 +493,17 @@ function toolApprovalAsBefore<RUNTIME_CONTEXT>(
   );
 }
 
-/** Gives a replayed generateText step's approval requests their saved ids. */
-function restoreApprovalIds(
+/**
+ * A replayed generateText step made the step its earlier attempt saved, for
+ * stopWhen, prepareStep and onStepEnd: its approval requests take their saved
+ * ids, and a call whose saved output is an error is a tool-error again. That
+ * call's execute returned the saved error, so the model, which reads the
+ * step's response messages, gets the error as it was saved.
+ */
+function restoreSavedStep(
   step: { content: unknown[]; response: { messages: ModelMessage[] } },
-  saved: (toolCallId: string) => SavedApproval | undefined,
+  saved: SavedStep,
+  savedApproval: (toolCallId: string) => SavedApproval | undefined,
 ) {
   type Part = {
     type: string;
@@ -507,7 +515,30 @@ function restoreApprovalIds(
   );
   for (const part of [...step.content, ...messageParts] as Part[]) {
     if (part.type !== "tool-approval-request") continue;
-    Object.assign(part, saved(part.toolCallId ?? part.toolCall!.toolCallId));
+    Object.assign(
+      part,
+      savedApproval(part.toolCallId ?? part.toolCall!.toolCallId),
+    );
+  }
+  for (const [i, part] of step.content.entries()) {
+    const {
+      type,
+      toolCallId,
+      output: _,
+      ...rest
+    } = part as Part & {
+      output: unknown;
+    };
+    if (type !== "tool-result") continue;
+    const output = saved.outputs.get(toolCallId!);
+    if (output?.type === "error-text" || output?.type === "error-json") {
+      step.content[i] = {
+        ...rest,
+        type: "tool-error",
+        toolCallId,
+        error: output.value,
+      };
+    }
   }
 }
 
@@ -1470,8 +1501,11 @@ export async function startTurnGeneration<
       return settle({ error: reason, cause });
     },
     endStep: async (step, error) => {
-      if (steps[step.stepNumber]?.replayed) {
-        restoreApprovalIds(step, (id) => savedApproval(step.stepNumber, id));
+      const replay = stepReplay(step.stepNumber);
+      if (replay.kind === "saved") {
+        restoreSavedStep(step, replay.step, (id) =>
+          savedApproval(step.stepNumber, id),
+        );
         return;
       }
       move({

@@ -790,13 +790,29 @@ test.each([
       const result = await s.agent.generateText(
         ctx,
         { threadId: s.threadId },
-        { ...s.at, toolApproval },
+        {
+          ...s.at,
+          tools: {
+            ask: createTool({
+              inputSchema: z.object({}),
+              execute: async () => {
+                s.counts.guarded++;
+                return "ran";
+              },
+            }),
+          },
+          toolApproval,
+        },
       );
       return result.content.some(
         (part) => part.type === "tool-approval-request",
       );
     });
-    expect({ asked, model: s.counts.model }).toEqual({ asked: true, model: 1 });
+    expect({ asked, ran: s.counts.guarded, model: s.counts.model }).toEqual({
+      asked: true,
+      ran: 0,
+      model: 1,
+    });
   },
 );
 
