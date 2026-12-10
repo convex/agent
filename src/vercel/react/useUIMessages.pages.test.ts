@@ -1,9 +1,14 @@
 // @vitest-environment jsdom
 import { act, renderHook } from "@testing-library/react";
 import { makeFunctionReference } from "convex/server";
-import { convexToJson, type Value } from "convex/values";
+import { convexToJson, v, type Value } from "convex/values";
+import type { LanguageModelV4Content } from "@ai-sdk/provider";
+import { isToolUIPart, stepCountIs } from "ai";
+import { z } from "zod/v4";
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { components, initConvexTest } from "../client/setup.test.js";
+import { app, components, initConvexTest } from "../client/setup.test.js";
+import { mockModel } from "../client/mockModel.js";
+import { Agent, createTool } from "../index.js";
 import { syncStreams } from "../client/streaming.js";
 import { listMessages } from "../../client/messages.js";
 import { createThread } from "../../client/threads.js";
@@ -1171,3 +1176,155 @@ describe("useThreadMessages over a stream with sources", () => {
     ]);
   });
 });
+
+const deleteFile = createTool({
+  description: "Delete a file",
+  inputSchema: z.object({ filename: z.string() }),
+  needsApproval: () => true,
+  execute: async (_ctx, input) => `Deleted: ${input.filename}`,
+});
+const approvalAgent = (steps: LanguageModelV4Content[][]) =>
+  new Agent(components.agent, {
+    name: "approver",
+    instructions: "Delete what you are asked to.",
+    tools: { deleteFile },
+    languageModel: mockModel({ contentSteps: steps }),
+    stopWhen: stepCountIs(5),
+  });
+const approvalApp = app.defineModules({
+  approvals: {
+    ask: app.action({
+      args: { threadId: v.string() },
+      handler: async (ctx, { threadId }) => {
+        await approvalAgent([
+          [
+            {
+              type: "tool-call",
+              toolCallId: "tc1",
+              toolName: "deleteFile",
+              input: JSON.stringify({ filename: "a.txt" }),
+            },
+          ],
+        ]).generateText(ctx, { threadId }, { prompt: "delete a.txt" });
+      },
+    }),
+    decide: app.mutation({
+      args: {
+        threadId: v.string(),
+        approvalId: v.string(),
+        approved: v.boolean(),
+      },
+      handler: (ctx, { threadId, approvalId, approved }) =>
+        approved
+          ? approvalAgent([]).approveToolCall(ctx, { threadId, approvalId })
+          : approvalAgent([]).denyToolCall(ctx, {
+              threadId,
+              approvalId,
+              reason: "no",
+            }),
+    }),
+    resume: app.action({
+      args: { threadId: v.string(), promptMessageId: v.string() },
+      handler: async (ctx, { threadId, promptMessageId }) => {
+        await approvalAgent([[{ type: "text", text: "Answer." }]]).generateText(
+          ctx,
+          { threadId },
+          { promptMessageId },
+        );
+      },
+    }),
+  },
+});
+
+describe("useUIMessages after a reload, when a page splits a decision from its approval request", () => {
+  test.each([
+    [true, false],
+    [false, false],
+    [true, true],
+    [false, true],
+  ])(
+    "approved=%s, continued=%s shows what toUIMessages of every row shows, at every page size",
+    async (approved, continued) => {
+      client.t = approvalApp.createTest() as never;
+      threadId = await client.t.run((ctx) =>
+        createThread(ctx, components.agent, { userId: "u" }),
+      );
+      await client.t.action(approvalApp.api.approvals.ask, { threadId });
+      const allRows = () =>
+        client.t.run(async (ctx) => {
+          const { page } = await listMessages(ctx, components.agent, {
+            threadId,
+            paginationOpts: { cursor: null, numItems: 100 },
+          });
+          return page;
+        });
+      const approvalId = (await allRows())
+        .flatMap(({ message }) =>
+          message?.role === "assistant" && Array.isArray(message.content)
+            ? message.content
+            : [],
+        )
+        .flatMap((p) =>
+          p.type === "tool-approval-request" ? [p.approvalId] : [],
+        )[0];
+      const { messageId } = await client.t.mutation(
+        approvalApp.api.approvals.decide,
+        { threadId, approvalId, approved },
+      );
+      if (continued) {
+        await client.t.action(approvalApp.api.approvals.resume, {
+          threadId,
+          promptMessageId: messageId,
+        });
+      }
+      for (let i = 0; i < 4; i++) {
+        await addMessages({
+          messages: [
+            { message: { role: "user", content: `q${i}` } },
+            { message: { role: "assistant", content: `a${i}` } },
+          ],
+        });
+      }
+      const expected = toUIMessages(await allRows()).map(withToolStates);
+      expect(
+        expected.flatMap((m) => m.parts).filter((p) => p.startsWith("tool-")),
+      ).toEqual([
+        `tool-deleteFile ${approved ? (continued ? "output-available" : "approval-responded") : "output-denied"}`,
+      ]);
+      const shown: Record<number, unknown> = {};
+      for (const pageSize of [1, 2, 3, 4, 5, 10]) {
+        client.subscriptions.clear();
+        client.results.clear();
+        const ui = renderUIMessages("ui", pageSize);
+        await ui.sync();
+        while (ui.status() === "CanLoadMore") {
+          await ui.loadMore(pageSize);
+          await ui.sync();
+        }
+        shown[pageSize] = ui.results().map(withToolStates);
+      }
+      expect(shown).toEqual({
+        1: expected,
+        2: expected,
+        3: expected,
+        4: expected,
+        5: expected,
+        10: expected,
+      });
+    },
+  );
+});
+
+function withToolStates(message: UIMessage) {
+  return {
+    role: message.role,
+    status: message.status,
+    parts: message.parts.flatMap((p) =>
+      p.type === "text"
+        ? [p.text]
+        : isToolUIPart(p)
+          ? [`${p.type} ${p.state}`]
+          : [],
+    ),
+  };
+}
