@@ -271,14 +271,15 @@ export const schema = defineSchema({
      */
     stepOrder: v.number(),
     /**
-     * How many of its steps are saved as rows: each save that fills the row
-     * of its open step counts one, linked or ended by a stop, and a recovery
-     * that writes what it carried counts every step. Recovery writes only
-     * the steps after them. Other writers' rows share the stream's
-     * order, so their positions can't tell which steps are saved. Unset on a
-     * stream no save links, started by streams.create, or before 0.7.12:
-     * recovery skips one message per stepOrder from the stream's to the
-     * reply's.
+     * How many of its steps, from the first, exist as rows, so recovery
+     * writes only the steps after them. A step is counted once, by the first
+     * write of a row for it: its writer's save into the row of its open step,
+     * or a recovery that writes a row for it. A save replacing a recovery's
+     * stand-in for a step adds nothing, as the recovery counted that step.
+     * Other writers' rows share the stream's order, so their positions can't
+     * tell which steps are saved. Unset on a stream no save links, started by
+     * streams.create, or before 0.7.12: recovery skips one message per
+     * stepOrder from the stream's to the reply's.
      */
     savedSteps: v.optional(v.number()),
     /**

@@ -1965,6 +1965,41 @@ describe("plain streams with their pending message", () => {
         ]);
       },
     );
+    test("and a placeholder at its order finalized after a stop filled only the reply's row recovers the steps that fill didn't write", async () => {
+      vi.useFakeTimers();
+      const t = initConvexTest();
+      const { threadId, prompt, streamId } = await streamedReply(t, [
+        ...stepOne,
+        ...stepTwo,
+      ]);
+      await t.mutation(api.messages.addMessages, {
+        threadId,
+        promptMessageId: prompt._id as Id<"messages">,
+        messages: [{ message: { role: "assistant", content: "A note." } }],
+      });
+      await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+      // The stop's fill, but not the stream's deletion minutes after it.
+      await t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1000));
+      const placeholder = await t.mutation(api.messages.addMessages, {
+        threadId,
+        promptMessageId: prompt._id as Id<"messages">,
+        messages: [pending],
+      });
+      await t.mutation(api.messages.finalizeMessage, {
+        messageId: placeholder.messages[0]._id as Id<"messages">,
+        result: { status: "failed", error: "Crashed" },
+      });
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      const { page } = await t.query(api.messages.listMessagesByThreadId, {
+        threadId,
+        order: "asc",
+      });
+      expect(page.slice(1).map((m) => [m.message?.role, m.text])).toEqual([
+        ["assistant", "Looking."],
+        ["assistant", "A note."],
+        ["assistant", "Step two."],
+      ]);
+    });
   });
   describe("a stopped reply's late save that writes no reply keeps every row its stop filled", () => {
     async function filledStop() {

@@ -1186,16 +1186,14 @@ export async function getStreamingMessagesWithMetadata(
   streams?: Id<"streamingMessages">[],
 ): Promise<{
   messages: MessageWithMetadataInternal[];
-  // The step of its stream each message is from, where the stream counts
-  // the steps its writer saved.
-  steps: (number | undefined)[];
+  // The stream each message is from, and its step there where the stream
+  // counts its saved steps.
+  sources: { streamId: Id<"streamingMessages">; step?: number }[];
   materializationFailures: Array<{
     streamId: Id<"streamingMessages">;
     reason: string;
   }>;
   streamsToRelease: Id<"streamingMessages">[];
-  // How many steps each stream that counts its saved steps carried.
-  stepCounts: { streamId: Id<"streamingMessages">; steps: number }[];
 }> {
   const streamingMessages = streams
     ? (
@@ -1206,10 +1204,9 @@ export async function getStreamingMessagesWithMetadata(
     : await getStreamingMessages(ctx, threadId, order, stepOrder);
   const failure = (streamId: Id<"streamingMessages">, reason: string) => ({
     messages: [],
-    steps: [],
+    sources: [],
     materializationFailures: [{ streamId, reason }],
     streamsToRelease: [],
-    stepCounts: [],
   });
   if (streamingMessages.length > MAX_MATERIALIZATION_STREAMS) {
     return failure(
@@ -1220,9 +1217,8 @@ export async function getStreamingMessagesWithMetadata(
   let bytesRemaining = MAX_MATERIALIZATION_BYTES;
   let rowsRemaining = MAX_MATERIALIZATION_ROWS;
   const messages: MessageWithMetadataInternal[] = [];
-  const steps: (number | undefined)[] = [];
+  const sources: { streamId: Id<"streamingMessages">; step?: number }[] = [];
   const streamsToRelease: Id<"streamingMessages">[] = [];
-  const stepCounts: { streamId: Id<"streamingMessages">; steps: number }[] = [];
   for (const streamingMessage of streamingMessages) {
     try {
       // Iterated, not paginated: finalizeMessage reads these under a
@@ -1244,23 +1240,16 @@ export async function getStreamingMessagesWithMetadata(
         deltas.push(delta);
       }
       const { parts } = collectContiguousStreamParts(deltas);
-      const bySteps = projectPersistedUIMessageChunkSteps(
+      const projected = projectPersistedUIMessageChunkSteps(
         publicStreamMessage(streamingMessage),
         parts,
         metadata,
         streamingMessage.fileRefs,
         streamingMessage.toolResultRows === "perResult",
-      );
-      const projected = bySteps.flatMap((stepMessages, step) =>
+      ).flatMap((stepMessages, step) =>
         stepMessages.map((message) => ({ message, step })),
       );
       const { savedSteps } = streamingMessage;
-      if (savedSteps !== undefined) {
-        stepCounts.push({
-          streamId: streamingMessage._id,
-          steps: bySteps.length,
-        });
-      }
       // A stream that doesn't count its saved steps had one message saved
       // per stepOrder up to the reply's.
       const unsaved =
@@ -1269,7 +1258,10 @@ export async function getStreamingMessagesWithMetadata(
           : projected.filter(({ step }) => step >= savedSteps);
       for (const { message, step } of unsaved) {
         messages.push(message);
-        steps.push(savedSteps === undefined ? undefined : step);
+        sources.push({
+          streamId: streamingMessage._id,
+          ...(savedSteps === undefined ? {} : { step }),
+        });
       }
       streamsToRelease.push(streamingMessage._id);
     } catch (error) {
@@ -1279,11 +1271,5 @@ export async function getStreamingMessagesWithMetadata(
       );
     }
   }
-  return {
-    messages,
-    steps,
-    materializationFailures: [],
-    streamsToRelease,
-    stepCounts,
-  };
+  return { messages, sources, materializationFailures: [], streamsToRelease };
 }

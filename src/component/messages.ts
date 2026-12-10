@@ -1769,19 +1769,15 @@ export const _recoverReply = internalMutation({
   ) => {
     const message = await ctx.db.get("messages", messageId);
     assert(message, `Message ${messageId} not found`);
-    const {
-      messages,
-      steps,
-      materializationFailures,
-      streamsToRelease,
-      stepCounts,
-    } = await getStreamingMessagesWithMetadata(ctx, message, result, streams);
+    const { messages, sources, materializationFailures, streamsToRelease } =
+      await getStreamingMessagesWithMetadata(ctx, message, result, streams);
     if (materializationFailures.length > 0) {
       throw new Error(
         `Failed to materialize persisted assistant streams: ${JSON.stringify(materializationFailures)}`,
       );
     }
     if (messages.length === 0) return null;
+    const written = sources.slice(0, maxMessages);
     const saved = await addMessagesHandler(
       ctx,
       {
@@ -1799,15 +1795,22 @@ export const _recoverReply = internalMutation({
         turnId: message.turnId,
         step: message.step,
         filledFrom,
-        fillSteps: filledFrom === undefined ? undefined : steps,
+        fillSteps:
+          filledFrom === undefined ? undefined : written.map((s) => s.step),
       },
       message,
     );
-    // Every step the streams carried is written now, or never will be.
-    for (const { streamId, steps } of stepCounts) {
+    // A step with a row written is saved: what the rest of it carried goes
+    // to its stand-ins' writer, whose save of the step replaces them. A step
+    // past maxMessages has no row, and a later recovery still writes it.
+    const lastStep = new Map<Id<"streamingMessages">, number>();
+    for (const { streamId, step } of written) {
+      if (step !== undefined) lastStep.set(streamId, step);
+    }
+    for (const [streamId, step] of lastStep) {
       const stream = (await ctx.db.get("streamingMessages", streamId))!;
       await ctx.db.patch("streamingMessages", streamId, {
-        savedSteps: Math.max(stream.savedSteps ?? 0, steps),
+        savedSteps: Math.max(stream.savedSteps ?? 0, step + 1),
       });
     }
     await releaseStreamFileOwnershipByIds(ctx, streamsToRelease);
