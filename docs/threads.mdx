@@ -83,8 +83,7 @@ The `thread` from `continueThread` or `createThread` (available in actions only)
 is a `Thread` object, which has convenience methods that are thread-specific:
 
 - `thread.getMetadata()` to get the `userId`, `title`, `summary` etc.
-- `thread.updateMetadata({ patch: { title, summary, userId} })` to update the
-  metadata
+- `thread.updateMetadata({ title, summary, userId })` to update the metadata
 - `thread.generateText({ prompt, ... })` - equivalent to
   `agent.generateText(ctx, { threadId }, { prompt, ... })`
 - `thread.streamText({ prompt, ... })` - equivalent to
