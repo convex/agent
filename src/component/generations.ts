@@ -19,7 +19,7 @@ import {
 import {
   addMessagesHandler,
   approvalClaim,
-  deleteMessage,
+  deleteMessages,
   endOrphanedReply,
   orderedMessagesStream,
   pendingAt,
@@ -38,7 +38,7 @@ import {
   spend,
   type DeleteBudget,
 } from "./streams.js";
-import { changeRefcount } from "./files.js";
+import { changeRefcounts } from "./files.js";
 import { vFailureKind } from "./schema.js";
 import { addMessagesArgs, vOnSaveMessages, vSaved } from "./saveArgs.js";
 import { omit, pick } from "convex-helpers";
@@ -842,7 +842,7 @@ async function beginGeneration(
     return { ...saved, resume: { ...resume, steps } };
   }
   const left = rest.filter((r) => r.step === open && r.status === "failed");
-  for (const r of left) await deleteMessage(ctx, r);
+  await deleteMessages(ctx, left);
   await reportSavedMessages(
     ctx,
     args.onSaveMessages,
@@ -1322,12 +1322,14 @@ export async function deleteTurnsOf(
     const left = spend(budget, turn);
     // A turn goes after the last of its records, so none outlives it. Each
     // step deletes at least one of them, or the turn, even past the budget's
-    // rows. A record's files are read and written with it, under the budget.
-    // One at a time: a step's records share its files' refcounts.
+    // rows. A record's files are released with it, not summed with the
+    // other records', so the budget counts them before the next record.
     for await (const record of ctx.db
       .query("records")
       .withIndex("turnId_step_contentParts", (q) => q.eq("turnId", turn._id))) {
-      const files = await changeRefcount(ctx, record.fileIds ?? [], []);
+      const files = await changeRefcounts(ctx, [
+        { previous: record.fileIds ?? [], next: [] },
+      ]);
       if (record.storedOutput !== undefined) {
         await ctx.storage.delete(record.storedOutput.storageId);
       }
@@ -1478,7 +1480,7 @@ async function insertRecord(
   const fileIds = [
     ...new Set(parts.flatMap((p) => (p.fileId ? [p.fileId] : []))),
   ];
-  await changeRefcount(ctx, [], fileIds);
+  await changeRefcounts(ctx, [{ previous: [], next: fileIds }]);
   await ctx.db.insert("records", {
     ...record,
     ...stored,

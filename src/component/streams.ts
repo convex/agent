@@ -32,7 +32,7 @@ import type {
 } from "convex/server";
 import { projectPersistedUIMessageChunkSteps } from "../streaming/materializePersistedUIMessageChunks.js";
 import { collectContiguousStreamParts } from "../streaming/persistedUIMessageChunks.js";
-import { changeRefcount } from "./files.js";
+import { changeRefcounts } from "./files.js";
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -186,11 +186,12 @@ export const addDelta = mutation({
         refsByUrl.set(ref.url, ref);
       }
       const next = [...refsByUrl.values()];
-      await changeRefcount(
-        ctx,
-        previous.map(({ fileId }) => fileId),
-        next.map(({ fileId }) => fileId),
-      );
+      await changeRefcounts(ctx, [
+        {
+          previous: previous.map(({ fileId }) => fileId),
+          next: next.map(({ fileId }) => fileId),
+        },
+      ]);
       await ctx.db.patch("streamingMessages", args.streamId, {
         fileRefs: next,
       });
@@ -684,11 +685,9 @@ async function releaseStreamFileOwnership(
   stream: Doc<"streamingMessages">,
 ) {
   if (!stream.fileRefs?.length) return;
-  await changeRefcount(
-    ctx,
-    stream.fileRefs.map(({ fileId }) => fileId),
-    [],
-  );
+  await changeRefcounts(ctx, [
+    { previous: stream.fileRefs.map(({ fileId }) => fileId), next: [] },
+  ]);
 }
 
 /** A stream that leaves every list now: its deltas go after. */
