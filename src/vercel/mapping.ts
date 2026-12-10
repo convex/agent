@@ -49,7 +49,6 @@ import {
 } from "../validators.js";
 import type { ActionCtx, AgentComponent } from "./client/types.js";
 import type { MutationCtx } from "./client/types.js";
-import { MAX_FILE_SIZE, storeFile } from "./client/files.js";
 import {
   inlineBudget,
   type InlineBudget,
@@ -946,17 +945,14 @@ export async function serializeContent(
           let image =
             toStoredProviderReference(part.image) ??
             serializeDataOrUrl(part.image);
-          if (
-            image instanceof ArrayBuffer &&
-            image.byteLength > MAX_FILE_SIZE
-          ) {
-            const { file } = await storeFile(
-              ctx,
-              component,
-              new Blob([image], {
-                type: getMimeOrMediaType(part) || guessMimeType(image),
-              }),
-            );
+          const file = await materializeInlineFile(
+            ctx,
+            component,
+            image,
+            getMimeOrMediaType(part) ?? "",
+            budget,
+          );
+          if (file) {
             image = file.url;
             fileIds.push(file.fileId);
           }
