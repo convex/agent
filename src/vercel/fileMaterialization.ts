@@ -1,6 +1,7 @@
 import type { UIMessageChunk } from "ai";
 import { MAX_FILE_SIZE, storeFile } from "./client/files.js";
 import type { ActionCtx, AgentComponent, MutationCtx } from "./client/types.js";
+import { guessMimeType } from "./mapping.js";
 import { convexValueSize, MAX_INLINE_BYTES } from "../streaming/valueSize.js";
 
 export type MaterializedFileRef = { url: string; fileId: string };
@@ -144,7 +145,13 @@ export async function materializeInlineFile(
   filename?: string,
 ) {
   const bytes = bytesToStore(ctx, data, budget);
-  return bytes && storeBytes(ctx, component, bytes, mediaType, filename);
+  const declared =
+    typeof data === "string" && data.startsWith("data:")
+      ? data.slice(5, data.search(/[;,]/))
+      : "";
+  return (
+    bytes && storeBytes(ctx, component, bytes, mediaType || declared, filename)
+  );
 }
 
 /**
@@ -182,9 +189,7 @@ export async function storeBytes(
   const { file } = await storeFile(
     ctx,
     component,
-    new Blob([blobBytes], {
-      type: mediaType || "application/octet-stream",
-    }),
+    new Blob([blobBytes], { type: mediaType || guessMimeType(blobBytes) }),
     filename ? { filename } : {},
   );
   return file;
@@ -267,7 +272,7 @@ function decodeInlineFileData(value: unknown): Uint8Array | undefined {
 
 function decodeBase64(value: string): Uint8Array | undefined {
   try {
-    const binary = atob(value);
+    const binary = atob(value.replace(/-/g, "+").replace(/_/g, "/"));
     return Uint8Array.from(binary, (character) => character.charCodeAt(0));
   } catch {
     return undefined;

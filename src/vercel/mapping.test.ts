@@ -77,6 +77,16 @@ describe("mapping", () => {
       const mime = guessMimeType(ab);
       expect(mime).toBe(expected[file]);
     }
+    const markup = {
+      '<?xml version="1.0"?>\n<note><to>A</to></note>': "application/xml",
+      '<?xml version="1.0"?><svgish/>': "application/xml",
+      '<?xml version="1.0"?>\n<!-- logo -->\n<!DOCTYPE svg [ <!ENTITY a "b"> ]>\n<svg xmlns="http://www.w3.org/2000/svg"/>':
+        "image/svg+xml",
+    };
+    for (const [text, mime] of Object.entries(markup)) {
+      const bytes = new TextEncoder().encode(text);
+      expect(guessMimeType(bytes.buffer as ArrayBuffer), text).toBe(mime);
+    }
   });
 
   test("turns Uint8Array into ArrayBuffer and round-trips", () => {
