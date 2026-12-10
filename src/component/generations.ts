@@ -755,6 +755,7 @@ async function beginGeneration(
       userId: row.userId,
       order: row.order,
       stepOrder,
+      savedSteps: 0,
       turnId: turn._id,
     }));
   if (args.failPendingSteps) {

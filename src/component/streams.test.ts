@@ -1710,6 +1710,171 @@ describe("plain streams with their pending message", () => {
     });
     expect(await rows()).toEqual([["assistant", "failed", "Theirs, saved."]]);
   });
+  describe("a reply whose step another writer's row follows keeps what its open step streamed", () => {
+    const stepOne = [
+      { type: "start-step" },
+      { type: "text-start", id: "t" },
+      { type: "text-delta", id: "t", delta: "Looking." },
+      { type: "text-end", id: "t" },
+      {
+        type: "tool-input-available",
+        toolCallId: "a",
+        toolName: "lookup",
+        input: {},
+      },
+      { type: "tool-output-available", toolCallId: "a", output: "Found." },
+      { type: "finish-step" },
+    ];
+    const stepTwo = [
+      { type: "start-step" },
+      { type: "text-start", id: "u" },
+      { type: "text-delta", id: "u", delta: "Step two." },
+    ];
+    const stepOneRows = [
+      {
+        message: {
+          role: "assistant" as const,
+          content: [
+            { type: "text" as const, text: "Looking." },
+            {
+              type: "tool-call" as const,
+              toolCallId: "a",
+              toolName: "lookup",
+              input: {},
+            },
+          ],
+        },
+      },
+      {
+        message: {
+          role: "tool" as const,
+          content: [
+            {
+              type: "tool-result" as const,
+              toolCallId: "a",
+              toolName: "lookup",
+              output: { type: "text" as const, value: "Found." },
+            },
+          ],
+        },
+      },
+    ];
+    const pending = {
+      message: { role: "assistant" as const, content: [] },
+      status: "pending" as const,
+    };
+    test.each([
+      ["saved at its prompt", "stopped"],
+      ["saved at its prompt", "finalized failed"],
+      ["saved with no prompt or order", "stopped"],
+      ["saved with no prompt or order", "finalized failed"],
+    ] as const)(
+      "when it is %s and the reply is %s",
+      async (foreign, ending) => {
+        vi.useFakeTimers();
+        const t = initConvexTest();
+        const { threadId, prompt, reply, streamId } = await streamedReply(
+          t,
+          stepOne,
+        );
+        await t.mutation(api.messages.addMessages, {
+          threadId,
+          ...(foreign === "saved at its prompt"
+            ? { promptMessageId: prompt._id as Id<"messages"> }
+            : {}),
+          messages: [{ message: { role: "assistant", content: "A note." } }],
+        });
+        const saved = await t.mutation(api.messages.addMessages, {
+          threadId,
+          promptMessageId: prompt._id as Id<"messages">,
+          pendingMessageId: reply._id as Id<"messages">,
+          messages: [...stepOneRows, pending],
+        });
+        await t.mutation(api.streams.addDelta, {
+          streamId,
+          start: 1,
+          end: 2,
+          parts: stepTwo,
+        });
+        if (ending === "stopped") {
+          await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+        } else {
+          await t.mutation(api.messages.finalizeMessage, {
+            messageId: saved.messages.at(-1)!._id as Id<"messages">,
+            result: { status: "failed", error: "Crashed" },
+          });
+        }
+        await t.finishAllScheduledFunctions(vi.runAllTimers);
+        const { page } = await t.query(api.messages.listMessagesByThreadId, {
+          threadId,
+          order: "asc",
+        });
+        expect(page.slice(1).map((m) => [m.message?.role, m.text])).toEqual([
+          ["assistant", "Looking."],
+          ["assistant", "A note."],
+          ["tool", undefined],
+          ["assistant", "Step two."],
+        ]);
+      },
+    );
+    test("when a stop filled the open step before its writer saved the step before it", async () => {
+      vi.useFakeTimers();
+      const t = initConvexTest();
+      const { threadId, prompt, reply, streamId } = await streamedReply(t, [
+        ...stepOne,
+        ...stepTwo,
+      ]);
+      await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      const saved = await t.mutation(api.messages.addMessages, {
+        threadId,
+        promptMessageId: prompt._id as Id<"messages">,
+        pendingMessageId: reply._id as Id<"messages">,
+        messages: [...stepOneRows, pending],
+      });
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      const { page } = await t.query(api.messages.listMessagesByThreadId, {
+        threadId,
+        order: "asc",
+      });
+      expect(
+        page.slice(1).map((m) => [m.message?.role, m.status, m.text]),
+      ).toEqual([
+        ["assistant", "failed", "Looking."],
+        ["tool", "failed", undefined],
+        ["assistant", "failed", "Step two."],
+      ]);
+      expect(saved.messages.map((m) => m._id)).toEqual(
+        page.slice(1).map((m) => m._id),
+      );
+    });
+    test("when its writer's late save of the step before carries more rows than the stop filled for it", async () => {
+      vi.useFakeTimers();
+      const t = initConvexTest();
+      const { threadId, prompt, reply, streamId } = await streamedReply(t, [
+        ...stepOne.filter((p) => p.type !== "tool-output-available"),
+        ...stepTwo,
+      ]);
+      await t.mutation(api.streams.abort, { streamId, reason: "Stopped" });
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      await t.mutation(api.messages.addMessages, {
+        threadId,
+        promptMessageId: prompt._id as Id<"messages">,
+        pendingMessageId: reply._id as Id<"messages">,
+        messages: [...stepOneRows, pending],
+      });
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      const { page } = await t.query(api.messages.listMessagesByThreadId, {
+        threadId,
+        order: "asc",
+      });
+      expect(page.slice(1).map((m) => [m.message?.role, m.text])).toEqual([
+        ["assistant", "Looking."],
+        ["tool", undefined],
+        ["assistant", "Step two."],
+      ]);
+    });
+  });
   describe("a stopped reply's late save that writes no reply keeps every row its stop filled", () => {
     async function filledStop() {
       vi.useFakeTimers();
