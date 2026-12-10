@@ -1738,15 +1738,20 @@ async function endReply(
   }
 }
 
+/**
+ * Edits a row. Only a row that left pending takes a new status: a pending
+ * row is its writer's until it or finalizeMessage ends it, and nothing but a
+ * save's insert and a turn's begin makes a row pending.
+ */
 export const updateMessage = mutation({
   args: {
     messageId: v.id("messages"),
-    patch: v.object(
-      partial(
+    patch: v.object({
+      status: v.optional(v.union(v.literal("success"), v.literal("failed"))),
+      ...partial(
         pick(schema.tables.messages.validator.fields, [
           "message",
           "fileIds",
-          "status",
           "error",
           "model",
           "provider",
@@ -1756,13 +1761,18 @@ export const updateMessage = mutation({
           "reasoningDetails",
         ]),
       ),
-    ),
+    }),
     onSaveMessages: vOnSaveMessages,
   },
   returns: vMessageDoc,
   handler: async (ctx, args) => {
     const message = await ctx.db.get("messages", args.messageId);
     assert(message, `Message ${args.messageId} not found`);
+    if (args.patch.status !== undefined && message.status === "pending") {
+      throw new ConvexError(
+        `Message ${args.messageId} is pending: its generation ends it, or finalizeMessage does`,
+      );
+    }
 
     if (args.patch.fileIds) {
       await changeRefcount(ctx, message.fileIds ?? [], args.patch.fileIds);

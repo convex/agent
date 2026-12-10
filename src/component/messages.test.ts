@@ -626,21 +626,48 @@ describe("agent", () => {
     const { messages } = await t.mutation(api.messages.addMessages, {
       threadId: thread._id as Id<"threads">,
       messages: [
-        { message: { role: "assistant", content: "hello" }, status: "pending" },
+        { message: { role: "assistant", content: "hello" }, status: "failed" },
       ],
     });
     const messageId = messages[0]._id as Id<"messages">;
 
-    // Initial status should be pending
-    expect(messages[0].status).toBe("pending");
-
-    // Update to success
     const updatedMessage = await t.mutation(api.messages.updateMessage, {
       messageId,
       patch: { status: "success" },
     });
 
     expect(updatedMessage.status).toBe("success");
+  });
+
+  test("updateMessage leaves a pending row's status to its writer", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {});
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId: thread._id as Id<"threads">,
+      messages: [
+        { message: { role: "user", content: "Go." } },
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+    });
+    const [prompt, reply] = messages.map((m) => m._id as Id<"messages">);
+    await expect(
+      t.mutation(api.messages.updateMessage, {
+        messageId: reply!,
+        patch: { status: "success" },
+      }),
+    ).rejects.toThrow("is pending");
+    const edited = await t.mutation(api.messages.updateMessage, {
+      messageId: reply!,
+      patch: { message: { role: "assistant", content: "Edited." } },
+    });
+    expect(edited).toMatchObject({ status: "pending", text: "Edited." });
+    await expect(
+      t.mutation(api.messages.updateMessage, {
+        messageId: prompt!,
+        // @ts-expect-error Nothing but a save or a turn's begin makes a row pending.
+        patch: { status: "pending" },
+      }),
+    ).rejects.toThrow();
   });
 
   test("updateMessage updates error field", async () => {
@@ -650,9 +677,7 @@ describe("agent", () => {
     });
     const { messages } = await t.mutation(api.messages.addMessages, {
       threadId: thread._id as Id<"threads">,
-      messages: [
-        { message: { role: "assistant", content: "hello" }, status: "pending" },
-      ],
+      messages: [{ message: { role: "assistant", content: "hello" } }],
     });
     const messageId = messages[0]._id as Id<"messages">;
 
