@@ -932,6 +932,41 @@ describe("useUIMessages when a reply is retried at its prompt", () => {
     },
   );
 
+  test.each([1, 10])(
+    "a retry that reuses the failed call's id shows apart (page of %i)",
+    async (pageSize) => {
+      const callOnly = { role: "assistant", content: [toolCall.content[1]] };
+      await addMessages({
+        messages: [
+          { message: { role: "user", content: "what is the weather" } },
+          { message: callOnly, status: "failed", error: "provider failed" },
+          { message: callOnly },
+          { message: toolResult },
+          { message: { role: "assistant", content: "It is 72F" } },
+        ],
+      });
+      const ui = renderUIMessages("ui", pageSize);
+      await ui.sync();
+      for (let i = 0; i < 5; i++) {
+        await ui.loadMore(pageSize);
+        await ui.sync();
+      }
+      expect(ui.messages()).toEqual([
+        prompt,
+        {
+          role: "assistant",
+          status: "failed",
+          parts: ['tool-weather {"city":"NYC"} -> undefined'],
+        },
+        {
+          role: "assistant",
+          status: "success",
+          parts: ['tool-weather {"city":"NYC"} -> 72F', "It is 72F"],
+        },
+      ]);
+    },
+  );
+
   test("a failed tool step split by a page keeps its result, apart from the retry", async () => {
     await addMessages({
       messages: [

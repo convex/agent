@@ -1099,8 +1099,9 @@ export function combineUIMessages(messages: UIMessage[]): UIMessage[] {
       return [message];
     }
     const previous = acc.at(-1)!;
-    // A UI message that starts with a result of a call in the one before is
-    // that call's tool row, split from it by a page.
+    // A UI message that starts with a part of a call in the one before is that
+    // call's tool row, split from it by a page. A retry's call, even with a
+    // reused id, can't start one: a call always follows its step-start part.
     const first = message.parts.at(0);
     const role =
       first !== undefined &&
