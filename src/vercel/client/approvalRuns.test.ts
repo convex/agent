@@ -90,6 +90,19 @@ const agent = new Agent(components.agent, {
         return item.repeat(200_000);
       },
     }),
+    placeDetailed: tool({
+      inputSchema: z.object({ item: z.string() }),
+      needsApproval: true,
+      execute: async ({ item }) => {
+        placed.push(item);
+        // Too large to keep inline, with a field name Convex refuses.
+        return { placed: item, $detail: "x".repeat(1_100_000) };
+      },
+      toModelOutput: ({ output }) => ({
+        type: "text",
+        value: `placed ${output.placed}`,
+      }),
+    }),
     placeMedium: tool({
       inputSchema: z.object({ item: z.string() }),
       needsApproval: true,
@@ -110,6 +123,14 @@ const agent = new Agent(components.agent, {
       inputSchema: z.object({ text: z.string() }),
       execute: async ({ text }) => `noted ${text}`,
       toModelOutput: ({ output }) => ({ type: "text", value: output }),
+    }),
+    placeObject: tool({
+      inputSchema: z.object({ item: z.string() }),
+      needsApproval: true,
+      execute: async ({ item }) => {
+        placed.push(item);
+        return { placed: item };
+      },
     }),
     placeConverted: tool({
       inputSchema: z.object({ item: z.string() }),
@@ -286,6 +307,95 @@ const startedElsewhere = {
   value:
     "This approved call was started by an earlier generation that saved no result, so it was not run again. It may have taken effect.",
 };
+
+test.for([
+  { toolName: "placeConverted", raw: { placed: "book" } },
+  {
+    toolName: "placeDetailed",
+    raw: { placed: "book", $detail: "x".repeat(1_100_000) },
+  },
+])(
+  "a continuation reusing $toolName's result reports the tool's own output, not its toModelOutput",
+  async ({ toolName, raw }) => {
+    const { t, threadId, messageId, results, settled, docs } = await approved(
+      ["book"],
+      toolName,
+    );
+    const streamed = (outputs: unknown[], atClaim?: () => Promise<void>) =>
+      t.action(async (ctx) => {
+        const runMutation = (async (ref: never, args: object) => {
+          if (atClaim && "approvalId" in args && "generationId" in args) {
+            await atClaim();
+          }
+          return ctx.runMutation(ref, args as never);
+        }) as typeof ctx.runMutation;
+        const r = await agent.streamText(
+          { ...ctx, runMutation },
+          { threadId },
+          { promptMessageId: messageId, model: textModel("Done.") },
+        );
+        for await (const part of r.fullStream) {
+          if (part.type === "tool-result") outputs.push(part.output);
+        }
+      });
+    // Held at its claim until the other continuation has run the call.
+    const reused: unknown[] = [];
+    let claiming!: () => void;
+    const atClaim = new Promise<void>((resolve) => (claiming = resolve));
+    let go!: () => void;
+    const released = new Promise<void>((resolve) => (go = resolve));
+    const held = settled(
+      streamed(reused, () => {
+        claiming();
+        return released;
+      }),
+    );
+    await atClaim;
+    const ran: unknown[] = [];
+    await streamed(ran);
+    go();
+    await held;
+    expect(ran).toEqual([raw]);
+    expect(reused).toEqual([raw]);
+    expect(placed).toEqual(["book"]);
+    expect(outputs(await results())).toEqual(placedBook);
+    for (const doc of await docs()) {
+      expect(getConvexSize(doc)).toBeLessThan(1024 * 1024);
+    }
+  },
+);
+
+test.for([
+  { toolName: "placeObject", rawOutput: undefined },
+  {
+    toolName: "placeConverted",
+    rawOutput: { type: "text", value: '{"placed":"book"}' },
+  },
+])(
+  "an approved $toolName's claim keeps its return value only if toModelOutput changed what the decision row saved",
+  async ({ toolName, rawOutput }) => {
+    const { t, threadId, approvalIds, messageId, continueAt } = await approved(
+      ["book"],
+      toolName,
+    );
+    await continueAt(messageId);
+    const claim = await t.mutation((ctx) =>
+      ctx.runMutation(components.agent.messages.claimApproval, {
+        tool: "execute",
+        threadId,
+        approvalId: approvalIds[0],
+        toolCallId: "c0",
+        messageId,
+        generationId: "later",
+      }),
+    );
+    expect(claim).toEqual({
+      kind: "result",
+      part: expect.anything(),
+      rawOutput,
+    });
+  },
+);
 
 test("six approved 200 KB results answered in one decision keep its row under a document's 1 MiB", async () => {
   const items = ["book", "lamp", "desk", "sofa", "vase", "door"];

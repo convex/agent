@@ -10,9 +10,16 @@ import { createToolModelOutput } from "ai/internal";
 import {
   loadStoredToolOutputs,
   serializeMessage,
+  storeLargeToolOutput,
   toModelMessage,
 } from "../mapping.js";
-import { inlineBudget } from "../fileMaterialization.js";
+import { inlineBudget, type InlineBudget } from "../fileMaterialization.js";
+import {
+  fromConvexJsonText,
+  toConvexJsonText,
+} from "../../streaming/convexJsonText.js";
+import { storedRefsOf } from "../../streaming/storedToolValue.js";
+import { MAX_STEP_INLINE_BYTES } from "../../streaming/valueSize.js";
 import {
   resultDetails,
   withToolDetails,
@@ -32,6 +39,14 @@ export const STARTED_ELSEWHERE =
 export const SECOND_CALL =
   "An approval continuation's agent.start args run one AI SDK call: call agent.start again to run another";
 
+/** A saved result a continuation gives back in place of running its call. */
+type ReusedResult = {
+  /** What the call's execute returns, so what its tool-result event reports. */
+  output: unknown;
+  /** What its toModelOutput returns, so what the model reads. */
+  modelOutput: ToolResultOutput;
+};
+
 /**
  * An approval continuation's approved calls, which the AI SDK runs before the
  * first step: each is claimed before its tool runs, and every result the SDK
@@ -50,6 +65,7 @@ export function approvalClaims(
     decisions,
     savedCalls,
     onSaveMessages,
+    appTools,
   }: {
     threadId: string;
     generationId: string;
@@ -64,6 +80,11 @@ export function approvalClaims(
     decisions: Map<string, ApprovalDecision>;
     savedCalls: Map<string, ToolDetails> | undefined;
     onSaveMessages: string | undefined;
+    /**
+     * The tools as the app gave them, which say whether a call's tool has a
+     * toModelOutput: the tools `tools` wraps always have one.
+     */
+    appTools: ToolSet | undefined;
   },
 ) {
   // By the AI SDK's first step's options, which each of its prepareSteps gets.
@@ -72,6 +93,9 @@ export function approvalClaims(
   // Each approved call's result as the AI SDK gives it to the model, until
   // it is saved.
   const ran = new Map<string, ToolResultPart>();
+  // By the call's id: what a tool with a toModelOutput returned, until `save`
+  // puts it on the call's claim.
+  const rawOutputs = new Map<string, unknown>();
   // By the call's id: what failed outside its tool's run, a claim that
   // didn't commit or a conversion of a result it gave. It fails the AI SDK
   // call instead of being saved as the call's result.
@@ -85,9 +109,7 @@ export function approvalClaims(
     decision: ApprovalDecision,
     toolCallId: string,
     kind: "execute" | "mutation",
-  ): Promise<
-    { output: unknown; modelOutput: ToolResultOutput } | { keyed: boolean }
-  > => {
+  ): Promise<ReusedResult | { keyed: boolean }> => {
     // The SDK keeps a thrown string as the result's text as it is, where an
     // Error's would gain an "Error: " prefix.
     if (begun.has(toolCallId)) throw SECOND_CALL;
@@ -114,17 +136,27 @@ export function approvalClaims(
     // that file is not the tool's error: recorded in `failed`, it fails the
     // AI SDK call, where the execute wrapper's catch would save it as the
     // call's result and give it to the model.
+    const { part, rawOutput } = claim;
+    const parts = rawOutput ? [part, { ...part, output: rawOutput }] : [part];
     const [saved] = await loadStoredToolOutputs(ctx, component, [
-      { message: { role: "tool" as const, content: [claim.part] } },
+      { message: { role: "tool" as const, content: parts } },
     ]).catch((error: unknown) => {
       failed.set(toolCallId, error);
       throw error;
     });
-    const [part] = toModelMessage(saved.message).content as ToolResultPart[];
-    const modelOutput = part.output;
+    const [model, raw] = toModelMessage(saved.message)
+      .content as ToolResultPart[];
+    const modelOutput = model.output;
     if (modelOutput.type === "error-text") throw modelOutput.value;
     return {
-      output: "value" in modelOutput ? modelOutput.value : undefined,
+      // A deleted raw output file loads as "error-text", and a result saved
+      // without `rawOutput` has no `raw`: both report the model's value.
+      output:
+        raw?.output.type === "text"
+          ? fromConvexJsonText(raw.output.value)
+          : "value" in modelOutput
+            ? modelOutput.value
+            : undefined,
       modelOutput,
     };
   };
@@ -136,6 +168,11 @@ export function approvalClaims(
   const claimed = (toolName: string, tool: Tool): Tool => {
     const execute = tool.execute;
     if (!execute) return tool;
+    // Without one, the saved result's value is the return value's JSON.
+    const convertsOutput =
+      appTools !== undefined &&
+      Object.hasOwn(appTools, toolName) &&
+      appTools[toolName].toModelOutput !== undefined;
     // The AI SDK's own conversion of what this generation's run or claim
     // gave to what the model sees. A reused result is its row's already, and
     // a refused second call leaves the first call's result.
@@ -160,6 +197,9 @@ export function approvalClaims(
             errorMode,
           }),
         });
+        if (errorMode === "none" && convertsOutput) {
+          rawOutputs.set(toolCallId, output);
+        }
       } catch (error) {
         failed.set(toolCallId, error);
       }
@@ -180,10 +220,7 @@ export function approvalClaims(
     });
     // A reused result's stored model output, for its one execution.
     const replayed = new Map<string, ToolResultOutput>();
-    const reuse = (
-      toolCallId: string,
-      claim: { output: unknown; modelOutput: ToolResultOutput },
-    ) => {
+    const reuse = (toolCallId: string, claim: ReusedResult) => {
       if (toModelOutput) replayed.set(toolCallId, claim.modelOutput);
       return claim.output;
     };
@@ -298,17 +335,19 @@ export function approvalClaims(
   };
   const save = async (answered: ToolResultPart[]) => {
     // `answerApprovals` puts each result in its decision's row, so the
-    // results of one row share its inline budget.
+    // results of one row share its inline budget, and each return value on
+    // its call's claim. It writes them all in one mutation.
+    const mutationBudget = { bytes: MAX_STEP_INLINE_BYTES };
     const budgets = new Map(
       answered.map((part) => [
         decisions.get(part.toolCallId)!.messageId,
-        inlineBudget(),
+        inlineBudget(mutationBudget),
       ]),
     );
     const results = await Promise.all(
       answered.map(async (part) => {
         const { approvalId, messageId } = decisions.get(part.toolCallId)!;
-        const { message, fileIds } = await serializeMessage(
+        const { message, fileIds = [] } = await serializeMessage(
           ctx,
           component,
           {
@@ -322,12 +361,20 @@ export function approvalClaims(
           },
           budgets.get(messageId),
         );
+        const raw = rawOutputs.has(part.toolCallId)
+          ? await storeRawOutput(
+              rawOutputs.get(part.toolCallId),
+              inlineBudget(mutationBudget),
+            )
+          : undefined;
+        const allFileIds = [...fileIds, ...(raw?.fileIds ?? [])];
         return {
           approvalId,
           messageId,
           message,
           tool: kinds.get(part.toolCallId),
-          ...(fileIds?.length ? { fileIds } : {}),
+          ...(raw ? { rawOutput: raw.rawOutput } : {}),
+          ...(allFileIds.length ? { fileIds: allFileIds } : {}),
         };
       }),
     );
@@ -344,6 +391,28 @@ export function approvalClaims(
         })),
       } as never),
     );
+  };
+
+  // A tool's output as `answerApprovals` takes it, in file storage if the
+  // claim's budget can't fit it. An output with no JSON text, such as
+  // one with a cycle, is not saved: a reuse reports the model's value.
+  const storeRawOutput = async (output: unknown, budget: InlineBudget) => {
+    let value: string;
+    try {
+      value = toConvexJsonText(output);
+    } catch {
+      return undefined;
+    }
+    const rawOutput = await storeLargeToolOutput(
+      ctx,
+      component,
+      { type: "text", value },
+      budget,
+    );
+    return {
+      rawOutput,
+      fileIds: storedRefsOf(rawOutput).map((ref) => ref.fileId),
+    };
   };
 
   return {

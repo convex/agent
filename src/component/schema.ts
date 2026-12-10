@@ -17,6 +17,16 @@ import { typedV } from "convex-helpers/validators";
 import { vStoredEncoding } from "../streaming/storedToolValue.js";
 import vectorTables, { vVectorId } from "./vector/tables.js";
 
+/**
+ * What a tool returned, as `toConvexJsonText` text. It is saved like a "text"
+ * tool output, so `storeLargeToolOutput` can move it to file storage.
+ */
+export const vRawOutput = v.object({
+  type: v.literal("text"),
+  value: v.string(),
+  providerOptions: v.optional(vProviderOptions),
+});
+
 // A turn generation's failure: a transient one runs the job again by itself, a
 // retryable one only by retryGeneration, and a final one ends the turn.
 export const vFailureKind = v.union(
@@ -376,6 +386,9 @@ export const schema = defineSchema({
     key: v.optional(v.object({ turnId: v.id("turns"), step: v.number() })),
     // Unset on claims 0.7.12-beta.0 wrote, which pass as mutation claims.
     tool: v.optional(v.union(v.literal("execute"), v.literal("mutation"))),
+    // Set when the tool has a toModelOutput: the decision row's result holds
+    // only the converted value.
+    rawOutput: v.optional(vRawOutput),
   }).index("threadId_approvalId", ["threadId", "approvalId"]),
   // To authenticate playground usage
   // Delete a key to invalidate it
