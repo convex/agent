@@ -32,6 +32,7 @@ const refund: LanguageModelV4StreamPart[] = [
   { type: "finish", finishReason: { unified: "tool-calls", raw: "" }, usage },
 ];
 let steps: (LanguageModelV4StreamPart[] | Error)[] = [];
+let effects: string[] = [];
 let reports: OnSaveMessagesArgs[] = [];
 let otherReports: OnSaveMessagesArgs[] = [];
 const endings = (from = reports) =>
@@ -63,7 +64,10 @@ const options = {
     refund: createTool({
       inputSchema: z.object({}),
       needsApproval: true,
-      execute: async () => "refunded",
+      execute: async () => {
+        effects.push("refund");
+        return "refunded";
+      },
     }),
   },
 };
@@ -73,6 +77,21 @@ const heard = new Agent(component, {
   onSaveMessages: makeFunctionReference<"mutation">("shop:hook") as never,
 });
 const quiet = new Agent(component, { ...options, name: "quiet" });
+const decided = new Agent(component, {
+  ...options,
+  name: "decided",
+  tools: {
+    ask: createTool({ inputSchema: z.object({}) }),
+    lookup: createTool({
+      inputSchema: z.object({}),
+      execute: async () => {
+        effects.push("lookup");
+        return "found";
+      },
+    }),
+  },
+  onSaveMessages: makeFunctionReference<"mutation">("shop:hook") as never,
+});
 const other = new Agent(component, {
   ...options,
   name: "other",
@@ -82,6 +101,10 @@ const { createTest } = app.defineModules({
   shop: {
     heard: heard.generateAction(),
     quiet: quiet.generateAction(),
+    approved: decided.generateAction({ toolApproval: () => "approved" }),
+    denied: decided.generateAction({
+      toolApproval: () => ({ type: "denied", reason: "No." }),
+    }),
     hook: app.internalMutation({
       args: vOnSaveMessagesArgs,
       handler: async (_ctx, args) => {
@@ -135,6 +158,7 @@ beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(console, "warn").mockImplementation(() => {});
   steps = [];
+  effects = [];
   reports = [];
   otherReports = [];
 });
@@ -143,7 +167,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function sent(agent = heard, name = agent.options.name!) {
+async function sent(agent: Agent = heard, name: string = agent.options.name!) {
   const t = createTest();
   const generate = job(name);
   const threadId = await t.mutation((ctx) => createThread(ctx, component, {}));
@@ -476,5 +500,86 @@ test("deleting a failed reply during its automatic retry delay ends the turn del
     ],
     unused: 1,
     replies: [],
+  });
+});
+
+const call = (toolName: string): LanguageModelV4StreamPart[] => [
+  { type: "stream-start", warnings: [] },
+  { type: "tool-call", toolCallId: "c1", toolName, input: "{}" },
+  { type: "finish", finishReason: { unified: "tool-calls", raw: "" }, usage },
+];
+
+test.each([
+  ["approved", ["lookup"]],
+  ["denied", []],
+])(
+  "a turn whose last step's call a policy %s reports answered",
+  async (name, ran) => {
+    const s = await sent(decided, name);
+    steps.push(call("lookup"));
+    await s.drain();
+    const afterJob = endings().map((e) => e.outcome);
+    steps.push(answer("Next."));
+    await s.send("Next.");
+    await s.drain();
+    expect({
+      effects,
+      afterJob,
+      outcomes: endings().map((e) => e.outcome),
+    }).toEqual({
+      effects: ran,
+      afterJob: ["answered"],
+      outcomes: ["answered", "answered"],
+    });
+  },
+);
+
+test("a client tool's call a policy approved takes its output, which starts the next turn", async () => {
+  const s = await sent(decided, "approved");
+  steps.push(call("ask"));
+  await s.drain();
+  const afterJob = endings().map((e) => e.outcome);
+  steps.push(answer("Thanks."));
+  await s.t.mutation((ctx) =>
+    decided.addToolOutput(ctx, {
+      threadId: s.threadId,
+      tool: "ask",
+      toolCallId: "c1",
+      output: "yes",
+      generate: job("approved"),
+    }),
+  );
+  await s.drain();
+  expect({ afterJob, outcomes: endings().map((e) => e.outcome) }).toEqual({
+    afterJob: ["answered"],
+    outcomes: ["answered", "answered"],
+  });
+});
+
+test("a failed step's approval request can't be decided, and its turn runs again", async () => {
+  const s = await sent();
+  steps.push([
+    { type: "stream-start", warnings: [] },
+    { type: "tool-call", toolCallId: "r1", toolName: "refund", input: "{}" },
+    { type: "error", error: new Error("overloaded") },
+  ]);
+  await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
+  const refused = await s.decide(true).then(
+    () => "accepted",
+    (e: Error) => e.message,
+  );
+  steps.push(refund);
+  await s.drain();
+  steps.push(answer("Refunded."));
+  await s.decide(true);
+  await s.drain();
+  expect({
+    refused,
+    effects,
+    endings: endings().map((e) => [e.promptMessageId, e.outcome]),
+  }).toEqual({
+    refused: expect.stringContaining("was not found"),
+    effects: ["refund"],
+    endings: [[s.promptMessageId, "answered"]],
   });
 });
