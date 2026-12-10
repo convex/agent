@@ -367,13 +367,53 @@ async function jobOver(
   error: string | undefined,
   writing: boolean,
 ) {
-  const kinds = [turn.job.failure?.kind, job].filter((k) => k !== undefined);
+  const prior = turn.job.failure?.kind;
+  const kind =
+    job === undefined || (prior !== undefined && outranks(prior, job))
+      ? prior
+      : job;
   const delayMs =
-    !writing && kinds.length > 0 && kinds.every((k) => k === "transient")
-      ? RETRY_DELAYS_MS[turn.retries]
-      : undefined;
+    !writing && kind === "transient" ? RETRY_DELAYS_MS[turn.retries] : undefined;
   if (delayMs === undefined) await endReturned(ctx, turn, error);
   else await runAgain(ctx, turn, delayMs);
+}
+
+/**
+ * Where a live turn's current attempt is, as its scheduled job tells:
+ * - delayed: an automatic run waiting out its delay. It hasn't started, and
+ *   it was counted when it was scheduled.
+ * - running: due now, or started.
+ * - returned: it succeeded without recording its return.
+ * - crashed: it failed without recording its return.
+ * - lost: its job's row expired, or it was cancelled.
+ */
+type Attempt =
+  | { phase: "delayed"; jobId: Id<"_scheduled_functions"> }
+  | { phase: "running" }
+  | { phase: "returned" }
+  | { phase: "crashed"; error: string }
+  | { phase: "lost" };
+
+async function attemptOf(ctx: QueryCtx, turn: Turn): Promise<Attempt> {
+  const job =
+    turn.job.id === undefined
+      ? null
+      : await ctx.db.system.get("_scheduled_functions", turn.job.id);
+  switch (job?.state.kind) {
+    case "pending":
+      return job.scheduledTime > Date.now()
+        ? { phase: "delayed", jobId: job._id }
+        : { phase: "running" };
+    case "inProgress":
+      return { phase: "running" };
+    case "success":
+      return { phase: "returned" };
+    case "failed":
+      return { phase: "crashed", error: job.state.error || CRASHED };
+    case "canceled":
+    case undefined:
+      return { phase: "lost" };
+  }
 }
 
 /**
@@ -383,16 +423,15 @@ async function jobOver(
  * retryGeneration.
  */
 export async function crashed(ctx: MutationCtx, turn: Turn) {
-  const job =
-    turn.job.id &&
-    (await ctx.db.system.get("_scheduled_functions", turn.job.id));
-  if (turn.status !== "live" || job?.state.kind !== "failed") return false;
+  if (turn.status !== "live") return false;
+  const attempt = await attemptOf(ctx, turn);
+  if (attempt.phase !== "crashed") return false;
   const { held } = turn.job;
   const kind =
     held === "job" || (held !== undefined && held === turn.openStep)
       ? "retryable"
       : "transient";
-  await jobOver(ctx, turn, kind, job.state.error || CRASHED, false);
+  await jobOver(ctx, turn, kind, attempt.error, false);
   return true;
 }
 
@@ -527,13 +566,11 @@ async function writerEnded(
 type Failure = { kind: Infer<typeof vFailureKind>; reason: string };
 
 /**
- * An attempt's failure after its earlier one: once a generation of the
- * attempt failed other than transiently, only a retry runs its job again.
+ * An attempt's failures rank transient < retryable < final, and the attempt
+ * keeps its worst: a later report replaces it unless it is strictly milder.
  */
-const failureAfter = (prior: Failure | undefined, next: Failure): Failure =>
-  next.kind === "transient" && prior && prior.kind !== "transient"
-    ? { ...next, kind: "retryable" }
-    : next;
+const RANK = { transient: 0, retryable: 1, final: 2 } as const;
+const outranks = (a: Failure["kind"], b: Failure["kind"]) => RANK[a] > RANK[b];
 
 /**
  * A turn generation's failure, reported with its handle and id: a retryable
@@ -558,10 +595,14 @@ export async function generationFailed(
   if (!turn) return;
   if (turn.status === "ended") await writerEnded(ctx, turn);
   else if (turn.status === "live") {
+    const prior = turn.job.failure;
     await ctx.db.patch("turns", turn._id, {
       job: {
         ...turn.job,
-        failure: failureAfter(turn.job.failure, args.failure),
+        failure:
+          prior !== undefined && outranks(prior.kind, args.failure.kind)
+            ? prior
+            : args.failure,
         generation: undefined,
       },
     });
@@ -1016,14 +1057,17 @@ export async function retry(
     // A job that never recorded its return and has no row crashed: a job
     // that returned recorded so before its row could expire. One that
     // succeeded without recording (not a generateAction) returned.
-    const job = await ctx.db.system.get("_scheduled_functions", turn.job.id!);
-    const kind = job?.state.kind;
-    // A job waiting out its delay is cancelled, and runs again at once.
-    if (kind === "pending" && job!.scheduledTime > Date.now()) {
-      await ctx.scheduler.cancel(job!._id);
-    } else if (kind === "pending" || kind === "inProgress") return true;
+    const attempt = await attemptOf(ctx, turn);
+    if (attempt.phase === "running") return true;
+    if (attempt.phase === "delayed") {
+      // The same attempt, at once: it was counted when it was scheduled.
+      await ctx.scheduler.cancel(attempt.jobId);
+      const id = await schedule(ctx, turn, turn._id, turn.attempt);
+      await ctx.db.patch("turns", turn._id, { job: { ...turn.job, id } });
+      return true;
+    }
     // A final failure ends the turn, whether or not its job returned.
-    if (kind === "success" || turn.job.failure?.kind === "final") {
+    if (attempt.phase === "returned" || turn.job.failure?.kind === "final") {
       await endReturned(ctx, turn, undefined, args.onSaveMessages);
       turn = (await ctx.db.get("turns", turn._id))!;
     }
