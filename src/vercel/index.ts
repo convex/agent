@@ -288,6 +288,44 @@ export type GenerateAction = FunctionReference<
   GenerateActionReturn
 >;
 
+function overDefined<T extends object>(
+  base: T | undefined,
+  over: T | undefined,
+): T | undefined {
+  if (over === undefined) return base;
+  const defined = Object.fromEntries(
+    Object.entries(over).filter(([, value]) => value !== undefined),
+  );
+  return { ...base, ...defined } as T;
+}
+
+/**
+ * A call's options over the Agent's. A key the call leaves undefined keeps
+ * the Agent's, and `contextOptions`, its `searchOptions` and `storageOptions`
+ * merge field by field, so a call sets only what it names.
+ */
+function optionsOver<AgentOptions extends Options, Call extends Options>(
+  agent: AgentOptions,
+  call: Call | undefined,
+): AgentOptions & Call {
+  const merged = overDefined<Options>(agent, call) as AgentOptions & Call;
+  const contextOptions = overDefined(
+    agent.contextOptions,
+    call?.contextOptions,
+  );
+  return {
+    ...merged,
+    contextOptions: contextOptions && {
+      ...contextOptions,
+      searchOptions: overDefined(
+        agent.contextOptions?.searchOptions,
+        call?.contextOptions?.searchOptions,
+      ),
+    },
+    storageOptions: overDefined(agent.storageOptions, call?.storageOptions),
+  };
+}
+
 /** An action's ctx with what its customCtx adds, if it has one. */
 function withCustomCtx<Ctx extends object>(
   ctx: Ctx,
@@ -598,8 +636,7 @@ export class Agent<
       this.component,
       this.withDefaults<typeof args, Tools>(args),
       {
-        ...this.options,
-        ...options,
+        ...optionsOver(this.options, options),
         agentName: this.options.name,
         agentForToolCtx: this,
       },
@@ -673,9 +710,7 @@ export class Agent<
       this.component,
       this.withDefaults<typeof generateTextArgs, Tools>(generateTextArgs),
       {
-        ...this.options,
-        ...threadOpts,
-        ...options,
+        ...optionsOver(this.options, { ...threadOpts, ...options }),
         agentName: this.options.name,
         agentForToolCtx: this,
         endsFromHooks: true,
@@ -778,11 +813,9 @@ export class Agent<
         model: streamTextArgs.model ?? this.options.languageModel,
       },
       {
-        ...threadOpts,
-        ...this.options,
+        ...optionsOver(this.options, { ...threadOpts, ...options }),
         agentName: this.options.name,
         agentForToolCtx: this,
-        ...options,
       },
     );
   }
@@ -830,9 +863,7 @@ export class Agent<
           generateObjectArgs,
         ),
         {
-          ...this.options,
-          ...threadOpts,
-          ...options,
+          ...optionsOver(this.options, { ...threadOpts, ...options }),
           agentName: this.options.name,
           agentForToolCtx: this,
         },
@@ -900,9 +931,7 @@ export class Agent<
           streamObjectArgs,
         ),
         {
-          ...this.options,
-          ...threadOpts,
-          ...options,
+          ...optionsOver(this.options, { ...threadOpts, ...options }),
           agentName: this.options.name,
           agentForToolCtx: this,
         },
@@ -1258,13 +1287,12 @@ export class Agent<
     },
   ): Promise<MessageDoc[]> {
     assert(args.userId || args.threadId, "Specify userId or threadId");
-    const contextOptions = {
-      ...this.options.contextOptions,
-      ...args.contextOptions,
-    };
+    const { contextOptions } = optionsOver(this.options, {
+      contextOptions: args.contextOptions,
+    });
     return fetchContextMessages(ctx, this.component, {
       ...args,
-      contextOptions,
+      contextOptions: contextOptions ?? {},
       getEmbedding: async (text) => {
         assert(
           "runAction" in ctx && "storage" in ctx,
