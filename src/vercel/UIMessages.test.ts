@@ -14,10 +14,9 @@ describe("combineUIMessages", () => {
       text: "",
       parts: [
         {
-          type: "dynamic-tool" as const,
+          type: "tool-calculator" as const,
           state: "input-available" as const,
           toolCallId: "call_123",
-          toolName: "calculator",
           input: { operation: "add", a: 2, b: 3 },
         },
       ],
@@ -124,17 +123,15 @@ describe("combineUIMessages", () => {
       text: "",
       parts: [
         {
-          type: "dynamic-tool" as const,
+          type: "tool-calculator" as const,
           state: "input-available" as const,
           toolCallId: "call_1",
-          toolName: "calculator",
           input: { operation: "add", a: 2, b: 3 },
         },
         {
-          type: "dynamic-tool" as const,
+          type: "tool-formatter" as const,
           state: "input-available" as const,
           toolCallId: "call_2",
-          toolName: "formatter",
           input: { text: "result" },
         },
       ],

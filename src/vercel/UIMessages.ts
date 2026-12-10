@@ -50,7 +50,6 @@ import { omit, pick } from "convex-helpers";
 import {
   decodeToolJsonFields,
   encodeToolJsonFields,
-  loadInputSchemaInput,
   messageProviderMetadata,
 } from "../streaming/toolJson.js";
 import {
@@ -500,60 +499,6 @@ function createAssistantUIMessage<
     ? ("streaming" as const)
     : lastMessage.status;
 
-  // Extract approval parts from raw message content for UI rendering
-  type ApprovalPart =
-    | {
-        type: "tool-approval-request";
-        approvalId: string;
-        toolCallId: string;
-        isAutomatic?: boolean;
-        signature?: string;
-        inputSchemaInput?: unknown;
-      }
-    | {
-        type: "tool-approval-response";
-        approvalId: string;
-        approved: boolean;
-        reason?: string;
-      };
-  const approvalParts: ApprovalPart[] = [];
-
-  // Extract execution-denied tool results from raw content for UI rendering
-  // (these are converted to text format for provider compatibility in start.ts)
-  type ExecutionDeniedInfo = {
-    toolCallId: string;
-    reason?: string;
-  };
-  const executionDeniedResults: ExecutionDeniedInfo[] = [];
-
-  for (const message of group) {
-    const rawContent = message.message?.content;
-    if (Array.isArray(rawContent)) {
-      for (const part of rawContent) {
-        if (part.type === "tool-approval-request") {
-          approvalParts.push({
-            ...part,
-            ...loadInputSchemaInput(part.providerOptions),
-          });
-        } else if (part.type === "tool-approval-response") {
-          approvalParts.push(part);
-        }
-        // Check for execution-denied in tool-result outputs
-        if (
-          part.type === "tool-result" &&
-          typeof part.output === "object" &&
-          part.output !== null &&
-          (part.output as { type?: string }).type === "execution-denied"
-        ) {
-          executionDeniedResults.push({
-            toolCallId: part.toolCallId as string,
-            reason: (part.output as { reason?: string }).reason,
-          });
-        }
-      }
-    }
-  }
-
   // Collect all parts from all messages
   const allParts: UIMessage<METADATA, DATA_PARTS, TOOLS>["parts"] = [];
 
@@ -664,38 +609,26 @@ function createAssistantUIMessage<
           break;
         }
         case "tool-result": {
-          // Note: execution-denied outputs are handled separately via pre-extraction
-          // from raw content (converted to text format for providers in start.ts).
-          // See executionDeniedResults processing at the end of this function.
           const typedPart = contentPart as unknown as ToolResultPart & {
             output: { type: string; value?: unknown; reason?: string };
           };
-
-          // Check if this is an execution-denied result
+          const result = {
+            ...toolPartFields(contentPart.toolName, stored),
+            toolCallId: contentPart.toolCallId,
+            input: undefined,
+          };
           if (typedPart.output?.type === "execution-denied") {
-            const call = findToolPart(allParts, contentPart);
-
-            if (call) {
-              call.state = "output-denied";
-              if (!("approval" in call) || !call.approval) {
-                (call as ToolUIPart & { approval?: object }).approval = {
-                  id: "",
-                  approved: false,
-                  reason: typedPart.output.reason,
-                };
-              } else {
-                const approval = (
-                  call as ToolUIPart & {
-                    approval: { approved?: boolean; reason?: string };
-                  }
-                ).approval;
-                approval.approved = false;
-                approval.reason = typedPart.output.reason;
-              }
-            }
+            joinToolPart(allParts, {
+              ...result,
+              state: "output-denied",
+              approval: {
+                id: "",
+                approved: false,
+                reason: typedPart.output.reason,
+              },
+            } as ToolUIPart<TOOLS> | DynamicToolUIPart);
             break;
           }
-
           const output =
             typeof typedPart.output?.type === "string"
               ? typedPart.output.value
@@ -708,12 +641,6 @@ function createAssistantUIMessage<
             (contentPart as { isError?: boolean }).isError ||
             outputType === "error-text" ||
             outputType === "error-json";
-          const errorText = hasError
-            ? outputType === "error-json" && typeof output !== "string"
-              ? JSON.stringify(output)
-              : String(output)
-            : undefined;
-          const call = findToolPart(allParts, contentPart);
           // A value kept in file storage shows as empty, with its reference
           // in the part's metadata, as its stream chunk showed it.
           const savedMetadata = metadataOf(contentPart).providerMetadata;
@@ -723,128 +650,72 @@ function createAssistantUIMessage<
             where.kind === "stored" && isStorableOutput(savedOutput)
               ? chunkMetadataWithRef(savedMetadata, where.ref, savedOutput.type)
               : savedMetadata;
-          if (call) {
-            if (resultProviderMetadata) {
-              (
-                call as ToolUIPart & {
-                  resultProviderMetadata?: ProviderOptions;
+          joinToolPart(allParts, {
+            ...result,
+            ...(hasError
+              ? {
+                  state: "output-error",
+                  output,
+                  errorText:
+                    outputType === "error-json" && typeof output !== "string"
+                      ? JSON.stringify(output)
+                      : String(output),
                 }
-              ).resultProviderMetadata = resultProviderMetadata;
-            }
-            if (hasError) {
-              call.state = "output-error";
-              call.errorText = errorText ?? "Unknown error";
-              call.output = output;
-            } else {
-              call.state = "output-available";
-              call.output = output;
-            }
-          } else {
-            // Tool call is on a previous page - create standalone tool part
-            const fields = toolPartFields(contentPart.toolName, stored);
-            if (hasError) {
-              allParts.push({
-                ...fields,
-                toolCallId: contentPart.toolCallId,
-                state: "output-error",
-                input: undefined,
-                errorText: errorText ?? "Unknown error",
-                ...(resultProviderMetadata ? { resultProviderMetadata } : {}),
-              } as ToolUIPart<TOOLS> | DynamicToolUIPart);
-            } else {
-              allParts.push({
-                ...fields,
-                toolCallId: contentPart.toolCallId,
-                state: "output-available",
-                input: undefined,
-                output,
-                ...(resultProviderMetadata ? { resultProviderMetadata } : {}),
-              } as ToolUIPart<TOOLS> | DynamicToolUIPart);
-            }
-          }
+              : { state: "output-available", output }),
+            ...(resultProviderMetadata ? { resultProviderMetadata } : {}),
+          } as ToolUIPart<TOOLS> | DynamicToolUIPart);
           break;
         }
-        case "tool-approval-request": {
-          // Find the matching tool call
-          const typedPart = contentPart as {
-            toolCallId: string;
-            approvalId: string;
-            isAutomatic?: boolean;
-            signature?: string;
-            inputSchemaInput?: unknown;
-          };
-          const toolCallPart = allParts.find(
-            (part) =>
-              "toolCallId" in part && part.toolCallId === typedPart.toolCallId,
-          ) as ToolUIPart | undefined;
-
-          if (toolCallPart) {
-            toolCallPart.state = "approval-requested";
-            (toolCallPart as ToolUIPart & { approval?: object }).approval = {
-              id: typedPart.approvalId,
-              ...(typedPart.isAutomatic !== undefined
-                ? { isAutomatic: typedPart.isAutomatic }
+        case "tool-approval-request":
+          // A request names its call but not its tool: one whose call is on
+          // another page joins it in combineUIMessages.
+          joinToolPart(allParts, {
+            type: "dynamic-tool",
+            toolName: "",
+            toolCallId: contentPart.toolCallId,
+            input: undefined,
+            state: "approval-requested",
+            approval: {
+              id: contentPart.approvalId,
+              ...(contentPart.isAutomatic !== undefined
+                ? { isAutomatic: contentPart.isAutomatic }
                 : {}),
-              ...(typedPart.signature !== undefined
-                ? { signature: typedPart.signature }
+              ...(contentPart.signature !== undefined
+                ? { signature: contentPart.signature }
                 : {}),
-              ...(typedPart.inputSchemaInput !== undefined
-                ? { inputSchemaInput: typedPart.inputSchemaInput }
+              ...(contentPart.inputSchemaInput !== undefined
+                ? { inputSchemaInput: contentPart.inputSchemaInput }
                 : {}),
-            };
-          } else {
-            console.warn(
-              "Tool approval request without preceding tool call",
-              contentPart,
-            );
-          }
+            },
+          });
           break;
-        }
-        case "tool-approval-response": {
-          // Find the tool call that has this approval by matching approval.id
-          const typedPart = contentPart as {
-            approvalId: string;
-            approved: boolean;
-            reason?: string;
-          };
-          const toolCallPart = allParts.find(
-            (part) =>
-              "approval" in part &&
-              (part as ToolUIPart & { approval?: { id: string } }).approval
-                ?.id === typedPart.approvalId,
-          ) as ToolUIPart | undefined;
-
-          if (toolCallPart) {
-            const approval = (
-              toolCallPart as ToolUIPart & {
-                approval?: { isAutomatic?: boolean; signature?: string };
-              }
-            ).approval;
-            if (typedPart.approved) {
-              toolCallPart.state = "approval-responded";
-              (toolCallPart as ToolUIPart & { approval?: object }).approval = {
-                ...approval,
-                id: typedPart.approvalId,
-                approved: true,
-                reason: typedPart.reason,
-              };
-            } else {
-              toolCallPart.state = "output-denied";
-              (toolCallPart as ToolUIPart & { approval?: object }).approval = {
-                ...approval,
-                id: typedPart.approvalId,
-                approved: false,
-                reason: typedPart.reason,
-              };
-            }
-          } else {
-            console.warn(
-              "Tool approval response without matching approval request",
-              contentPart,
-            );
-          }
+        case "tool-approval-response":
+          // A decision whose request is on another page is known only by its
+          // approval id: combineUIMessages joins it to the request's part.
+          joinToolPart(allParts, {
+            type: "dynamic-tool",
+            toolName: "",
+            toolCallId: "",
+            input: undefined,
+            ...(contentPart.approved
+              ? {
+                  state: "approval-responded",
+                  approval: {
+                    id: contentPart.approvalId,
+                    approved: true,
+                    reason: contentPart.reason,
+                  },
+                }
+              : {
+                  state: "output-denied",
+                  approval: {
+                    id: contentPart.approvalId,
+                    approved: false,
+                    reason: contentPart.reason,
+                  },
+                }),
+          });
           break;
-        }
         default: {
           const maybeSource = contentPart as unknown as SourcePart;
           if (maybeSource.type === "source") {
@@ -862,98 +733,6 @@ function createAssistantUIMessage<
     // Add source parts
     for (const source of message.sources ?? []) {
       allParts.push(toSourcePart(source));
-    }
-  }
-
-  // Final output states that should not be overwritten by approval processing
-  const finalStates = new Set([
-    "output-available",
-    "output-error",
-    "output-denied",
-  ]);
-
-  // Process approval parts to update tool call states
-  for (const approvalPart of approvalParts) {
-    if (approvalPart.type === "tool-approval-request") {
-      const toolCallPart = allParts.find(
-        (part) =>
-          "toolCallId" in part && part.toolCallId === approvalPart.toolCallId,
-      ) as ToolUIPart | undefined;
-
-      if (toolCallPart) {
-        // Always set approval info (needed for response matching), but only
-        // update state if not in a final state
-        (toolCallPart as ToolUIPart & { approval?: object }).approval = {
-          id: approvalPart.approvalId,
-          ...(approvalPart.isAutomatic !== undefined
-            ? { isAutomatic: approvalPart.isAutomatic }
-            : {}),
-          ...(approvalPart.signature !== undefined
-            ? { signature: approvalPart.signature }
-            : {}),
-          ...(approvalPart.inputSchemaInput !== undefined
-            ? { inputSchemaInput: approvalPart.inputSchemaInput }
-            : {}),
-        };
-        if (!finalStates.has(toolCallPart.state)) {
-          toolCallPart.state = "approval-requested";
-        }
-      }
-    } else if (approvalPart.type === "tool-approval-response") {
-      const toolCallPart = allParts.find(
-        (part) =>
-          "approval" in part &&
-          (part as ToolUIPart & { approval?: { id: string } }).approval?.id ===
-            approvalPart.approvalId,
-      ) as ToolUIPart | undefined;
-
-      if (toolCallPart) {
-        // Always update approval info, but only update state if not in a final state
-        const approval = (
-          toolCallPart as ToolUIPart & {
-            approval?: { isAutomatic?: boolean; signature?: string };
-          }
-        ).approval;
-        (toolCallPart as ToolUIPart & { approval?: object }).approval = {
-          ...approval,
-          id: approvalPart.approvalId,
-          approved: approvalPart.approved,
-          reason: approvalPart.reason,
-        };
-        if (!finalStates.has(toolCallPart.state)) {
-          if (approvalPart.approved) {
-            toolCallPart.state = "approval-responded";
-          } else {
-            toolCallPart.state = "output-denied";
-          }
-        }
-      }
-    }
-  }
-
-  // Process execution-denied results to update tool call states
-  for (const denied of executionDeniedResults) {
-    const toolCallPart = allParts.find(
-      (part) => "toolCallId" in part && part.toolCallId === denied.toolCallId,
-    ) as ToolUIPart | undefined;
-
-    if (toolCallPart) {
-      toolCallPart.state = "output-denied";
-      if (!("approval" in toolCallPart) || !toolCallPart.approval) {
-        (toolCallPart as ToolUIPart & { approval?: object }).approval = {
-          id: "",
-          approved: false,
-          reason: denied.reason,
-        };
-      } else {
-        const approval = (
-          toolCallPart as ToolUIPart & {
-            approval: { approved?: boolean; reason?: string };
-          }
-        ).approval;
-        approval.approved = false;
-        approval.reason = denied.reason;
-      }
     }
   }
 
@@ -1062,20 +841,6 @@ function toSourcePart(
   } satisfies SourceDocumentUIPart;
 }
 
-function findToolPart(
-  parts: UIMessage["parts"],
-  { toolName, toolCallId }: { toolName: string; toolCallId: string },
-) {
-  return parts.find(
-    (part) =>
-      "toolCallId" in part &&
-      part.toolCallId === toolCallId &&
-      (part.type === "dynamic-tool"
-        ? part.toolName === toolName
-        : part.type === `tool-${toolName}`),
-  ) as ToolUIPart | undefined;
-}
-
 /**
  * Whether an assistant or tool message continues the reply of the assistant
  * message before it. toUIMessages groups rows by it, and combineUIMessages
@@ -1105,10 +870,8 @@ export function combineUIMessages(messages: UIMessage[]): UIMessage[] {
     const first = message.parts.at(0);
     const role =
       first !== undefined &&
-      "toolCallId" in first &&
-      previous.parts.some(
-        (part) => "toolCallId" in part && part.toolCallId === first.toolCallId,
-      )
+      isToolPart(first) &&
+      ownerIndex(previous.parts, first) !== -1
         ? "tool"
         : "assistant";
     if (
@@ -1122,24 +885,14 @@ export function combineUIMessages(messages: UIMessage[]): UIMessage[] {
     // We will replace it with a combined message
     acc.pop();
     const newParts = [...previous.parts];
-    for (const part of message.parts) {
-      const toolCallId = getToolCallId(part);
-      if (!toolCallId) {
+    // A call follows its step's step-start and starts its own part, as in
+    // toUIMessages; any other part of a call joins the part it belongs to.
+    for (const [i, part] of message.parts.entries()) {
+      if (isToolPart(part) && message.parts[i - 1]?.type !== "step-start") {
+        joinToolPart(newParts, part);
+      } else {
         newParts.push(part);
-        continue;
       }
-      const previousPartIndex = newParts.findIndex(
-        (p) => getToolCallId(p) === toolCallId,
-      );
-      if (previousPartIndex === -1) {
-        // Tool call not found in previous parts, add it as new
-        newParts.push(part);
-        continue;
-      }
-      newParts[previousPartIndex] = mergeParts(
-        newParts[previousPartIndex],
-        part,
-      );
     }
     acc.push({
       ...previous,
@@ -1152,21 +905,106 @@ export function combineUIMessages(messages: UIMessage[]): UIMessage[] {
   return combined;
 }
 
-function getToolCallId(
-  part: UIMessage["parts"][number] & { toolCallId?: string },
-) {
-  return part.toolCallId;
+type ToolPart = ToolUIPart | DynamicToolUIPart;
+
+type ToolFragment = {
+  type: string;
+  toolName?: string;
+  toolCallId: string;
+  state: ToolPart["state"];
+  approval?: { id: string };
+};
+
+// How far a tool call has got. A part's state only moves forward, and a
+// result ends it.
+const stage = {
+  "input-streaming": 0,
+  "input-available": 1,
+  "approval-requested": 2,
+  "approval-responded": 3,
+  "output-denied": 4,
+  "output-available": 5,
+  "output-error": 5,
+} satisfies Record<ToolPart["state"], number>;
+
+function isToolPart(part: { type: string }): part is ToolPart {
+  return part.type === "dynamic-tool" || part.type.startsWith("tool-");
 }
 
-function mergeParts(
-  previousPart: UIMessage["parts"][number],
-  part: UIMessage["parts"][number],
-): UIMessage["parts"][number] {
-  const merged: Record<string, unknown> = { ...previousPart };
-  for (const [key, value] of Object.entries(part)) {
-    if (value !== undefined) {
+function toolNameOf(part: { type: string; toolName?: string }) {
+  return part.type === "dynamic-tool" ? part.toolName : part.type.slice(5);
+}
+
+/**
+ * The index of the part a fragment of a tool call joins: the part with its
+ * approval, or else the latest part for its call (same toolCallId, and same
+ * tool unless the fragment's tool name is empty) that has no result yet, or
+ * -1. A model may reuse a toolCallId in a later step, and a page may hold a
+ * request without its call, named by its toolCallId alone, or a decision
+ * without its request, named by its approval id alone. toUIMessages joins each request, decision and result to
+ * its call by this, and combineUIMessages joins the parts of pages and streams
+ * by it, so a thread shows the same whether it is converted whole or by page.
+ */
+function ownerIndex(
+  parts: readonly { type: string }[],
+  fragment: ToolFragment,
+): number {
+  const approvalId = fragment.approval?.id;
+  if (approvalId !== undefined && approvalId !== "") {
+    const i = parts.findIndex(
+      (part) => isToolPart(part) && part.approval?.id === approvalId,
+    );
+    if (i !== -1) return i;
+  }
+  if (fragment.toolCallId === "") return -1;
+  const toolName = toolNameOf(fragment);
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i];
+    if (
+      isToolPart(part) &&
+      part.toolCallId === fragment.toolCallId &&
+      (toolName === "" || toolNameOf(part) === toolName) &&
+      part.state !== "output-available" &&
+      part.state !== "output-error"
+    ) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function joinToolPart<P extends { type: string }>(
+  parts: P[],
+  fragment: P & ToolFragment,
+): void {
+  const i = ownerIndex(parts, fragment);
+  if (i === -1) {
+    parts.push(fragment);
+  } else {
+    parts[i] = mergeParts(parts[i], fragment);
+  }
+}
+
+// A part keeps its call's identity, its approval's id and a state further on
+// than the fragment's; the fragment's other fields overlay it.
+function mergeParts<P>(owner: P, fragment: ToolFragment): P {
+  const state = (owner as { state: ToolPart["state"] }).state;
+  const merged: Record<string, unknown> = { ...(owner as object) };
+  for (const [key, value] of Object.entries(fragment)) {
+    if (
+      value !== undefined &&
+      key !== "type" &&
+      key !== "toolName" &&
+      key !== "toolCallId" &&
+      (key !== "state" || stage[fragment.state] >= stage[state])
+    ) {
       merged[key] = value;
     }
   }
-  return merged as ToolUIPart | DynamicToolUIPart;
+  const approval = (owner as { approval?: { id: string } }).approval;
+  const update = (fragment as { approval?: object }).approval;
+  if (approval !== undefined && update !== undefined) {
+    merged.approval = { ...approval, ...update, id: approval.id };
+  }
+  return merged as P;
 }
