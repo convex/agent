@@ -59,9 +59,9 @@ export const research = agent.generateAction({
 });
 ```
 
-For args that need `ctx`, such as tools or a step limit that depend on the
-user, pass `prepareCall`. Its args override the others. It runs on each of the
-job's attempts:
+For args that need `ctx`, such as tools or a step limit that depend on the user,
+pass `prepareCall`. Its args override the others. It runs on each of the job's
+attempts:
 
 ```ts
 export const respond = agent.generateAction({
@@ -127,6 +127,8 @@ export const respond = agent.generateAction({ retryFailures: false });
 ```
 
 ## Retrying and stopping
+
+From a mutation:
 
 ```ts
 import { abortStream } from "@convex-dev/agent";
@@ -299,8 +301,8 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
   it died, or at the thread's next send with `generate`. Each job adds at least
   one scheduled mutation for these checks, and one more per minute it waits to
   start or runs.
-- A step's tool results are all in the action's memory before they are saved.
-  In Convex's default runtime an action has 64 MB: a step with 10 MB of results
+- A step's tool results are all in the action's memory before they are saved. In
+  Convex's default runtime an action has 64 MB: a step with 10 MB of results
   saves, and one with 17.5 MB runs out of memory. Its turn then runs again and
   fails the same way, and ends failed with that error.
 - Deleting a finished step in the middle of a failed turn shifts the turn's
@@ -329,15 +331,15 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
   document limit.
 - A step with several tool results saves each result as a tool message of its
   own, so the results together are not held to one document's 1 MiB.
-- While a step streams, its tool results keep at most 128 KiB inline across
-  its stream deltas, and the rest stream with their value in file storage.
+- While a step streams, its tool results keep at most 128 KiB inline across its
+  stream deltas, and the rest stream with their value in file storage.
 - A UI tool part for a text, JSON or error result kept in file storage has an
   empty `output`, or an empty `errorText` for a failed call whether its error is
   text or JSON, and the URL in `resultProviderMetadata.convexAgent.storedValue`,
   while it streams and after it is saved. A UI tool part for a `content` result
   keeps its parts in `output`, and each stored text part has an empty `text` and
   the URL in its own `providerOptions.convexAgent.storedValue`.
-- A mutation tool's record keeps its mutation's result in file storage when
-  the result is over 32 KiB. The record also holds its step's model output so
-  far, generated files included, in one document, which must fit Convex's
-  1 MiB document limit.
+- A mutation tool's record keeps its mutation's result in file storage when the
+  result is over 32 KiB. The record also holds its step's model output so far,
+  generated files included, in one document, which must fit Convex's 1 MiB
+  document limit.

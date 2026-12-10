@@ -47,7 +47,7 @@ allows dynamically choosing a model or other options for the Agent.
 
 ```ts
 import { Agent, stepCountIs } from "@convex-dev/agent";
-import { type LanguageModel } from "ai";
+import type { LanguageModelV4 } from "@ai-sdk/provider";
 import type { ActionCtx } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
 import { components } from "./_generated/api";
@@ -55,7 +55,7 @@ import { components } from "./_generated/api";
 function createAuthorAgent(
   ctx: ActionCtx,
   bookId: Id<"books">,
-  model: LanguageModel,
+  model: LanguageModelV4,
 ) {
   return new Agent(components.agent, {
     name: "Author",
@@ -243,10 +243,9 @@ deprecated, as the AI SDK deprecated `generateObject` and `streamObject`.
 
 ## Customizing the agent
 
-The agent by default only needs a `languageModel` to be configured. However, for
-vector search, you'll need an `embeddingModel`. A `name` is helpful to
-attribute each message to a specific agent. Other options are defaults that can
-be over-ridden at each LLM call-site.
+An agent needs a `name`, which is saved on each message it writes, and a
+`languageModel`. For vector search, you'll also need an `embeddingModel`. Other
+options are defaults that can be overridden at each LLM call site.
 
 ```ts
 import { tool, stepCountIs } from "ai";
@@ -271,21 +270,22 @@ const sharedDefaults = {
   },
   // Used for filtering, modifying, or enriching the context messages. See https://docs.convex.dev/agents/context
   contextHandler: async (ctx, args) => {
-    return [...customMessages, args.allMessages];
+    return [...customMessages, ...args.allMessages];
   },
   // Useful if you want to log or record every request and response.
-  rawResponseHandler: async (ctx, args) => {
+  rawRequestResponseHandler: async (ctx, args) => {
     const { request, response, agentName, threadId, userId } = args;
     // ... log, save request/response to your database, etc.
   },
   // An internal mutation run after each save of a thread's messages. See https://docs.convex.dev/agents/messages
   onSaveMessages: internal.myModule.onSaveMessages,
-  // Used for limiting the number of retries when a tool call fails. Default: 3.
+  // Retries of a failed model call (the AI SDK's maxRetries). Default: 2.
   callSettings: { maxRetries: 3, temperature: 1.0 },
 } satisfies Config;
 
 
 const supportAgent = new Agent(components.agent, {
+  name: "Support Agent",
   // The default system prompt if not over-ridden.
   instructions: "You are a helpful assistant.",
   tools: {

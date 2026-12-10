@@ -132,7 +132,7 @@ const count = await estimateTokens(ctx, args.threadId, args.question);
 // Check token usage, but don't consume the tokens yet.
 await rateLimiter.check(ctx, "tokenUsage", {
   key: userId,
-  count: estimateTokens(args.question),
+  count,
   throws: true,
 });
 // Also check global limit.
@@ -170,7 +170,7 @@ When using the Agent component, we can do this in the "usageHandler", which is
 called after the AI generates a response.
 
 ```ts
-import { Agent, type Config } from "@convex-dev/rate-limiter";
+import { Agent, type Config } from "@convex-dev/agent";
 
 const sharedConfig = {
   usageHandler: async (ctx, { usage, userId }) => {
@@ -193,7 +193,7 @@ const sharedConfig = {
 
 // use it in your agent definitions
 const agent = new Agent(components.agent, {
-  name,
+  name: "My Agent",
   languageModel,
   ...sharedConfig,
 });
@@ -323,6 +323,7 @@ export async function estimateTokens(
   // Assume a longer non-zero reply
   const estimatedOutputTokens = promptTokens * 3 + 1;
   const latestMessages = await fetchContextMessages(ctx, components.agent, {
+    userId: undefined,
     threadId,
     searchText: question,
     contextOptions: { recentMessages: 2 },

@@ -2,10 +2,10 @@
 "@convex-dev/agent": patch
 ---
 
-A durable job that dies without throwing, as one out of memory does, is noticed
-within a minute: a scheduled check reads the job's state 10, 30 and 60 seconds
-after it was due to start, then each minute while it waits to start or runs.
-Before, its turn stayed live until the reply's stream timed out 10 minutes
-later, or until the thread's next send. A job the scheduler starts late is still
-checked once it runs, and a job that returns without recording its return ends
-its turn as `retryGeneration` would.
+A durable job that dies without recording its return, such as one that runs out
+of memory, is noticed within about a minute by a scheduled check of the job, at
+the thread's next send with `generate`, or when its reply's stream times out.
+Its turn then runs again by itself while it has automatic retries left, unless
+the job set `retryFailures: false` or the crash came after an `execute` tool in
+the unfinished step started; those wait for `retryGeneration`. A job that
+returns with its step still open ends the turn failed.
