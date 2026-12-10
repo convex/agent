@@ -61,6 +61,8 @@ import {
   removeStream,
   scheduleStreamCleanup,
   settleStream,
+  deleteBudget,
+  readWithin,
 } from "./streams.js";
 import { partial } from "convex-helpers/validators";
 import { cancelQueued, heldFrom, turnOfRow, turnsAt } from "./stamps.js";
@@ -499,13 +501,14 @@ export const deleteByOrder = mutation({
     lastOrder?: number;
     lastStepOrder?: number;
   }> => {
-    const messages = await orderedMessagesStream(ctx, {
-      threadId: args.threadId,
-      sortOrder: "asc",
-      startOrder: args.startOrder,
-      startOrderBound: "gte",
-    })
-      .narrow({
+    const { page: messages, isDone } = await readWithin(
+      deleteBudget(64),
+      orderedMessagesStream(ctx, {
+        threadId: args.threadId,
+        sortOrder: "asc",
+        startOrder: args.startOrder,
+        startOrderBound: "gte",
+      }).narrow({
         lowerBound: args.startStepOrder
           ? [args.startOrder, args.startStepOrder]
           : [args.startOrder],
@@ -514,8 +517,8 @@ export const deleteByOrder = mutation({
           ? [args.endOrder, args.endStepOrder]
           : [args.endOrder],
         upperBoundInclusive: false,
-      })
-      .take(64);
+      }),
+    );
     await Promise.all(messages.map((m) => deleteMessage(ctx, m)));
     const { failed, prompted } = await stopGenerationsAtDeleted(ctx, messages);
     await generations.endTurnsDeleted(
@@ -529,7 +532,7 @@ export const deleteByOrder = mutation({
       ...failed,
     ]);
     return {
-      isDone: messages.length < 64,
+      isDone,
       lastOrder: messages.at(-1)?.order,
       lastStepOrder: messages.at(-1)?.stepOrder,
     };

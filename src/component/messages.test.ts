@@ -938,6 +938,53 @@ describe("agent", () => {
     expect(result.lastStepOrder).toBe(1);
   });
 
+  test("deleteByOrder pages through an order whose rows are larger than one transaction reads", async () => {
+    const t = convexTest({ schema, modules, transactionLimits: true });
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const [prompt] = (
+      await t.mutation(api.messages.addMessages, {
+        threadId,
+        messages: [{ message: { role: "user", content: "Go." } }],
+      })
+    ).messages;
+    for (let i = 0; i < 20; i++) {
+      await t.mutation(api.messages.addMessages, {
+        threadId,
+        promptMessageId: prompt._id as Id<"messages">,
+        messages: [
+          {
+            message: {
+              role: "tool",
+              content: [
+                {
+                  type: "tool-result",
+                  toolCallId: `c${i}`,
+                  toolName: "big",
+                  output: { type: "text", value: "x".repeat(500_000) },
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }
+    let calls = 0;
+    for (let done = false; !done; calls++) {
+      ({ isDone: done } = await t.mutation(api.messages.deleteByOrder, {
+        threadId,
+        startOrder: 0,
+        endOrder: 1,
+      }));
+    }
+    expect(calls).toBeGreaterThan(1);
+    const left = await t.query(api.messages.listMessagesByThreadId, {
+      threadId,
+      order: "asc",
+    });
+    expect(left.page).toEqual([]);
+  });
+
   test("deleteByOrder handles empty result set", async () => {
     const t = convexTest(schema, modules);
     const thread = await t.mutation(api.threads.createThread, {
