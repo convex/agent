@@ -522,11 +522,14 @@ type Lifecycle<Held> =
   | {
       kind: "running";
       held?: Held;
-      /** The last save, the caller's too: the end waits for it. */
-      saving: Promise<unknown>;
+      /**
+       * The saves in flight, the caller's too: the end waits for them, and
+       * fails with the first that failed the generation.
+       */
+      saving: Promise<Failure | undefined>;
     }
   /** A step save failed: the generation fails where the AI SDK ends it. */
-  | { kind: "failing"; failure: Failure; saving: Promise<unknown> }
+  | { kind: "failing"; failure: Failure; saving: Promise<Failure | undefined> }
   | { kind: "ending"; done: Promise<void> }
   /** The end saved the reply. `lastSaved` holds the rows of its last save. */
   | { kind: "answered"; done: Promise<void>; lastSaved: MessageDoc[] }
@@ -534,9 +537,9 @@ type Lifecycle<Held> =
 
 type LifecycleEvent<Held> =
   | { type: "stepEnded"; held: Held }
-  | { type: "savingHeld"; saving: Promise<unknown> }
-  /** The caller's save started. */
-  | { type: "saving"; saving: Promise<unknown> }
+  /** A save started: its outcome, a failure if it failed the generation. */
+  | { type: "savingHeld"; saving: Promise<Failure | undefined> }
+  | { type: "saving"; saving: Promise<Failure | undefined> }
   | { type: "saveFailed"; failure: Failure }
   | { type: "ending"; done: Promise<void> }
   | { type: "answered"; lastSaved: MessageDoc[] }
@@ -551,11 +554,15 @@ function next<Held>(
       // A step that ends after the generation did is only reported.
       return gen.kind === "running" ? { ...gen, held: event.held } : gen;
     case "savingHeld":
-      return gen.kind === "running"
-        ? { kind: "running", saving: event.saving }
-        : gen;
-    case "saving":
-      return gen.kind === "running" ? { ...gen, saving: event.saving } : gen;
+    case "saving": {
+      if (gen.kind !== "running") return gen;
+      const saving = Promise.all([gen.saving, event.saving]).then(
+        ([before, now]) => before ?? now,
+      );
+      return event.type === "savingHeld"
+        ? { kind: "running", saving }
+        : { ...gen, saving };
+    }
     case "saveFailed":
       // The first failure is the one the end throws.
       return gen.kind === "running"
@@ -875,7 +882,10 @@ export async function startTurnGeneration<
     error?: string;
     content: LanguageModelV4Content[];
   };
-  let gen: Lifecycle<Held> = { kind: "running", saving: Promise.resolve() };
+  let gen: Lifecycle<Held> = {
+    kind: "running",
+    saving: Promise.resolve(undefined),
+  };
   const move = (event: LifecycleEvent<Held>) => {
     gen = next(gen, event);
   };
@@ -929,20 +939,18 @@ export async function startTurnGeneration<
     if (gen.kind !== "running" && gen.kind !== "failing") return gen.done;
     const from = gen;
     const done = (async () => {
-      await from.saving.catch(() => {});
-      // A failed save of the generation's own is what its end throws.
-      let own: Failure | undefined;
+      // A save that failed the generation is what its end throws.
+      const saved = await from.saving;
+      let own = from.kind === "failing" ? from.failure : saved;
+      const held = from.kind === "running" ? from.held : undefined;
       let ended: Failure;
-      let held: Held | undefined;
-      if (from.kind === "failing") {
-        own = from.failure;
-        ended = failed ?? from.failure;
+      if (own !== undefined) {
+        ended = failed ?? own;
       } else if (failed !== undefined) {
         ended = failed;
-        held = from.held;
       } else {
         try {
-          await saveHeld(from.held, false, finishStreamId);
+          await saveHeld(held, false, finishStreamId);
           move({ type: "answered", lastSaved });
           return;
         } catch (error) {
@@ -1493,14 +1501,18 @@ export async function startTurnGeneration<
         return;
       }
       if (gen.kind !== "running") return refuse(gen);
-      const saving = saveHeld(gen.held, true);
+      const saving = saveHeld(gen.held, true).then(
+        () => undefined,
+        (error: unknown) => ({ error, cause: error }),
+      );
       move({ type: "savingHeld", saving });
       // A failed save rejects prepareStep, which fails the call through the
       // AI SDK.
-      await saving.catch((error: unknown) => {
-        move({ type: "saveFailed", failure: { error, cause: error } });
-        throw error;
-      });
+      const failure = await saving;
+      if (failure !== undefined) {
+        move({ type: "saveFailed", failure });
+        throw failure.error;
+      }
     },
     // Where the AI SDK finished: throws if a save failed.
     end: ({ finishStreamId } = {}) => settle(undefined, finishStreamId),
@@ -1525,7 +1537,7 @@ export async function startTurnGeneration<
       let persisting = false;
       const content =
         "step" in toSave ? contentOf(toSave.step) : generation.content;
-      const saving = (async () => {
+      const saved = (async () => {
         if (claims && "step" in toSave) await claims.answerRan();
         persisting = true;
         return persist(toSave, createPendingMessage, {
@@ -1533,25 +1545,26 @@ export async function startTurnGeneration<
           content,
         });
       })();
+      // Stopped elsewhere, or its prompt deleted, the generation fails, as
+      // it does when a turn's step or the approved calls' results don't save.
+      const saving = saved.then(
+        (stoppedBy) => {
+          if (stoppedBy === undefined) return undefined;
+          const error = new Error(stoppedBy);
+          return { error, cause: error };
+        },
+        (error: unknown) =>
+          "step" in toSave && (turn !== undefined || !persisting)
+            ? { error, cause: error }
+            : undefined,
+      );
       move({ type: "saving", saving });
-      let stoppedBy: string | undefined;
-      try {
-        stoppedBy = await saving;
-      } catch (error) {
-        if ("step" in toSave && (turn !== undefined || !persisting)) {
-          await settle({ error, cause: error }).catch(() => {});
-        }
-        throw error;
-      }
-      // Stopped elsewhere, or its prompt deleted: the generation fails, and
-      // the output is only reported.
-      if (stoppedBy !== undefined) {
-        const error = new Error(stoppedBy);
-        await settle({ error, cause: error }).catch(() => {});
-        await report(toSave);
-        throw error;
-      }
+      const failure = await saving;
+      if (failure !== undefined) await settle().catch(() => {});
+      // A stopped output is still reported.
+      const stoppedBy = await saved;
       await report(toSave);
+      if (stoppedBy !== undefined) throw failure!.error;
     },
     replayed: (stepNumber) => !!steps[stepNumber]?.replayed,
     savedApproval,
