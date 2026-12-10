@@ -8,8 +8,10 @@ import {
   MAX_RECORD_INLINE_BYTES,
 } from "../streaming/valueSize.js";
 import type { FunctionHandle } from "convex/server";
+import { internal } from "./_generated/api.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
+  internalMutation,
   mutation,
   type MutationCtx,
   type QueryCtx,
@@ -78,6 +80,13 @@ const CRASHED = "Crashed";
 const MAX_RETRIES = 4;
 // The delay before each automatic run again: one run per delay.
 const RETRY_DELAYS_MS = [2_000, 10_000];
+// When `watchJob` checks a job after it was due to start: at 10, 30 and 60
+// seconds, then each minute while the job is waiting or running. An action
+// in the Convex runtime may run 30 minutes, so the checks stop after an hour
+// of checks that found it running.
+const WATCH_DELAYS_MS = [10_000, 20_000, 30_000];
+const WATCH_EVERY_MS = 60_000;
+const MAX_WATCH_CHECKS = 60;
 
 type Args = ObjectType<typeof addMessagesArgs>;
 type Turn = Doc<"turns">;
@@ -215,7 +224,7 @@ export async function requestStepOf(
     : undefined;
 }
 
-function schedule(
+async function schedule(
   ctx: MutationCtx,
   turn: Pick<Turn, "threadId" | "action" | "promptMessageId" | "userId"> & {
     anchorMessageId?: Id<"messages">;
@@ -225,7 +234,7 @@ function schedule(
   delayMs = 0,
 ): Promise<Id<"_scheduled_functions">> {
   // The app's generateAction: it records its own return (returned).
-  return ctx.scheduler.runAfter(
+  const job = await ctx.scheduler.runAfter(
     delayMs,
     turn.action as FunctionHandle<"action">,
     {
@@ -235,6 +244,15 @@ function schedule(
       userId: turn.userId,
     },
   );
+  // A job that dies without throwing, as one out of memory does, never calls
+  // `returned`. `watchJob` reads the job's state, so its turn doesn't wait for
+  // the reply's stream to time out.
+  await ctx.scheduler.runAfter(
+    delayMs + WATCH_DELAYS_MS[0],
+    internal.generations.watchJob,
+    { turnId, job, check: 0 },
+  );
+  return job;
 }
 
 /**
@@ -384,13 +402,15 @@ async function jobOver(
  * Where a live turn's current attempt is, as its scheduled job tells:
  * - delayed: an automatic run waiting out its delay. It hasn't started, and
  *   it was counted when it was scheduled.
- * - running: due now, or started.
+ * - queued: due, and waiting for the scheduler to start it.
+ * - running: started.
  * - returned: it succeeded without recording its return.
  * - crashed: it failed without recording its return.
  * - lost: its job's row expired, or it was cancelled.
  */
 type Attempt =
   | { phase: "delayed"; jobId: Id<"_scheduled_functions"> }
+  | { phase: "queued" }
   | { phase: "running" }
   | { phase: "returned" }
   | { phase: "crashed"; error: string }
@@ -405,7 +425,7 @@ async function attemptOf(ctx: QueryCtx, turn: Turn): Promise<Attempt> {
     case "pending":
       return job.scheduledTime > Date.now()
         ? { phase: "delayed", jobId: job._id }
-        : { phase: "running" };
+        : { phase: "queued" };
     case "inProgress":
       return { phase: "running" };
     case "success":
@@ -436,6 +456,53 @@ export async function crashed(ctx: MutationCtx, turn: Turn) {
   await jobOver(ctx, turn, kind, attempt.error, false);
   return true;
 }
+
+/**
+ * Checks a turn's job while the turn is live and the job is the turn's
+ * current one, and ends its attempt as `retry` would once it has stopped
+ * without recording its return. A job not yet started is checked again each
+ * WATCH_EVERY_MS; a running one after the next of WATCH_DELAYS_MS, then each
+ * WATCH_EVERY_MS, for MAX_WATCH_CHECKS checks.
+ */
+export const watchJob = internalMutation({
+  args: {
+    turnId: v.id("turns"),
+    job: v.id("_scheduled_functions"),
+    check: v.number(),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const turn = await ctx.db.get("turns", args.turnId);
+    if (turn?.status !== "live" || turn.job.id !== args.job) return null;
+    const attempt = await attemptOf(ctx, turn);
+    switch (attempt.phase) {
+      case "delayed":
+      case "queued":
+        await ctx.scheduler.runAfter(
+          WATCH_EVERY_MS,
+          internal.generations.watchJob,
+          args,
+        );
+        return null;
+      case "running":
+        if (args.check >= MAX_WATCH_CHECKS) return null;
+        await ctx.scheduler.runAfter(
+          WATCH_DELAYS_MS[args.check + 1] ?? WATCH_EVERY_MS,
+          internal.generations.watchJob,
+          { ...args, check: args.check + 1 },
+        );
+        return null;
+      case "crashed":
+        await crashed(ctx, turn);
+        return null;
+      case "returned":
+        await endReturned(ctx, turn);
+        return null;
+      case "lost":
+        return null;
+    }
+  },
+});
 
 /**
  * Leaves a crash of the turn's job to retryGeneration: the job calls this as
@@ -1066,7 +1133,9 @@ export async function retry(
     // that returned recorded so before its row could expire. One that
     // succeeded without recording (not a generateAction) returned.
     const attempt = await attemptOf(ctx, turn);
-    if (attempt.phase === "running") return true;
+    if (attempt.phase === "queued" || attempt.phase === "running") {
+      return true;
+    }
     if (attempt.phase === "delayed") {
       // The same attempt, at once: it was counted when it was scheduled.
       await ctx.scheduler.cancel(attempt.jobId);

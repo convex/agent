@@ -387,7 +387,7 @@ test("a job that died after its last save, before recording its return, ends its
   const restore = crashing();
   await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
   restore();
-  await s.drain();
+  // Not drained: `watchJob` would notice the dead job before the send does.
   const before = endings();
   steps.push(answer("Next."), answer("Hello."));
   const next = await s.send("Next?");
@@ -409,7 +409,7 @@ test("a job that died after a transient failure, before recording its return, ru
   const restore = crashing();
   await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
   restore();
-  await s.drain();
+  // Not drained: `watchJob` would notice the dead job before the send does.
   const before = endings();
   steps.push(answer("Next."), answer("Hello."));
   const next = await s.send("Next?");
@@ -427,14 +427,63 @@ test("a job that died after a transient failure, before recording its return, ru
   });
 });
 
+test("a job that died after a transient failure, before recording its return, runs again by itself when its job is checked", async () => {
+  const s = await sent();
+  steps.push(new Error("socket hang up"));
+  const restore = crashing();
+  await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
+  restore();
+  const before = endings();
+  steps.push(answer("Hello."));
+  // No send follows: `watchJob` reads the job's failed state 10 seconds
+  // after it was due, and the turn runs again.
+  await s.drain();
+  expect({ before, after: endings().map((e) => e.outcome) }).toEqual({
+    before: [],
+    after: ["answered"],
+  });
+});
+
+test("a job still queued an hour after it was due is checked once it runs, and its crash runs again", async () => {
+  const held: (() => void)[] = [];
+  // The scheduler is backed up: what the send queues to start at once, its
+  // job included, stays pending past its due time.
+  const later = globalThis.setTimeout;
+  const backedUp = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    start: () => void,
+    ms: number,
+  ) => {
+    if (ms > 0) return later(start, ms);
+    held.push(start);
+    return 0;
+  }) as typeof setTimeout);
+  const s = await sent();
+  backedUp.mockRestore();
+  for (let i = 0; i < 75; i++) await vi.advanceTimersByTimeAsync(60_000);
+  steps.push(new Error("socket hang up"), answer("Hello."));
+  const restore = crashing();
+  held.forEach((start) => start());
+  await s.t.finishInProgressScheduledFunctions();
+  restore();
+  for (let i = 0; i < 12; i++) await vi.advanceTimersByTimeAsync(10_000);
+  expect(endings().map((e) => e.outcome)).toEqual(["answered"]);
+});
+
+test("a job that returned without recording its return ends its turn when its job is checked", async () => {
+  await sent(heard, "noop");
+  for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(10_000);
+  expect(endings().map((e) => e.outcome)).toEqual(["failed"]);
+});
+
 test("a continuation's job that crashed before its begin runs again at the thread's next send", async () => {
   const s = await sent();
   steps.push(refund);
   await s.drain();
   const restore = crashing({ generations: ["begin"] });
   await s.decide(true);
-  await s.drain();
+  await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
   restore();
+  // Not drained: `watchJob` would notice the dead job before the send does.
   const before = endings();
   steps.push(answer("Next."), answer("Refunded."));
   const next = await s.send("Next?");
@@ -454,16 +503,19 @@ test("a continuation's job that crashed before its begin runs again at the threa
 
 test("a retry that finds the job succeeded reports to the retrying Agent's hook", async () => {
   const s = await sent(heard, "noop");
-  await s.drain();
+  // Not drained: `watchJob` would end the turn before the retry does.
+  await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
   const retried = await s.t.mutation((ctx) =>
     other.retryGeneration(ctx, { threadId: s.threadId }),
   );
   await s.drain();
+  // The run the retry started returns without recording too, and its check
+  // ends it.
   expect({
     retried,
-    turns: endings(),
+    turns: endings().map((e) => e.outcome),
     retrier: endings(otherReports).map((e) => e.outcome),
-  }).toEqual({ retried: true, turns: [], retrier: ["failed"] });
+  }).toEqual({ retried: true, turns: ["failed"], retrier: ["failed"] });
 });
 
 test("deleting a failed reply during its automatic retry delay ends the turn deleted, and nothing runs again", async () => {
