@@ -624,6 +624,24 @@ test("retryGeneration during the delay runs the job at once, and only once", asy
   });
 });
 
+test("retryGeneration during the delay doesn't use up the next automatic run", async () => {
+  const s = await sent();
+  steps.push(new Error("down 1"), new Error("down 2"), answer("Hello."));
+  await s.now();
+  const retried = await s.retry();
+  await s.now();
+  const waiting = { modelCalls, replies: await s.replies() };
+  await s.after(10_000);
+  expect({ retried, waiting, modelCalls, replies: await s.replies() }).toEqual(
+    {
+      retried: true,
+      waiting: { modelCalls: 2, replies: [["failed", undefined]] },
+      modelCalls: 3,
+      replies: [["success", "Hello."]],
+    },
+  );
+});
+
 test("a stop during the delay keeps the text and the job never runs again", async () => {
   const s = await sent();
   steps.push(
