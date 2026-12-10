@@ -1249,6 +1249,7 @@ describe("search.ts", () => {
         });
         expect(result).toEqual({
           messages: [],
+          messageIds: [],
           order: undefined,
           stepOrder: undefined,
         });
@@ -1287,12 +1288,14 @@ describe("search.ts", () => {
 
       expect(await fetch(mine._id)).toEqual({
         messages: [{ role: "user", content: "What was the code word?" }],
+        messageIds: [mine._id],
         order: mine.order,
         stepOrder: 0,
       });
       for (const prompt of [theirs, deleted]) {
         expect(await fetch(prompt._id)).toEqual({
           messages: [],
+          messageIds: [],
           order: undefined,
           stepOrder: undefined,
         });

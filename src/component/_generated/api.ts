@@ -9,6 +9,7 @@
  */
 
 import type * as apiKeys from "../apiKeys.js";
+import type * as decisions from "../decisions.js";
 import type * as files from "../files.js";
 import type * as generations from "../generations.js";
 import type * as messages from "../messages.js";
@@ -29,6 +30,7 @@ import { anyApi, componentsGeneric } from "convex/server";
 
 const fullApi: ApiFromModules<{
   apiKeys: typeof apiKeys;
+  decisions: typeof decisions;
   files: typeof files;
   generations: typeof generations;
   messages: typeof messages;
