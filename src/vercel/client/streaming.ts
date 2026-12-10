@@ -283,6 +283,7 @@ type StreamEvent =
   | { type: "stopAccepting" }
   | { type: "finish" }
   | { type: "finished" }
+  | { type: "finishFailed" }
   | { type: "fail"; reason: string }
   | { type: "writeFailed"; reason: string; elsewhere: boolean }
   | { type: "drained" };
@@ -459,6 +460,10 @@ export class DeltaStreamer<T> {
         break;
       case "finished":
         if (s.kind === "finishing") next = { kind: "finished", row: s.row };
+        break;
+      case "finishFailed":
+        // The row may still be streaming, so a later finish or fail retries.
+        if (s.kind === "finishing") next = { kind: "handedOver", row: s.row };
         break;
       case "fail":
         if (
@@ -919,7 +924,12 @@ export class DeltaStreamer<T> {
       await this.#waitForFailure();
       return;
     }
-    await this.ctx.runMutation(this.component.streams.finish, { streamId });
+    try {
+      await this.ctx.runMutation(this.component.streams.finish, { streamId });
+    } catch (error) {
+      this.#step({ type: "finishFailed" });
+      throw error;
+    }
     this.#step({ type: "finished" });
   }
 

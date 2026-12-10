@@ -796,6 +796,32 @@ describe("DeltaStreamer", () => {
     });
   });
 
+  test("finish() retries after the finish mutation fails", async () => {
+    const finishFailure = new Error("network error");
+    const runMutation = vi
+      .fn()
+      .mockResolvedValueOnce("stream-1")
+      .mockResolvedValueOnce(true)
+      .mockRejectedValueOnce(finishFailure)
+      .mockResolvedValueOnce(null);
+    const streamer = new DeltaStreamer<string>(
+      components.agent,
+      { runMutation } as unknown as MutationCtx,
+      defaultTestOptions,
+      { ...testMetadata, format: undefined, threadId },
+    );
+    await streamer.addParts(["A"]);
+    await expect(streamer.finish()).rejects.toBe(finishFailure);
+    await streamer.addParts(["late"]);
+    await expect(streamer.finish()).resolves.toBeUndefined();
+    expect(runMutation.mock.calls.map(([ref]) => ref)).toEqual([
+      components.agent.streams.create,
+      components.agent.streams.addDelta,
+      components.agent.streams.finish,
+      components.agent.streams.finish,
+    ]);
+  });
+
   test("finish() twice finishes the stream once", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
