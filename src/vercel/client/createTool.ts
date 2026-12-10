@@ -659,7 +659,7 @@ type CallReplay =
   | { kind: "awaitingApproval" }
   /**
    * A replayed step's call its saved rows left waiting for the client's
-   * output, without asking approval: it never ran.
+   * output, without asking approval or approved by a policy: it never ran.
    */
   | { kind: "awaitingOutput" }
   /** The open step's call whose mutation committed: what it returned. */

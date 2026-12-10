@@ -39,7 +39,7 @@ import type { Message, MessageDoc } from "../../validators.js";
 import {
   getModelName,
   getProviderName,
-  waitsOnApp,
+  stepWaits,
   type ModelOrMetadata,
 } from "../../shared.js";
 import {
@@ -1457,10 +1457,7 @@ export async function startTurnGeneration<
       // rejects, but the calls stay for an approval or a client's output.
       if (gen.kind === "answered" && NoObjectGeneratedError.isInstance(cause)) {
         const { lastSaved } = gen;
-        const savedStep = lastSaved.flatMap((row) =>
-          row.message === undefined ? [] : [row.message],
-        );
-        if (!waitsOnApp(savedStep)) {
+        if (stepWaits(lastSaved).kind === "answered") {
           for (const message of lastSaved) {
             await ctx.runMutation(component.messages.updateMessage, {
               messageId: message._id,

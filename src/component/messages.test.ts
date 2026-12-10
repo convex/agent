@@ -626,21 +626,48 @@ describe("agent", () => {
     const { messages } = await t.mutation(api.messages.addMessages, {
       threadId: thread._id as Id<"threads">,
       messages: [
-        { message: { role: "assistant", content: "hello" }, status: "pending" },
+        { message: { role: "assistant", content: "hello" }, status: "failed" },
       ],
     });
     const messageId = messages[0]._id as Id<"messages">;
 
-    // Initial status should be pending
-    expect(messages[0].status).toBe("pending");
-
-    // Update to success
     const updatedMessage = await t.mutation(api.messages.updateMessage, {
       messageId,
       patch: { status: "success" },
     });
 
     expect(updatedMessage.status).toBe("success");
+  });
+
+  test("updateMessage leaves a pending row's status to its writer", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {});
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId: thread._id as Id<"threads">,
+      messages: [
+        { message: { role: "user", content: "Go." } },
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+    });
+    const [prompt, reply] = messages.map((m) => m._id as Id<"messages">);
+    await expect(
+      t.mutation(api.messages.updateMessage, {
+        messageId: reply!,
+        patch: { status: "success" },
+      }),
+    ).rejects.toThrow("is pending");
+    const edited = await t.mutation(api.messages.updateMessage, {
+      messageId: reply!,
+      patch: { message: { role: "assistant", content: "Edited." } },
+    });
+    expect(edited).toMatchObject({ status: "pending", text: "Edited." });
+    await expect(
+      t.mutation(api.messages.updateMessage, {
+        messageId: prompt!,
+        // @ts-expect-error Nothing but a save or a turn's begin makes a row pending.
+        patch: { status: "pending" },
+      }),
+    ).rejects.toThrow();
   });
 
   test("updateMessage updates error field", async () => {
@@ -650,9 +677,7 @@ describe("agent", () => {
     });
     const { messages } = await t.mutation(api.messages.addMessages, {
       threadId: thread._id as Id<"threads">,
-      messages: [
-        { message: { role: "assistant", content: "hello" }, status: "pending" },
-      ],
+      messages: [{ message: { role: "assistant", content: "hello" } }],
     });
     const messageId = messages[0]._id as Id<"messages">;
 
@@ -911,6 +936,53 @@ describe("agent", () => {
     expect(result.isDone).toBe(true);
     expect(result.lastOrder).toBe(0);
     expect(result.lastStepOrder).toBe(1);
+  });
+
+  test("deleteByOrder pages through an order whose rows are larger than one transaction reads", async () => {
+    const t = convexTest({ schema, modules, transactionLimits: true });
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const [prompt] = (
+      await t.mutation(api.messages.addMessages, {
+        threadId,
+        messages: [{ message: { role: "user", content: "Go." } }],
+      })
+    ).messages;
+    for (let i = 0; i < 20; i++) {
+      await t.mutation(api.messages.addMessages, {
+        threadId,
+        promptMessageId: prompt._id as Id<"messages">,
+        messages: [
+          {
+            message: {
+              role: "tool",
+              content: [
+                {
+                  type: "tool-result",
+                  toolCallId: `c${i}`,
+                  toolName: "big",
+                  output: { type: "text", value: "x".repeat(500_000) },
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }
+    let calls = 0;
+    for (let done = false; !done; calls++) {
+      ({ isDone: done } = await t.mutation(api.messages.deleteByOrder, {
+        threadId,
+        startOrder: 0,
+        endOrder: 1,
+      }));
+    }
+    expect(calls).toBeGreaterThan(1);
+    const left = await t.query(api.messages.listMessagesByThreadId, {
+      threadId,
+      order: "asc",
+    });
+    expect(left.page).toEqual([]);
   });
 
   test("deleteByOrder handles empty result set", async () => {
@@ -2848,6 +2920,37 @@ describe("cloneThread", () => {
     });
     expect(result).toBe(copied);
     expect(await targetRows()).toHaveLength(copied);
+  });
+
+  test("cloning again, or at an offset, copies each source row to its own place once", async () => {
+    const { t, sourceThreadId, targetThreadId, targetRows } = await seed();
+    const place = async () =>
+      (await targetRows())
+        .map((m) => `${m.order}.${m.stepOrder} ${m.text}`)
+        .sort();
+    const clone = (options: { limit?: number; insertAtOrder?: number }) =>
+      t.action(api.messages.cloneThread, {
+        sourceThreadId,
+        targetThreadId,
+        batchSize: 3,
+        ...options,
+      });
+    expect(await clone({ limit: 1 })).toBe(1);
+    expect(await clone({})).toBe(4);
+    expect(await clone({})).toBe(0);
+    const copy = [
+      "0.0 one",
+      "0.1 one answer",
+      "1.0 two",
+      "1.1 two answer",
+      "2.0 three",
+    ];
+    expect(await place()).toEqual(copy);
+    expect(await clone({ insertAtOrder: 3 })).toBe(5);
+    expect(await place()).toEqual([
+      ...copy,
+      ...copy.map((row) => `${Number(row[0]) + 3}${row.slice(1)}`),
+    ]);
   });
 
   test("a cloned message never references a row outside its thread", async () => {

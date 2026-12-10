@@ -10,13 +10,12 @@ import { ConvexError, type Infer, type ObjectType } from "convex/values";
 import {
   DEFAULT_MESSAGE_RANGE,
   DEFAULT_RECENT_MESSAGES,
-  callsAnswered,
-  callsAsked,
   extractText,
-  finishesAnswer,
   isTool,
   sorted,
+  stepWaits,
   withDerivedReasoning,
+  type StepWaits,
 } from "../shared.js";
 import {
   vMessageDoc,
@@ -61,6 +60,8 @@ import {
   removeStream,
   scheduleStreamCleanup,
   settleStream,
+  deleteBudget,
+  readWithin,
 } from "./streams.js";
 import { partial } from "convex-helpers/validators";
 import { cancelQueued, heldFrom, turnOfRow, turnsAt } from "./stamps.js";
@@ -181,7 +182,9 @@ export async function replaceAnswer(
   }).collect();
   const plain = answering(prompt, rows, (row) => !row.turnId && replaces(row));
   const last = plain.filter((row) => row.status === "success").at(-1);
-  const plainGoes = last !== undefined && finishesAnswer(last.message);
+  const plainGoes =
+    last?.message?.role === "assistant" &&
+    stepWaits([last]).kind === "answered";
   const deleted = [
     ...(turn ? answering(prompt, rows, (row) => row.turnId === turn) : []),
     ...(plainGoes
@@ -499,13 +502,14 @@ export const deleteByOrder = mutation({
     lastOrder?: number;
     lastStepOrder?: number;
   }> => {
-    const messages = await orderedMessagesStream(ctx, {
-      threadId: args.threadId,
-      sortOrder: "asc",
-      startOrder: args.startOrder,
-      startOrderBound: "gte",
-    })
-      .narrow({
+    const { page: messages, isDone } = await readWithin(
+      deleteBudget(64),
+      orderedMessagesStream(ctx, {
+        threadId: args.threadId,
+        sortOrder: "asc",
+        startOrder: args.startOrder,
+        startOrderBound: "gte",
+      }).narrow({
         lowerBound: args.startStepOrder
           ? [args.startOrder, args.startStepOrder]
           : [args.startOrder],
@@ -514,8 +518,8 @@ export const deleteByOrder = mutation({
           ? [args.endOrder, args.endStepOrder]
           : [args.endOrder],
         upperBoundInclusive: false,
-      })
-      .take(64);
+      }),
+    );
     await Promise.all(messages.map((m) => deleteMessage(ctx, m)));
     const { failed, prompted } = await stopGenerationsAtDeleted(ctx, messages);
     await generations.endTurnsDeleted(
@@ -529,7 +533,7 @@ export const deleteByOrder = mutation({
       ...failed,
     ]);
     return {
-      isDone: messages.length < 64,
+      isDone,
       lastOrder: messages.at(-1)?.order,
       lastStepOrder: messages.at(-1)?.stepOrder,
     };
@@ -598,17 +602,21 @@ async function finishedReply(
   ) {
     return null;
   }
-  if (finishesAnswer(reply.message)) return reply;
+  const waits = stepWaits([reply]);
+  if (waits.kind === "answered") return reply;
   // A reply waiting on the app continues once a decision or output answers it.
   // A tool result the app saved with saveMessage has another parent, or none.
   // Another reply's or turn's call may reuse a call's id: its result answers
   // only its own call.
-  const asked = callsAsked([reply.message]);
+  const waiting = (w: StepWaits) =>
+    w.kind === "answered"
+      ? 0
+      : w.outputs.size + (w.kind === "awaitsApproval" ? w.approvals.size : 0);
   for await (const row of after(true, reply.stepOrder)) {
     const continuesReply = row.parentMessageId === reply._id;
-    const answered = callsAnswered([reply.message, row.message]);
     const answersACall =
-      writerOf(row) === "app" && [...asked].some((id) => answered.has(id));
+      writerOf(row) === "app" &&
+      waiting(stepWaits([reply, row])) < waiting(waits);
     if (continuesReply || answersACall) return null;
   }
   return reply;
@@ -1043,8 +1051,7 @@ export async function addMessagesHandler(
       continue;
     }
     // A pending message is the next step's, which no stand-in is this save's.
-    const standIn =
-      message.status === "pending" ? undefined : standIns.shift();
+    const standIn = message.status === "pending" ? undefined : standIns.shift();
     if (standIn !== undefined) {
       await changeRefcount(ctx, standIn.fileIds ?? [], message.fileIds ?? []);
       await writeMessage(
@@ -1738,15 +1745,20 @@ async function endReply(
   }
 }
 
+/**
+ * Edits a row. Only a row that left pending takes a new status: a pending
+ * row is its writer's until it or finalizeMessage ends it, and nothing but a
+ * save's insert and a turn's begin makes a row pending.
+ */
 export const updateMessage = mutation({
   args: {
     messageId: v.id("messages"),
-    patch: v.object(
-      partial(
+    patch: v.object({
+      status: v.optional(v.union(v.literal("success"), v.literal("failed"))),
+      ...partial(
         pick(schema.tables.messages.validator.fields, [
           "message",
           "fileIds",
-          "status",
           "error",
           "model",
           "provider",
@@ -1756,13 +1768,18 @@ export const updateMessage = mutation({
           "reasoningDetails",
         ]),
       ),
-    ),
+    }),
     onSaveMessages: vOnSaveMessages,
   },
   returns: vMessageDoc,
   handler: async (ctx, args) => {
     const message = await ctx.db.get("messages", args.messageId);
     assert(message, `Message ${args.messageId} not found`);
+    if (args.patch.status !== undefined && message.status === "pending") {
+      throw new ConvexError(
+        `Message ${args.messageId} is pending: its generation ends it, or finalizeMessage does`,
+      );
+    }
 
     if (args.patch.fileIds) {
       await changeRefcount(ctx, message.fileIds ?? [], args.patch.fileIds);
@@ -2141,6 +2158,7 @@ export const cloneMessageBatch = internalMutation({
     ctx,
     args,
   ): Promise<{
+    numRead: number;
     numCopied: number;
     continueCursor: string;
     isDone: boolean;
@@ -2157,92 +2175,94 @@ export const cloneMessageBatch = internalMutation({
       upToAndIncludingMessageId: args.upToAndIncludingMessageId,
     });
 
-    const existing =
+    // A source row goes to (its order + insertAtOrder, its stepOrder), and
+    // is copied only if no target row is there, so a clone run again copies
+    // nothing twice.
+    const orders = result.page.map((m) => orderOffset + m.order);
+    const taken = new Set(
       result.page.length === 0
         ? []
-        : await mergedStream(
-            [true, false].flatMap((tool) =>
-              messageStatuses.map((status) =>
-                stream(ctx.db, schema)
-                  .query("messages")
-                  .withIndex("threadId_status_tool_order_stepOrder", (q) =>
-                    q
-                      .eq("threadId", args.targetThreadId)
-                      .eq("status", status)
-                      .eq("tool", tool)
-                      .gte("order", result.page[0].order)
-                      .lte("order", result.page[result.page.length - 1].order),
-                  ),
+        : (
+            await mergedStream(
+              [true, false].flatMap((tool) =>
+                messageStatuses.map((status) =>
+                  stream(ctx.db, schema)
+                    .query("messages")
+                    .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+                      q
+                        .eq("threadId", args.targetThreadId)
+                        .eq("status", status)
+                        .eq("tool", tool)
+                        .gte("order", Math.min(...orders))
+                        .lte("order", Math.max(...orders)),
+                    ),
+                ),
               ),
-            ),
-            ["order", "stepOrder"],
-          ).collect();
+              ["order", "stepOrder"],
+            ).collect()
+          ).map((e) => `${e.order}:${e.stepOrder}`),
+    );
 
+    const copying = result.page.filter(
+      (m) => !taken.has(`${orderOffset + m.order}:${m.stepOrder}`),
+    );
     await Promise.all(
-      result.page
-        .filter(
-          (m) =>
-            !existing.some(
-              (e) => e.order === m.order && e.stepOrder === m.stepOrder,
-            ),
-        )
-        .map(async (m) => {
-          // update file refs
-          if (m.fileIds) {
-            await changeRefcount(ctx, [], m.fileIds);
-          }
-          let embeddingId: VectorTableId | undefined = undefined;
-          // A reply still in progress is copied failed, and a failed row keeps
-          // no vector.
-          if (m.embeddingId && m.status !== "pending") {
-            const { tableName } = getVectorIdInfo(ctx, m.embeddingId);
-            const vector = await ctx.db.get(tableName, m.embeddingId);
-            assert(vector, `Vector ${m.embeddingId} not found`);
-            const dimension = vector.vector.length;
-            validateVectorDimension(dimension);
-            embeddingId = await insertVector(ctx, dimension, {
-              ...pick(vector, ["model", "table", "vector"]),
-              userId: args.copyUserIdForVectorSearch
-                ? vector.userId
-                : undefined,
-              threadId: args.targetThreadId,
-            });
-          }
-          // parentMessageId would point into the source thread, and
-          // remapping needs the parent copied first, which descending batches
-          // do not guarantee, so the copy carries none, nor a prompt's
-          // answer: a turn at a copied prompt replaces nothing.
-          const copyId = await ctx.db.insert("messages", {
-            ...omit(m, [
-              "_id",
-              "_creationTime",
-              "threadId",
-              "order",
-              "embeddingId",
-              "parentMessageId",
-              "streamId",
-              "generationId",
-              "fillFrom",
-              "filledFrom",
-              "turnId",
-              "step",
-              "turnPrompt",
-              "answer",
-              "replyKey",
-            ]),
-            // Nothing will finish the copy of a reply still in progress.
-            ...(m.status === "pending"
-              ? { status: "failed" as const, error: COPIED_IN_PROGRESS }
-              : {}),
-            embeddingId,
+      copying.map(async (m) => {
+        // update file refs
+        if (m.fileIds) {
+          await changeRefcount(ctx, [], m.fileIds);
+        }
+        let embeddingId: VectorTableId | undefined = undefined;
+        // A reply still in progress is copied failed, and a failed row keeps
+        // no vector.
+        if (m.embeddingId && m.status !== "pending") {
+          const { tableName } = getVectorIdInfo(ctx, m.embeddingId);
+          const vector = await ctx.db.get(tableName, m.embeddingId);
+          assert(vector, `Vector ${m.embeddingId} not found`);
+          const dimension = vector.vector.length;
+          validateVectorDimension(dimension);
+          embeddingId = await insertVector(ctx, dimension, {
+            ...pick(vector, ["model", "table", "vector"]),
+            userId: args.copyUserIdForVectorSearch ? vector.userId : undefined,
             threadId: args.targetThreadId,
-            order: orderOffset + m.order,
           });
-          await copyApprovalClaims(ctx, m, copyId, args.targetThreadId);
-        }),
+        }
+        // parentMessageId would point into the source thread, and
+        // remapping needs the parent copied first, which descending batches
+        // do not guarantee, so the copy carries none, nor a prompt's
+        // answer: a turn at a copied prompt replaces nothing.
+        const copyId = await ctx.db.insert("messages", {
+          ...omit(m, [
+            "_id",
+            "_creationTime",
+            "threadId",
+            "order",
+            "embeddingId",
+            "parentMessageId",
+            "streamId",
+            "generationId",
+            "fillFrom",
+            "filledFrom",
+            "turnId",
+            "step",
+            "turnPrompt",
+            "answer",
+            "replyKey",
+          ]),
+          // Nothing will finish the copy of a reply still in progress.
+          ...(m.status === "pending"
+            ? { status: "failed" as const, error: COPIED_IN_PROGRESS }
+            : {}),
+          embeddingId,
+          threadId: args.targetThreadId,
+          order: orderOffset + m.order,
+        });
+        await copyApprovalClaims(ctx, m, copyId, args.targetThreadId);
+      }),
     );
     return {
-      numCopied: result.page.length,
+      numRead: result.page.length,
+      numCopied: copying.length,
       continueCursor: result.continueCursor,
       isDone: result.isDone,
     };
@@ -2277,20 +2297,24 @@ export const cloneThread = action({
   args: {
     ...cloneMessageArgs,
     batchSize: v.optional(v.number()),
-    // how many messages to copy
+    // how many of the source's newest messages to copy
     limit: v.optional(v.number()),
   },
+  // How many messages this call inserted: a source message whose place in
+  // the target is taken is not copied, nor counted.
   returns: v.number(),
   handler: async (ctx, args) => {
     const { batchSize, limit, ...batchArgs } = args;
     let cursor: string | null = null;
+    let readSoFar = 0;
     let copiedSoFar = 0;
-    while (copiedSoFar < (limit ?? Infinity)) {
+    while (readSoFar < (limit ?? Infinity)) {
       const numToCopy = Math.min(
         batchSize ?? DEFAULT_RECENT_MESSAGES,
-        (limit ?? Infinity) - copiedSoFar,
+        (limit ?? Infinity) - readSoFar,
       );
       const result: {
+        numRead: number;
         numCopied: number;
         continueCursor: string;
         isDone: boolean;
@@ -2301,6 +2325,7 @@ export const cloneThread = action({
           numItems: numToCopy,
         },
       });
+      readSoFar += result.numRead;
       copiedSoFar += result.numCopied;
       cursor = result.continueCursor;
       if (result.isDone) {
