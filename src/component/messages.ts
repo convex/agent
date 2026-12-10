@@ -143,6 +143,7 @@ export function publicMessage(message: Doc<"messages">): MessageDoc {
     generationId: _generationId,
     fillFrom: _fillFrom,
     filledFrom: _filledFrom,
+    fillStep: _fillStep,
     turnId: _turnId,
     step: _step,
     turnPrompt: _turnPrompt,
@@ -408,7 +409,7 @@ export async function writeMessage(
     next.status !== undefined &&
     next.status !== "pending";
   // Both marks belong to the fill: any other write clears them.
-  const { fillFrom, filledFrom } = next;
+  const { fillFrom, filledFrom, fillStep } = next;
   const named =
     write === "replace" || "embeddingId" in next
       ? next.embeddingId
@@ -428,6 +429,7 @@ export async function writeMessage(
       generationId: leaves ? undefined : stored.generationId,
       fillFrom,
       filledFrom,
+      fillStep,
       turnPrompt: stored.turnPrompt,
       answer: stored.answer,
     });
@@ -447,8 +449,9 @@ export async function writeMessage(
             generationId: undefined,
             fillFrom,
             filledFrom,
+            fillStep,
           }
-        : { ...next, ...embedding, fillFrom, filledFrom },
+        : { ...next, ...embedding, fillFrom, filledFrom, fillStep },
     );
   }
 }
@@ -783,8 +786,10 @@ export type Stamp = {
   turnId?: Id<"turns">;
   step?: number;
   next?: number;
-  // An orphan's fill's: the stream its rows stand in for.
+  // An orphan's fill's: the stream its rows stand in for, and the step of
+  // that stream each of its messages is from.
   filledFrom?: Id<"streamingMessages">;
+  fillSteps?: (number | undefined)[];
 };
 
 function incrementMessagePosition(value: number, field: "order" | "stepOrder") {
@@ -957,7 +962,13 @@ export async function addMessagesHandler(
   const parentMessageId = promptMessageId ?? pendingMessage?.parentMessageId;
   const toReturn: Doc<"messages">[] = [];
   let streamId: Id<"streamingMessages"> | undefined;
-  let standIns: Doc<"messages">[] = [];
+  let standIns: Awaited<ReturnType<typeof standInsAfter>> = {
+    replaced: [],
+    later: [],
+    next: undefined,
+  };
+  // The last row the save inserts at the order of the row it fills.
+  let lastAtReply: number | undefined;
   if (embeddings) {
     assert(
       embeddings.vectors.length === messages.length,
@@ -1040,6 +1051,7 @@ export async function addMessagesHandler(
           turnId: stamp?.turnId,
           step: stamp?.step,
           filledFrom: stamp?.filledFrom,
+          fillStep: stamp?.fillSteps?.[i],
         },
         "replace",
       );
@@ -1050,8 +1062,14 @@ export async function addMessagesHandler(
       saved.push({ kind: "update", doc: replaced });
       continue;
     }
-    // A pending message is the next step's, which no stand-in is this save's.
-    const standIn = message.status === "pending" ? undefined : standIns.shift();
+    // A pending message opens the next step: a stand-in for that step is
+    // what the step streamed, so it stays, as the save's last row.
+    if (message.status === "pending" && standIns.next !== undefined) {
+      toReturn.push(standIns.next);
+      continue;
+    }
+    const standIn =
+      message.status === "pending" ? undefined : standIns.replaced.shift();
     if (standIn !== undefined) {
       await changeRefcount(ctx, standIn.fileIds ?? [], message.fileIds ?? []);
       await writeMessage(
@@ -1064,6 +1082,7 @@ export async function addMessagesHandler(
           turnId: stamp?.turnId,
           step: stamp?.step,
           filledFrom: stamp?.filledFrom,
+          fillStep: stamp?.fillSteps?.[i],
         },
         "replace",
       );
@@ -1094,20 +1113,23 @@ export async function addMessagesHandler(
         userId,
         order,
         stepOrder,
+        savedSteps: 0,
         onSaveMessages,
         turnId: stamp?.turnId,
       });
     }
+    // A step's save moves its stream's link to the pending message it adds.
+    const linked =
+      streamId ??
+      (i === messages.length - 1 && messageDoc.status === "pending"
+        ? pendingMessage?.streamId
+        : undefined);
+    if (order === pendingMessage?.order) lastAtReply = stepOrder;
     const messageId = await ctx.db.insert("messages", {
       ...messageDoc,
       order,
       stepOrder,
-      // A step's save moves its stream's link to the pending message it adds.
-      streamId:
-        streamId ??
-        (i === messages.length - 1 && messageDoc.status === "pending"
-          ? pendingMessage?.streamId
-          : undefined),
+      streamId: linked,
       ...(generationId && messageDoc.status === "pending"
         ? { generationId }
         : {}),
@@ -1118,6 +1140,7 @@ export async function addMessagesHandler(
           ? (stamp?.next ?? stamp?.step)
           : stamp?.step,
       filledFrom: stamp?.filledFrom,
+      fillStep: stamp?.fillSteps?.[i],
     });
     if (message.fileIds) {
       await changeRefcount(ctx, [], message.fileIds);
@@ -1127,9 +1150,41 @@ export async function addMessagesHandler(
     toReturn.push(inserted);
     saved.push({ kind: "insert", doc: inserted });
   }
-  for (const row of standIns) {
+  // Rows the save adds past its step's stand-ins come before later steps'.
+  if (lastAtReply !== undefined) {
+    for (const row of standIns.later) {
+      lastAtReply = incrementMessagePosition(lastAtReply, "stepOrder");
+      await writeMessage(ctx, row, {
+        stepOrder: lastAtReply,
+        filledFrom: row.filledFrom,
+        fillStep: row.fillStep,
+      });
+      const moved = (await ctx.db.get("messages", row._id))!;
+      const returned = toReturn.findIndex((m) => m._id === row._id);
+      if (returned !== -1) toReturn[returned] = moved;
+      saved.push({ kind: "update", doc: moved });
+    }
+  }
+  for (const row of standIns.replaced) {
     await deleteMessage(ctx, row);
     saved.push({ kind: "delete", doc: row });
+  }
+  // A save of the step a stream's row holds, linked or ended by a stop,
+  // saves that step of the stream. A stand-in's step was counted by the fill
+  // that wrote it.
+  const carried =
+    messages.length === 0 || pendingMessage?.filledFrom !== undefined
+      ? undefined
+      : (pendingMessage?.streamId ??
+        pendingMessage?.fillFrom ??
+        finishing?._id);
+  if (carried !== undefined) {
+    const stream = await ctx.db.get("streamingMessages", carried);
+    if (stream?.savedSteps !== undefined) {
+      await ctx.db.patch("streamingMessages", carried, {
+        savedSteps: stream.savedSteps + 1,
+      });
+    }
   }
   await orders.save();
   // Atomically finish the stream if requested, preventing UI flickering
@@ -1180,16 +1235,31 @@ async function stopOf(ctx: QueryCtx, reply: Doc<"messages">) {
 
 /**
  * The rows an orphan's fill wrote after the reply, in order. They stand in for
- * what its writer streamed, so the writer's save of the reply supersedes them.
+ * what its writer streamed, so the writer's save of the reply's step
+ * supersedes those of that step (`replaced`), keeps those of later steps
+ * (`later`), and the first of the next step's is the row the save opens for
+ * it (`next`). A fill before 0.7.12 marked no steps: a save supersedes all
+ * its stand-ins.
  */
 async function standInsAfter(ctx: QueryCtx, reply: Doc<"messages">) {
-  const { filledFrom } = reply;
-  if (filledFrom === undefined) return [];
-  return (await rowsAt(ctx, reply, "failed"))
+  const { filledFrom, fillStep } = reply;
+  if (filledFrom === undefined) {
+    return { replaced: [], later: [], next: undefined };
+  }
+  const rows = (await rowsAt(ctx, reply, "failed"))
     .filter(
       (row) => row.filledFrom === filledFrom && row.stepOrder > reply.stepOrder,
     )
     .sort((a, b) => a.stepOrder - b.stepOrder);
+  if (fillStep === undefined) {
+    return { replaced: rows, later: [], next: undefined };
+  }
+  const later = rows.filter((row) => (row.fillStep ?? -1) > fillStep);
+  return {
+    replaced: rows.filter((row) => row.fillStep === fillStep),
+    later,
+    next: later.find((row) => row.fillStep === fillStep + 1),
+  };
 }
 
 /** The pending messages at an order: few, as each generation has one. */
@@ -1699,7 +1769,7 @@ export const _recoverReply = internalMutation({
   ) => {
     const message = await ctx.db.get("messages", messageId);
     assert(message, `Message ${messageId} not found`);
-    const { messages, materializationFailures, streamsToRelease } =
+    const { messages, sources, materializationFailures, streamsToRelease } =
       await getStreamingMessagesWithMetadata(ctx, message, result, streams);
     if (materializationFailures.length > 0) {
       throw new Error(
@@ -1707,6 +1777,7 @@ export const _recoverReply = internalMutation({
       );
     }
     if (messages.length === 0) return null;
+    const written = sources.slice(0, maxMessages);
     const saved = await addMessagesHandler(
       ctx,
       {
@@ -1720,9 +1791,28 @@ export const _recoverReply = internalMutation({
       undefined,
       // What the reply's own stream carried: a turn's row stays the turn's
       // step, so a retry runs the step again instead of skipping it.
-      { turnId: message.turnId, step: message.step, filledFrom },
+      {
+        turnId: message.turnId,
+        step: message.step,
+        filledFrom,
+        fillSteps:
+          filledFrom === undefined ? undefined : written.map((s) => s.step),
+      },
       message,
     );
+    // A step with a row written is saved: what the rest of it carried goes
+    // to its stand-ins' writer, whose save of the step replaces them. A step
+    // past maxMessages has no row, and a later recovery still writes it.
+    const lastStep = new Map<Id<"streamingMessages">, number>();
+    for (const { streamId, step } of written) {
+      if (step !== undefined) lastStep.set(streamId, step);
+    }
+    for (const [streamId, step] of lastStep) {
+      const stream = (await ctx.db.get("streamingMessages", streamId))!;
+      await ctx.db.patch("streamingMessages", streamId, {
+        savedSteps: Math.max(stream.savedSteps ?? 0, step + 1),
+      });
+    }
     await releaseStreamFileOwnershipByIds(ctx, streamsToRelease);
     return saved.messages;
   },
@@ -2243,6 +2333,7 @@ export const cloneMessageBatch = internalMutation({
             "generationId",
             "fillFrom",
             "filledFrom",
+            "fillStep",
             "turnId",
             "step",
             "turnPrompt",
