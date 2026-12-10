@@ -386,8 +386,8 @@ export const schema = defineSchema({
     key: v.optional(v.object({ turnId: v.id("turns"), step: v.number() })),
     // Unset on claims 0.7.12-beta.0 wrote, which pass as mutation claims.
     tool: v.optional(v.union(v.literal("execute"), v.literal("mutation"))),
-    // Set when the tool's toModelOutput changed what it returned: the
-    // decision row's result holds only the converted value.
+    // Set when the tool has a toModelOutput: the decision row's result holds
+    // only the converted value.
     rawOutput: v.optional(vRawOutput),
   }).index("threadId_approvalId", ["threadId", "approvalId"]),
   // To authenticate playground usage

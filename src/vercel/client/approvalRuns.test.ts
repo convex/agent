@@ -124,6 +124,14 @@ const agent = new Agent(components.agent, {
       execute: async ({ text }) => `noted ${text}`,
       toModelOutput: ({ output }) => ({ type: "text", value: output }),
     }),
+    placeObject: tool({
+      inputSchema: z.object({ item: z.string() }),
+      needsApproval: true,
+      execute: async ({ item }) => {
+        placed.push(item);
+        return { placed: item };
+      },
+    }),
     placeConverted: tool({
       inputSchema: z.object({ item: z.string() }),
       needsApproval: true,
@@ -354,6 +362,38 @@ test.for([
     for (const doc of await docs()) {
       expect(getConvexSize(doc)).toBeLessThan(1024 * 1024);
     }
+  },
+);
+
+test.for([
+  { toolName: "placeObject", rawOutput: undefined },
+  {
+    toolName: "placeConverted",
+    rawOutput: { type: "text", value: '{"placed":"book"}' },
+  },
+])(
+  "an approved $toolName's claim keeps its return value only if toModelOutput changed what the decision row saved",
+  async ({ toolName, rawOutput }) => {
+    const { t, threadId, approvalIds, messageId, continueAt } = await approved(
+      ["book"],
+      toolName,
+    );
+    await continueAt(messageId);
+    const claim = await t.mutation((ctx) =>
+      ctx.runMutation(components.agent.messages.claimApproval, {
+        tool: "execute",
+        threadId,
+        approvalId: approvalIds[0],
+        toolCallId: "c0",
+        messageId,
+        generationId: "later",
+      }),
+    );
+    expect(claim).toEqual({
+      kind: "result",
+      part: expect.anything(),
+      rawOutput,
+    });
   },
 );
 

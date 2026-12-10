@@ -19,6 +19,7 @@ import {
   toConvexJsonText,
 } from "../../streaming/convexJsonText.js";
 import { storedRefsOf } from "../../streaming/storedToolValue.js";
+import { MAX_STEP_INLINE_BYTES } from "../../streaming/valueSize.js";
 import {
   resultDetails,
   withToolDetails,
@@ -64,6 +65,7 @@ export function approvalClaims(
     decisions,
     savedCalls,
     onSaveMessages,
+    appTools,
   }: {
     threadId: string;
     generationId: string;
@@ -78,6 +80,11 @@ export function approvalClaims(
     decisions: Map<string, ApprovalDecision>;
     savedCalls: Map<string, ToolDetails> | undefined;
     onSaveMessages: string | undefined;
+    /**
+     * The tools as the app gave them, which say whether a call's tool has a
+     * toModelOutput: the tools `tools` wraps always have one.
+     */
+    appTools: ToolSet | undefined;
   },
 ) {
   // By the AI SDK's first step's options, which each of its prepareSteps gets.
@@ -86,8 +93,8 @@ export function approvalClaims(
   // Each approved call's result as the AI SDK gives it to the model, until
   // it is saved.
   const ran = new Map<string, ToolResultPart>();
-  // By the call's id: what the tool returned, where its toModelOutput changed
-  // it, until `save` puts it on the call's claim.
+  // By the call's id: what a tool with a toModelOutput returned, until `save`
+  // puts it on the call's claim.
   const rawOutputs = new Map<string, unknown>();
   // By the call's id: what failed outside its tool's run, a claim that
   // didn't commit or a conversion of a result it gave. It fails the AI SDK
@@ -161,6 +168,11 @@ export function approvalClaims(
   const claimed = (toolName: string, tool: Tool): Tool => {
     const execute = tool.execute;
     if (!execute) return tool;
+    // Without one, the saved result's value is the return value's JSON.
+    const convertsOutput =
+      appTools !== undefined &&
+      Object.hasOwn(appTools, toolName) &&
+      appTools[toolName].toModelOutput !== undefined;
     // The AI SDK's own conversion of what this generation's run or claim
     // gave to what the model sees. A reused result is its row's already, and
     // a refused second call leaves the first call's result.
@@ -173,25 +185,19 @@ export function approvalClaims(
       if (failed.has(toolCallId)) return;
       if (errorMode === "text" && output === SECOND_CALL) return;
       try {
-        const modelOutput = await createToolModelOutput({
-          toolCallId,
-          input,
-          output,
-          tool,
-          errorMode,
-        });
         ran.set(toolCallId, {
           type: "tool-result",
           toolCallId,
           toolName,
-          output: modelOutput,
+          output: await createToolModelOutput({
+            toolCallId,
+            input,
+            output,
+            tool,
+            errorMode,
+          }),
         });
-        // Without a toModelOutput of the app's, `createToolModelOutput` puts
-        // `output` itself in `value`, so the saved result already holds it.
-        if (
-          errorMode === "none" &&
-          !("value" in modelOutput && modelOutput.value === output)
-        ) {
+        if (errorMode === "none" && convertsOutput) {
           rawOutputs.set(toolCallId, output);
         }
       } catch (error) {
@@ -329,17 +335,18 @@ export function approvalClaims(
   };
   const save = async (answered: ToolResultPart[]) => {
     // `answerApprovals` puts each result in its decision's row, so the
-    // results of one row share its inline budget.
+    // results of one row share its inline budget, and each return value on
+    // its call's claim. It writes them all in one mutation.
+    const mutationBudget = { bytes: MAX_STEP_INLINE_BYTES };
     const budgets = new Map(
       answered.map((part) => [
         decisions.get(part.toolCallId)!.messageId,
-        inlineBudget(),
+        inlineBudget(mutationBudget),
       ]),
     );
     const results = await Promise.all(
       answered.map(async (part) => {
         const { approvalId, messageId } = decisions.get(part.toolCallId)!;
-        const budget = budgets.get(messageId)!;
         const { message, fileIds = [] } = await serializeMessage(
           ctx,
           component,
@@ -352,10 +359,13 @@ export function approvalClaims(
               ),
             ],
           },
-          budget,
+          budgets.get(messageId),
         );
         const raw = rawOutputs.has(part.toolCallId)
-          ? await storeRawOutput(rawOutputs.get(part.toolCallId), budget)
+          ? await storeRawOutput(
+              rawOutputs.get(part.toolCallId),
+              inlineBudget(mutationBudget),
+            )
           : undefined;
         const allFileIds = [...fileIds, ...(raw?.fileIds ?? [])];
         return {
@@ -384,7 +394,7 @@ export function approvalClaims(
   };
 
   // A tool's output as `answerApprovals` takes it, in file storage if the
-  // decision row's budget can't fit it. An output with no JSON text, such as
+  // claim's budget can't fit it. An output with no JSON text, such as
   // one with a cycle, is not saved: a reuse reports the model's value.
   const storeRawOutput = async (output: unknown, budget: InlineBudget) => {
     let value: string;
