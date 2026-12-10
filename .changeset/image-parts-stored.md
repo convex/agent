@@ -12,3 +12,7 @@ the same.
 A stored file with no media type now takes the one its `data:` URL declares, or
 else one guessed from its bytes as `guessMimeType` does, instead of
 `application/octet-stream`.
+
+`guessMimeType` now returns `image/svg+xml` only for SVG, whose `<svg` root may
+follow an XML declaration, comments or a doctype. Other documents that start
+with an XML declaration get `application/xml`.

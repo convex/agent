@@ -1687,9 +1687,14 @@ export function guessMimeType(buf: ArrayBuffer | string): string {
   if (startsWith("52494646") && hex.substr(16, 8) === "57454250")
     return "image/webp"; // WEBP (RIFF....WEBP)
   if (startsWith("49492a00")) return "image/tiff"; // TIFF
-  // <svg in hex is 3c 3f 78 6d 6c
-  if (startsWith("3c737667")) return "image/svg+xml"; // <svg
-  if (startsWith("3c3f786d")) return "image/svg+xml"; // <?xm
+  // An SVG's root may follow an XML declaration, comments and a doctype.
+  const markup = new TextDecoder()
+    .decode(buf.slice(0, 4096))
+    .replace(
+      /^\s*(?:<\?[\s\S]*?\?>\s*|<!--[\s\S]*?-->\s*|<!DOCTYPE[^[>]*(?:\[[\s\S]*?\])?\s*>\s*)*/i,
+      "",
+    );
+  if (/^<svg[\s/>]/.test(markup)) return "image/svg+xml";
 
   // --- audio/video ---
   if (startsWith("494433")) return "audio/mpeg"; // MP3 (ID3)
