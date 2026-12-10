@@ -13,8 +13,9 @@ A message saved with an embedding but no text, such as an image with a stored
 embedding, is still found by vector search.
 
 A prompt with no text, such as an image alone, no longer fails the generation
-with `No text to search` when text or vector search is on. It searches nothing
-and the generation runs with the recent messages.
+with `No text to search` when text or vector search is on. Vector search still
+runs when the prompt message has a stored embedding; with neither text nor an
+embedding, nothing is searched and the generation runs with the recent messages.
 
 Search results from `searchOtherThreads` keep each thread's messages together
 and in order, with threads ordered by their best hit, instead of interleaving
