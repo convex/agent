@@ -3,10 +3,14 @@
 ---
 
 Text search no longer returns failed or stopped replies. Since failed and
-stopped streamed replies keep the partial text the user saw, text search used
-to hand that abandoned text to the model as history. Text hits, vector hits and
-the messages around them now all return only successful, non-tool messages,
-the same messages the recent window reads.
+stopped streamed replies keep the partial text the user saw, text search used to
+hand that abandoned text to the model as history. Text hits, vector hits and the
+messages around them now all return only successful messages, the status rule
+the recent window uses, and leave out tool messages. Text search filters by
+status in its index, so failed rows no longer use up its `limit`.
+
+A message saved with an embedding but no text, such as an image with a stored
+embedding, is still found by vector search.
 
 A prompt with no text, such as an image alone, no longer fails the generation
 with `No text to search` when text or vector search is on. It searches nothing

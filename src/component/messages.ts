@@ -2843,20 +2843,29 @@ export const textSearch = query({
       console.warn("No text to search", targetMessage, args.text);
       return [];
     }
-    const messages: MessageDoc[] = [];
-    for await (const m of ctx.db
+    const hits = await ctx.db
       .query("messages")
-      .withSearchIndex("text_search", (q) =>
-        args.searchAllMessagesForUserId
+      .withSearchIndex("text_search", (q) => {
+        const scoped = args.searchAllMessagesForUserId
           ? q.search("text", text).eq("userId", args.searchAllMessagesForUserId)
-          : q.search("text", text).eq("threadId", args.threadId!),
-      )) {
-      if (messages.length >= args.limit) break;
-      if (searchable(m) && precedes(m, targetMessage)) {
-        messages.push(publicMessage(m));
-      }
-    }
-    return messages;
+          : q.search("text", text).eq("threadId", args.threadId!);
+        return scoped.eq("status", "success").eq("tool", false);
+      })
+      // eslint-disable-next-line @convex-dev/no-filter-in-query -- a search index filters by equality only, and this is the same rule as `precedes`
+      .filter((q) =>
+        targetMessage
+          ? q.or(
+              q.neq(q.field("threadId"), targetMessage.threadId),
+              q.lt(q.field("order"), targetMessage.order),
+              q.and(
+                q.eq(q.field("order"), targetMessage.order),
+                q.lt(q.field("stepOrder"), targetMessage.stepOrder),
+              ),
+            )
+          : true,
+      )
+      .take(args.limit);
+    return hits.map(publicMessage);
   },
   returns: v.array(vMessageDoc),
 });

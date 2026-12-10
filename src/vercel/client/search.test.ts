@@ -13,7 +13,7 @@ import {
   type StorageActionWriter,
   type StorageReader,
 } from "convex/server";
-import type { MessageDoc } from "../../validators.js";
+import type { Message, MessageDoc } from "../../validators.js";
 import type { ActionCtx, QueryCtx } from "./types.js";
 import {
   embedMany,
@@ -1719,8 +1719,15 @@ describe("search.ts", () => {
         messages: [
           { role: "user", content: "What is the zebra code?" },
           { role: "assistant", content: "The zebra code is WRONG-" },
+          { role: "assistant", content: "The zebra code is WRONG-" },
+          { role: "assistant", content: "The zebra code is WRONG-" },
         ],
-        metadata: [{}, { status: "failed", error: "provider failed" }],
+        metadata: [
+          {},
+          { status: "failed", error: "provider failed" },
+          { status: "failed", error: "provider failed" },
+          { status: "failed", error: "provider failed" },
+        ],
       }),
     );
 
@@ -1730,7 +1737,7 @@ describe("search.ts", () => {
       searchText: "zebra code",
       contextOptions: {
         recentMessages: 0,
-        searchOptions: { textSearch: true, limit: 10 },
+        searchOptions: { textSearch: true, limit: 1 },
       },
     });
     expect(found.map((m) => [m.status, m.text])).toEqual([
@@ -1771,6 +1778,42 @@ describe("search.ts", () => {
     });
     expect(result.messages).toHaveLength(1);
     expect(result.messages[0].role).toBe("user");
+  });
+
+  it("vector searches with the stored embedding of a target with no text", async () => {
+    const threadId = await createTestThread("me");
+    const vector = Array.from({ length: 128 }, (_, i) => (i === 0 ? 1 : 0));
+    const save = (message: Message) =>
+      t.run((mutCtx) =>
+        saveMessages(mutCtx, components.agent, {
+          threadId,
+          userId: "me",
+          messages: [message],
+          embeddings: { model: "m", vectors: [vector] },
+        }),
+      );
+    await save({ role: "user", content: "a photo of my cat" });
+    const { messages } = await save({
+      role: "user",
+      content: [
+        {
+          type: "image",
+          image: "https://example.com/cat.png",
+          mediaType: "image/png",
+        },
+      ],
+    });
+
+    const found = await fetchContextMessages(ctx, components.agent, {
+      userId: "me",
+      threadId,
+      targetMessageId: messages[0]._id,
+      contextOptions: {
+        recentMessages: 0,
+        searchOptions: { vectorSearch: true, limit: 5 },
+      },
+    });
+    expect(found.map((m) => m.text)).toEqual(["a photo of my cat", ""]);
   });
 
   it("keeps each thread's turns together when searching other threads", async () => {

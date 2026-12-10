@@ -255,58 +255,66 @@ export async function fetchRecentAndSearchMessages(
     let text = args.searchText;
     let embedding: number[] | undefined;
     let embeddingModel: string | undefined;
-    if (!text) {
-      if (targetMessageId) {
-        const targetMessage = recentMessages.find(
-          (m) => m._id === targetMessageId,
+    // The component reads the target's stored embedding when given none.
+    let targetHasEmbedding = false;
+    if (!text && targetMessageId) {
+      const targetMessage = recentMessages.find(
+        (m) => m._id === targetMessageId,
+      );
+      if (targetMessage) {
+        // A tool message continuing its order, like an approval decision,
+        // has no text of its own (#474).
+        text =
+          targetMessage.text ||
+          recentMessages.find(
+            (m) =>
+              m.order === targetMessage.order && m.message?.role === "user",
+          )?.text;
+        targetHasEmbedding = targetMessage.embeddingId !== undefined;
+      } else {
+        const targetSearchFields = await ctx.runQuery(
+          component.messages.getMessageSearchFields,
+          {
+            messageId: targetMessageId,
+            threadId,
+            // Without a thread, the target is the user's, so a foreign id
+            // reads as missing even when the search itself can't run.
+            searchAllMessagesForUserId: threadId
+              ? searchAllMessagesForUserId
+              : args.userId,
+          },
         );
-        if (targetMessage) {
-          // A tool message continuing its order, like an approval decision,
-          // has no text of its own (#474).
-          text =
-            targetMessage.text ||
-            recentMessages.find(
-              (m) =>
-                m.order === targetMessage.order && m.message?.role === "user",
-            )?.text;
-        } else {
-          const targetSearchFields = await ctx.runQuery(
-            component.messages.getMessageSearchFields,
-            {
-              messageId: targetMessageId,
-              threadId,
-              // Without a thread, the target is the user's, so a foreign id
-              // reads as missing even when the search itself can't run.
-              searchAllMessagesForUserId: threadId
-                ? searchAllMessagesForUserId
-                : args.userId,
-            },
-          );
-          text = targetSearchFields.text;
-          embedding = targetSearchFields.embedding;
-          embeddingModel = targetSearchFields.embeddingModel;
-        }
-      } else if (args.messages?.length) {
-        text = extractText(args.messages.at(-1)!);
+        text = targetSearchFields.text;
+        embedding = targetSearchFields.embedding;
+        embeddingModel = targetSearchFields.embeddingModel;
       }
+    } else if (!text && args.messages?.length) {
+      text = extractText(args.messages.at(-1)!);
     }
-    // A message with no text, like an image alone, has no embedding either,
-    // so there is nothing to search with.
-    if (text) {
-      if (opts.searchOptions?.vectorSearch) {
-        if (!embedding && args.getEmbedding) {
-          const embeddingFields = await args.getEmbedding(text);
-          embedding = embeddingFields.embedding;
-          const effectiveModel =
-            embeddingFields.embeddingModel ??
-            embeddingFields.textEmbeddingModel;
-          embeddingModel = effectiveModel
-            ? getModelName(effectiveModel)
-            : undefined;
-          // TODO: if the text matches the target message, save the embedding
-          // for the target message and return the embeddingId on the message.
-        }
-      }
+    const hasText = text !== undefined && text.length > 0;
+    if (
+      opts.searchOptions?.vectorSearch &&
+      embedding === undefined &&
+      hasText &&
+      args.getEmbedding
+    ) {
+      const embeddingFields = await args.getEmbedding(text!);
+      embedding = embeddingFields.embedding;
+      const effectiveModel =
+        embeddingFields.embeddingModel ?? embeddingFields.textEmbeddingModel;
+      embeddingModel = effectiveModel
+        ? getModelName(effectiveModel)
+        : undefined;
+      // TODO: if the text matches the target message, save the embedding
+      // for the target message and return the embeddingId on the message.
+    }
+    // Each search runs with what there is to search with, so a message with
+    // no text, like an image alone, is still found by its stored embedding.
+    const textSearch = opts.searchOptions?.textSearch === true && hasText;
+    const vectorSearch =
+      opts.searchOptions?.vectorSearch === true &&
+      (embedding !== undefined || targetHasEmbedding || hasText);
+    if (textSearch || vectorSearch) {
       const searchResults = await ctx.runAction(
         component.messages.searchMessages,
         {
@@ -319,8 +327,8 @@ export async function fetchRecentAndSearchMessages(
             ...opts.searchOptions?.messageRange,
           },
           text,
-          textSearch: opts.searchOptions?.textSearch,
-          vectorSearch: opts.searchOptions?.vectorSearch,
+          textSearch,
+          vectorSearch,
           vectorScoreThreshold:
             opts.searchOptions?.vectorScoreThreshold ??
             DEFAULT_VECTOR_SCORE_THRESHOLD,
