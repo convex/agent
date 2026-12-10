@@ -107,13 +107,14 @@ until then. These are left to `retryGeneration` instead:
 
 A job that crashed without recording its return, as one that ran out of memory
 does, is noticed by a check of the job's state: 10 seconds after the job was due
-to start, at 30 and 60 seconds, then each minute while the job runs. The
-thread's next send with `generate` notices it too, and so does its reply's
-stream timing out, about 10 minutes after the stream's last heartbeat. Only some
-crashes then run again by themselves: one after an `execute` tool in its step started, an approved
-`execute` call's included, or in a job that set `retryFailures: false`, waits
-for `retryGeneration`. A crash before any tool ran calls the model again but
-runs no tool twice, since no tool runs before the model streams its call.
+to start, at 30 and 60 seconds, then each minute while the job waits to start or
+runs. The thread's next send with `generate` notices it too, and so does its
+reply's stream timing out, about 10 minutes after the stream's last heartbeat.
+Only some crashes then run again by themselves: one after an `execute` tool in
+its step started, an approved `execute` call's included, or in a job that set
+`retryFailures: false`, waits for `retryGeneration`. A crash before any tool ran
+calls the model again but runs no tool twice, since no tool runs before the
+model streams its call.
 
 The delays count every time the turn ran again, `retryGeneration`'s included: a
 first failure waits 2 seconds, one after the turn ran again once waits 10, and
@@ -292,12 +293,12 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
 
 - `generate` is typed to take only an action made with `generateAction`. Cast to
   `any`, another action gets past that check. It never records its return, so
-  its turn stays live until a retry reads the job's scheduled state, or until
-  its reply's stream times out or the thread's next send after the action
-  failed.
+  the next check of its job's state ends its turn as a retry would, or runs it
+  again if the action failed.
 - A crashed job is noticed at the next check of its state, up to a minute after
   it died, or at the thread's next send with `generate`. Each job adds at least
-  one scheduled mutation for these checks, and one more per minute it runs.
+  one scheduled mutation for these checks, and one more per minute it waits to
+  start or runs.
 - A step's tool results are all in the action's memory before they are saved.
   In Convex's default runtime an action has 64 MB: a step with 10 MB of results
   saves, and one with 17.5 MB runs out of memory. Its turn then runs again and
