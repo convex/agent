@@ -324,7 +324,6 @@ function groupAssistantMessages<METADATA = unknown>(
   const groups: Group<METADATA>[] = [];
 
   let currentAssistantGroup: (MessageDoc & ExtraFields<METADATA>)[] = [];
-  let currentOrder: number | undefined;
 
   for (const message of messages) {
     const role = message.message?.role;
@@ -338,7 +337,6 @@ function groupAssistantMessages<METADATA = unknown>(
           messages: currentAssistantGroup,
         });
         currentAssistantGroup = [];
-        currentOrder = undefined;
       }
       // Add singleton group
       groups.push({
@@ -347,19 +345,18 @@ function groupAssistantMessages<METADATA = unknown>(
       });
     } else {
       // Assistant or tool message
-
-      // Start new group if order changes or this is the first assistant/tool message
-      if (currentOrder !== undefined && message.order !== currentOrder) {
-        if (currentAssistantGroup.length > 0) {
-          groups.push({
-            role: "assistant",
-            messages: currentAssistantGroup,
-          });
-          currentAssistantGroup = [];
-        }
+      const previous = currentAssistantGroup.at(-1);
+      if (
+        previous &&
+        !continuesReply(previous, { order: message.order, role })
+      ) {
+        groups.push({
+          role: "assistant",
+          messages: currentAssistantGroup,
+        });
+        currentAssistantGroup = [];
       }
 
-      currentOrder = message.order;
       currentAssistantGroup.push(message);
 
       // End group if this is an assistant message without tool calls
@@ -369,7 +366,6 @@ function groupAssistantMessages<METADATA = unknown>(
           messages: currentAssistantGroup,
         });
         currentAssistantGroup = [];
-        currentOrder = undefined;
       }
     }
   }
@@ -1080,16 +1076,44 @@ function findToolPart(
   ) as ToolUIPart | undefined;
 }
 
+/**
+ * Whether an assistant or tool message continues the reply of the assistant
+ * message before it. toUIMessages groups rows by it, and combineUIMessages
+ * re-joins UI messages split by pages or streams by it.
+ * A failed attempt ends its reply after its own tool results: an assistant
+ * message after it is a retry, shown as a reply of its own.
+ */
+function continuesReply(
+  previous: { order: number; status: UIStatus },
+  next: { order: number; role: "assistant" | "tool" },
+): boolean {
+  return (
+    next.order === previous.order &&
+    (previous.status !== "failed" || next.role === "tool")
+  );
+}
+
 export function combineUIMessages(messages: UIMessage[]): UIMessage[] {
   const combined = messages.reduce((acc, message) => {
     if (!acc.length) {
       return [message];
     }
     const previous = acc.at(-1)!;
+    // A UI message that starts with a result of a call in the one before is
+    // that call's tool row, split from it by a page.
+    const first = message.parts.at(0);
+    const role =
+      first !== undefined &&
+      "toolCallId" in first &&
+      previous.parts.some(
+        (part) => "toolCallId" in part && part.toolCallId === first.toolCallId,
+      )
+        ? "tool"
+        : "assistant";
     if (
-      message.order !== previous.order ||
-      previous.role !== message.role ||
-      message.role !== "assistant"
+      previous.role !== "assistant" ||
+      message.role !== "assistant" ||
+      !continuesReply(previous, { order: message.order, role })
     ) {
       acc.push(message);
       return acc;

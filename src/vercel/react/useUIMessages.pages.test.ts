@@ -856,6 +856,105 @@ describe("useUIMessages streams resolved by order", () => {
   });
 });
 
+describe("useUIMessages when a reply is retried at its prompt", () => {
+  test.each([
+    ["ui", "text", checking, ["checking"]],
+    ["uiAllStreams", "text", checking, ["checking"]],
+    [
+      "ui",
+      "a tool call",
+      callingWeather,
+      ["checking", 'tool-weather {"city":"NYC"} -> undefined'],
+    ],
+  ] as const)(
+    "the failed attempt and the retry show apart, as toUIMessages shows them (%s, %s)",
+    async (shape, _, firstParts, failedParts) => {
+      const { promptDoc } = await startReply(firstParts);
+      const ui = renderUIMessages(shape, 10);
+      await ui.sync();
+      const retried = await client.t.run((ctx) =>
+        ctx.runMutation(components.agent.messages.addMessages, {
+          threadId,
+          promptMessageId: promptDoc._id,
+          failPendingSteps: true,
+          messages: [
+            { message: { role: "assistant", content: [] }, status: "pending" },
+          ],
+          createStream: { format: "UIMessageChunk" },
+        }),
+      );
+      await client.t.run((ctx) =>
+        ctx.runMutation(components.agent.streams.addDelta, {
+          streamId: retried.streamId!,
+          start: 0,
+          end: 1,
+          parts: [
+            { type: "start" },
+            { type: "start-step" },
+            { type: "text-start", id: "t1" },
+            { type: "text-delta", id: "t1", delta: "second try" },
+          ],
+        }),
+      );
+      await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+      await client.t.finishInProgressScheduledFunctions();
+      await ui.sync();
+      const failed = {
+        role: "assistant",
+        status: "failed",
+        parts: failedParts,
+      };
+      expect(ui.messages()).toEqual([
+        prompt,
+        failed,
+        { role: "assistant", status: "streaming", parts: ["second try"] },
+      ]);
+      await addMessages({
+        promptMessageId: promptDoc._id,
+        pendingMessageId: retried.messages[0]._id,
+        finishStreamId: retried.streamId!,
+        messages: [{ message: { role: "assistant", content: "second try" } }],
+      });
+      await ui.sync();
+      const answered = [
+        prompt,
+        failed,
+        { role: "assistant", status: "success", parts: ["second try"] },
+      ];
+      expect(ui.messages()).toEqual(answered);
+      const rows = await client.t.run((ctx) =>
+        listMessages(ctx, components.agent, {
+          threadId,
+          paginationOpts: { cursor: null, numItems: 10 },
+        }),
+      );
+      expect(summarize(toUIMessages(rows.page))).toEqual(answered);
+    },
+  );
+
+  test("a failed tool step split by a page keeps its result, apart from the retry", async () => {
+    await addMessages({
+      messages: [
+        { message: { role: "user", content: "what is the weather" } },
+        { message: toolCall, status: "failed", error: "provider failed" },
+        { message: toolResult, status: "failed", error: "provider failed" },
+        { message: { role: "assistant", content: "It is 72F" } },
+      ],
+    });
+    const ui = renderUIMessages("ui", 2);
+    await ui.sync();
+    expect(ui.messages()).toEqual([
+      prompt,
+      {
+        role: "assistant",
+        status: "failed",
+        parts: ["checking", 'tool-weather {"city":"NYC"} -> 72F'],
+      },
+      { role: "assistant", status: "success", parts: ["It is 72F"] },
+    ]);
+  });
+});
+
 describe("useUIMessages tool parts across pages", () => {
   test("a tool call between two texts keeps its place across pages", async () => {
     await seedEarlierExchange();
