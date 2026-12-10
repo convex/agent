@@ -149,37 +149,53 @@ function sameMediaType(
   return expected === undefined || actual === undefined || actual === expected;
 }
 
+/** One durable record's files, before and after a write. */
+export type FileOwnership = { previous: Id<"files">[]; next: Id<"files">[] };
+
 /**
- * Transfer ownership between two durable records. Returns the files it read,
- * for a caller that budgets its reads.
+ * Every ownership change a mutation makes, applied together. A refcount is
+ * read, then written, so two changes to one file applied concurrently would
+ * each write over the other: summed first, each file is read and written
+ * once. Returns the files it read, for a caller that budgets its reads.
  */
-export async function changeRefcount(
+export async function changeRefcounts(
   ctx: MutationCtx,
-  previous: Id<"files">[],
-  next: Id<"files">[],
+  changes: FileOwnership[],
 ) {
-  const read: Doc<"files">[] = [];
-  const previousSet = new Set(previous);
-  const nextSet = new Set(next);
-  for (const fileId of new Set([...previousSet, ...nextSet])) {
-    const increment = Number(!previousSet.has(fileId) && nextSet.has(fileId));
-    const decrement = Number(previousSet.has(fileId) && !nextSet.has(fileId));
-    if (increment === 0 && decrement === 0) continue;
-    const file = await ctx.db.get("files", fileId);
-    if (file) read.push(file);
-    if (!file) {
-      if (increment === 0) {
-        console.error(`File ${fileId} not found when decrementing refcount`);
-        continue;
+  const deltas = new Map<Id<"files">, number>();
+  // A release can cancel an acquisition's delta, not its need for the file.
+  const acquired = new Set<Id<"files">>();
+  for (const { previous, next } of changes) {
+    const previousSet = new Set(previous);
+    const nextSet = new Set(next);
+    for (const fileId of previousSet) {
+      if (!nextSet.has(fileId)) {
+        deltas.set(fileId, (deltas.get(fileId) ?? 0) - 1);
       }
-      throw new Error(`File ${fileId} not found when incrementing refcount`);
     }
-    if (file.refcount < decrement) {
+    for (const fileId of nextSet) {
+      if (!previousSet.has(fileId)) {
+        deltas.set(fileId, (deltas.get(fileId) ?? 0) + 1);
+        acquired.add(fileId);
+      }
+    }
+  }
+  const read: Doc<"files">[] = [];
+  for (const [fileId, delta] of deltas) {
+    const file = await ctx.db.get("files", fileId);
+    if (!file) {
+      if (acquired.has(fileId)) {
+        throw new Error(`File ${fileId} not found when incrementing refcount`);
+      }
+      console.error(`File ${fileId} not found when decrementing refcount`);
+      continue;
+    }
+    read.push(file);
+    if (file.refcount + delta < 0) {
       throw new Error(
-        `File ${fileId} refcount underflow: ${file.refcount} - ${decrement}`,
+        `File ${fileId} refcount underflow: ${file.refcount} + ${delta}`,
       );
     }
-    const delta = increment - decrement;
     await ctx.db.patch("files", fileId, {
       refcount: file.refcount + delta,
       lastTouchedAt: Date.now(),
@@ -200,7 +216,7 @@ export async function copyFileHandler(
   ctx: MutationCtx,
   args: { fileId: Id<"files"> },
 ) {
-  await changeRefcount(ctx, [], [args.fileId]);
+  await changeRefcounts(ctx, [{ previous: [], next: [args.fileId] }]);
 }
 
 /**

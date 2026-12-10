@@ -46,7 +46,7 @@ import {
   type VectorTableId,
   vVectorId,
 } from "./vector/tables.js";
-import { changeRefcount } from "./files.js";
+import { changeRefcounts, type FileOwnership } from "./files.js";
 import * as generations from "./generations.js";
 import { leaveOutText, withText } from "../messageText.js";
 import {
@@ -198,8 +198,8 @@ export async function replaceAnswer(
     if (row.turnPrompt) {
       for (const at of await turnsAt(ctx, row._id)) ended.add(at._id);
     }
-    await deleteMessage(ctx, row);
   }
+  await deleteMessages(ctx, deleted);
   for (const id of ended) {
     const doc = await getInScope(ctx, "turns", id, {
       threadId: prompt.threadId,
@@ -269,18 +269,21 @@ function answering(
   return answer;
 }
 
-export async function deleteMessage(
+export async function deleteMessages(
   ctx: MutationCtx,
-  messageDoc: Doc<"messages">,
+  messages: Doc<"messages">[],
 ) {
-  await ctx.db.delete("messages", messageDoc._id);
-  if (messageDoc.embeddingId) {
-    const { tableName } = getVectorIdInfo(ctx, messageDoc.embeddingId);
-    await ctx.db.delete(tableName, messageDoc.embeddingId);
+  for (const message of messages) {
+    await ctx.db.delete("messages", message._id);
+    if (message.embeddingId) {
+      const { tableName } = getVectorIdInfo(ctx, message.embeddingId);
+      await ctx.db.delete(tableName, message.embeddingId);
+    }
   }
-  if (messageDoc.fileIds) {
-    await changeRefcount(ctx, messageDoc.fileIds, []);
-  }
+  await changeRefcounts(
+    ctx,
+    messages.map((m) => ({ previous: m.fileIds ?? [], next: [] })),
+  );
 }
 
 /**
@@ -348,17 +351,11 @@ export const deleteByIds = mutation({
   returns: v.array(v.id("messages")),
   handler: async (ctx, args) => {
     const deleted = await Promise.all(
-      args.messageIds.map(async (id) => {
-        const message = await ctx.db.get("messages", id);
-        if (message) {
-          await deleteMessage(ctx, message);
-          return message;
-        }
-        return null;
-      }),
+      [...new Set(args.messageIds)].map((id) => ctx.db.get("messages", id)),
     );
-    const { failed, prompted } = await stopGenerationsAtDeleted(ctx, deleted);
     const found = deleted.filter((m) => m !== null);
+    await deleteMessages(ctx, found);
+    const { failed, prompted } = await stopGenerationsAtDeleted(ctx, deleted);
     await generations.endTurnsDeleted(
       ctx,
       found,
@@ -523,7 +520,7 @@ export const deleteByOrder = mutation({
         upperBoundInclusive: false,
       }),
     );
-    await Promise.all(messages.map((m) => deleteMessage(ctx, m)));
+    await deleteMessages(ctx, messages);
     const { failed, prompted } = await stopGenerationsAtDeleted(ctx, messages);
     await generations.endTurnsDeleted(
       ctx,
@@ -961,6 +958,7 @@ export async function addMessagesHandler(
   // Every row the save inserts answers what the row it fills answers.
   const parentMessageId = promptMessageId ?? pendingMessage?.parentMessageId;
   const toReturn: Doc<"messages">[] = [];
+  const ownership: FileOwnership[] = [];
   let streamId: Id<"streamingMessages"> | undefined;
   let standIns: Awaited<ReturnType<typeof standInsAfter>> = {
     replaced: [],
@@ -1035,11 +1033,10 @@ export async function addMessagesHandler(
           messageDoc.error = error;
         }
       }
-      await changeRefcount(
-        ctx,
-        pendingMessage.fileIds ?? [],
-        message.fileIds ?? [],
-      );
+      ownership.push({
+        previous: pendingMessage.fileIds ?? [],
+        next: message.fileIds ?? [],
+      });
       await writeMessage(
         ctx,
         pendingMessage,
@@ -1071,7 +1068,10 @@ export async function addMessagesHandler(
     const standIn =
       message.status === "pending" ? undefined : standIns.replaced.shift();
     if (standIn !== undefined) {
-      await changeRefcount(ctx, standIn.fileIds ?? [], message.fileIds ?? []);
+      ownership.push({
+        previous: standIn.fileIds ?? [],
+        next: message.fileIds ?? [],
+      });
       await writeMessage(
         ctx,
         standIn,
@@ -1142,9 +1142,7 @@ export async function addMessagesHandler(
       filledFrom: stamp?.filledFrom,
       fillStep: stamp?.fillSteps?.[i],
     });
-    if (message.fileIds) {
-      await changeRefcount(ctx, [], message.fileIds);
-    }
+    ownership.push({ previous: [], next: message.fileIds ?? [] });
     // TODO: delete the associated stream data for the order/stepOrder
     const inserted = (await ctx.db.get("messages", messageId))!;
     toReturn.push(inserted);
@@ -1165,10 +1163,11 @@ export async function addMessagesHandler(
       saved.push({ kind: "update", doc: moved });
     }
   }
-  for (const row of standIns.replaced) {
-    await deleteMessage(ctx, row);
-    saved.push({ kind: "delete", doc: row });
-  }
+  await changeRefcounts(ctx, ownership);
+  await deleteMessages(ctx, standIns.replaced);
+  saved.push(
+    ...standIns.replaced.map((doc) => ({ kind: "delete" as const, doc })),
+  );
   // A save of the step a stream's row holds, linked or ended by a stop,
   // saves that step of the stream. A stand-in's step was counted by the fill
   // that wrote it.
@@ -1872,7 +1871,9 @@ export const updateMessage = mutation({
     }
 
     if (args.patch.fileIds) {
-      await changeRefcount(ctx, message.fileIds ?? [], args.patch.fileIds);
+      await changeRefcounts(ctx, [
+        { previous: message.fileIds ?? [], next: args.patch.fileIds },
+      ]);
     }
 
     const patch: Partial<Doc<"messages">> = { ...args.patch };
@@ -2185,13 +2186,12 @@ export const answerApprovals = mutation({
       row.changed = true;
     }
     const updated: SavedMessage[] = [];
+    const ownership: FileOwnership[] = [];
     for (const { doc, content, fileIds, changed } of rows.values()) {
       if (!changed) continue;
       const message = { role: "tool" as const, content };
       const text = extractText(message);
-      if (fileIds.length !== (doc.fileIds ?? []).length) {
-        await changeRefcount(ctx, doc.fileIds ?? [], fileIds);
-      }
+      ownership.push({ previous: doc.fileIds ?? [], next: fileIds });
       const patch = {
         text,
         fileIds: fileIds.length ? fileIds : undefined,
@@ -2200,6 +2200,7 @@ export const answerApprovals = mutation({
       await writeMessage(ctx, doc, patch);
       updated.push({ kind: "update", doc: { ...doc, ...patch } });
     }
+    await changeRefcounts(ctx, ownership);
     await reportSavedMessages(ctx, args.onSaveMessages, updated);
     return null;
   },
@@ -2298,10 +2299,6 @@ export const cloneMessageBatch = internalMutation({
     );
     await Promise.all(
       copying.map(async (m) => {
-        // update file refs
-        if (m.fileIds) {
-          await changeRefcount(ctx, [], m.fileIds);
-        }
         let embeddingId: VectorTableId | undefined = undefined;
         // A reply still in progress is copied failed, and a failed row keeps
         // no vector.
@@ -2350,6 +2347,10 @@ export const cloneMessageBatch = internalMutation({
         });
         await copyApprovalClaims(ctx, m, copyId, args.targetThreadId);
       }),
+    );
+    await changeRefcounts(
+      ctx,
+      copying.map((m) => ({ previous: [], next: m.fileIds ?? [] })),
     );
     return {
       numRead: result.page.length,
