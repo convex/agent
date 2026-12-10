@@ -51,6 +51,26 @@ export function projectPersistedUIMessageChunks(
   fileRefs: readonly { url: string; fileId: string }[] = [],
   resultPerRow = true,
 ): MessageWithMetadataInternal[] {
+  return projectPersistedUIMessageChunkSteps(
+    stream,
+    chunks,
+    metadata,
+    fileRefs,
+    resultPerRow,
+  ).flat();
+}
+
+/**
+ * The messages each step of the chunks projects to, by step: a step begins at
+ * its `start-step`, and what comes before the first one is the first step's.
+ */
+export function projectPersistedUIMessageChunkSteps(
+  stream: StreamMessage,
+  chunks: readonly unknown[],
+  metadata: PersistedStreamMetadata,
+  fileRefs: readonly { url: string; fileId: string }[] = [],
+  resultPerRow = true,
+): MessageWithMetadataInternal[][] {
   if (stream.format !== "UIMessageChunk") {
     throw new Error(
       `projectPersistedUIMessageChunks: unsupported stream format "${stream.format ?? "text"}" for stream ${stream.streamId}`,
@@ -111,16 +131,14 @@ export function projectPersistedUIMessageChunkParts(
   metadata: PersistedStreamMetadata,
   fileRefs: readonly { url: string; fileId: string }[] = [],
   resultPerRow = true,
-): MessageWithMetadataInternal[] {
-  const blocks: PersistedUIMessagePart[][] = [];
-  let block: PersistedUIMessagePart[] = [];
-  const flush = () => {
-    if (block.length > 0) blocks.push(block);
-    block = [];
-  };
+): MessageWithMetadataInternal[][] {
+  const blocks: { step: number; parts: PersistedUIMessagePart[] }[] = [];
+  let block: (typeof blocks)[number] = { step: 0, parts: [] };
+  let stepStarts = 0;
   for (const part of parts) {
     if (part.type === "step-start") {
-      flush();
+      if (block.parts.length > 0) blocks.push(block);
+      block = { step: stepStarts++, parts: [] };
     } else if (
       part.type === "text" ||
       part.type === "reasoning" ||
@@ -132,16 +150,17 @@ export function projectPersistedUIMessageChunkParts(
       isToolPart(part) ||
       part.type.startsWith("data-")
     ) {
-      block.push(part);
+      block.parts.push(part);
     }
   }
-  flush();
+  if (block.parts.length > 0) blocks.push(block);
 
   const messages: Array<{
+    step: number;
     message: Message;
     sources: ReturnType<typeof projectSources>;
   }> = [];
-  for (const current of blocks) {
+  for (const { step, parts: current } of blocks) {
     const sources = projectSources(current);
     const assistantContent: AssistantContentPart[] = [];
     const tools = current.filter(isToolPart);
@@ -244,6 +263,7 @@ export function projectPersistedUIMessageChunkParts(
     }
     if (assistantContent.length > 0) {
       messages.push({
+        step,
         message: { role: "assistant", content: assistantContent },
         sources,
       });
@@ -279,23 +299,28 @@ export function projectPersistedUIMessageChunkParts(
         toolContent.push(toolResult(part, "normal"));
       }
     }
-    // Recovery skips the rows a step already saved by counting them, so it
+    // A step's save replaces its stand-ins row by row, and recovery from a
+    // stream started before 0.7.12 skips saved rows by counting them, so it
     // makes the rows `toolRows` makes. A stream an earlier client started
     // saved one tool row per step.
     const rows = resultPerRow ? toolRows(toolContent) : [toolContent];
     for (const content of rows.filter((content) => content.length > 0)) {
-      messages.push({ message: { role: "tool", content }, sources: [] });
+      messages.push({ step, message: { role: "tool", content }, sources: [] });
     }
   }
 
-  return messages.map(({ message, sources }) => {
+  const steps: MessageWithMetadataInternal[][] = Array.from(
+    { length: Math.max(stepStarts, 1) },
+    () => [],
+  );
+  for (const { step, message, sources } of messages) {
     const content = Array.isArray(message.content) ? message.content : [];
     const providerMetadataValue = messageProviderMetadata(content);
     const hasToolCall =
       message.role === "tool" ||
       content.some((part) => part.type === "tool-call");
     const fileIds = referencedFileIds(message, fileRefs);
-    return {
+    steps[step].push({
       message,
       status: metadata.status,
       finishReason: hasToolCall ? "tool-calls" : "stop",
@@ -309,8 +334,9 @@ export function projectPersistedUIMessageChunkParts(
         ? { fileIds: fileIds as MessageWithMetadataInternal["fileIds"] }
         : {}),
       ...(metadata.error !== undefined ? { error: metadata.error } : {}),
-    } satisfies MessageWithMetadataInternal;
-  });
+    } satisfies MessageWithMetadataInternal);
+  }
+  return steps;
 }
 
 function projectSources(parts: PersistedUIMessagePart[]) {

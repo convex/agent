@@ -8889,7 +8889,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               | { signature?: string; text: string; type: "text" }
               | { data: string; type: "redacted" }
             >;
-            status?: "pending" | "success" | "failed";
+            status?: "success" | "failed";
           };
         },
         {

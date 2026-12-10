@@ -28,6 +28,7 @@ import { ConvexError } from "convex/values";
 import type { MessageDoc, Usage } from "../../validators.js";
 import { loadInputSchemaInput } from "../../streaming/toolJson.js";
 import { docsToModelMessages } from "../mapping.js";
+import { stepWaits } from "../../shared.js";
 import {
   bytesToStore,
   inlineBudget,
@@ -187,8 +188,8 @@ export type SavedStep = {
    */
   awaitingApproval: Set<string>;
   /**
-   * The calls it left waiting for the client's output, which asked nothing:
-   * they never ran.
+   * The calls it left waiting for the client's output, which asked nothing
+   * or a policy approved: they never ran.
    */
   awaitingOutput: Set<string>;
 };
@@ -483,7 +484,7 @@ export function replayPlan(resume: Resume) {
     // result was deleted.
     const isLast =
       at === resume.replay.length - 1 && resume.steps?.[0] === undefined;
-    saved.push(savedStep(docsToModelMessages(messages), isLast));
+    saved.push(savedStep(messages, isLast));
   }
   const recorded = recordedStep(
     restored(
@@ -496,40 +497,16 @@ export function replayPlan(resume: Resume) {
   return { steps, saved };
 }
 
-function savedStep(messages: ModelMessage[], isLast: boolean): SavedStep {
-  const parts = messages.flatMap((message) =>
-    typeof message.content === "string" ? [] : [...message.content],
-  );
-  const outputs = outputsOf(messages);
-  const answered = new Set<string>();
-  const asked = new Set<string>();
-  for (const part of parts) {
-    if (part.type === "tool-approval-response") answered.add(part.approvalId);
-    if (part.type === "tool-approval-request") asked.add(part.toolCallId);
-  }
-  const awaitingApproval = new Set<string>();
-  for (const part of parts) {
-    if (
-      part.type === "tool-approval-request" &&
-      !answered.has(part.approvalId)
-    ) {
-      awaitingApproval.add(part.toolCallId);
-    }
-  }
-  const awaitingOutput = new Set<string>();
-  if (isLast) {
-    for (const part of parts) {
-      if (
-        part.type === "tool-call" &&
-        part.providerExecuted !== true &&
-        !outputs.has(part.toolCallId) &&
-        !asked.has(part.toolCallId)
-      ) {
-        awaitingOutput.add(part.toolCallId);
-      }
-    }
-  }
-  return { outputs, awaitingApproval, awaitingOutput };
+function savedStep(messages: MessageDoc[], isLast: boolean): SavedStep {
+  const waits = stepWaits(messages);
+  return {
+    outputs: outputsOf(docsToModelMessages(messages)),
+    awaitingApproval: new Set(
+      waits.kind === "awaitsApproval" ? waits.approvals.values() : [],
+    ),
+    awaitingOutput:
+      isLast && waits.kind !== "answered" ? waits.outputs : new Set(),
+  };
 }
 
 function partsOf(step: Step): LanguageModelV4StreamPart[] {

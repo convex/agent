@@ -1743,7 +1743,9 @@ export class Agent<
   }
 
   /**
-   * Update a message by its id.
+   * Update a message by its id. It throws for a pending message, as it always
+   * sets a status: a pending reply is its generation's until it ends, so end
+   * it with `finalizeMessage` first.
    * @param ctx The ctx argument to your mutation or action.
    * @param args The message fields to update.
    */

@@ -41,7 +41,8 @@ export const streamArray = action({
     );
     await streamer.consumeStream(response.elementStream);
     return {
-      streamId: await streamer.getStreamId(),
+      // Undefined for an empty list, which never created a stream.
+      streamId: streamer.streamId,
       object: await response.output,
     };
   },

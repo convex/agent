@@ -31,9 +31,8 @@ const vTurnJob = v.object({
   // Generation ids count from 1; the one allowed to write is generation,
   // and none is while a failure cleared it.
   generation: v.optional(v.number()),
-  // The attempt's failure. It stays for the attempt: once one of its
-  // generations failed other than transiently, a later transient failure
-  // is retryable.
+  // The attempt's worst failure, ranked transient < retryable < final. It
+  // stays for the attempt: a later failure replaces it only if as bad.
   failure: v.optional(v.object({ kind: vFailureKind, reason: v.string() })),
   // A crash waits for retryGeneration: the job set retryFailures: false,
   // or this step started an `execute` tool, which a rerun runs again.
@@ -175,6 +174,10 @@ export const schema = defineSchema({
     // Written by that fill from this stream: a stand-in that its writer's own
     // save of the step replaces, if it comes.
     filledFrom: v.optional(v.id("streamingMessages")),
+    // The step of that stream it stands in for: a save of that step replaces
+    // it, and a save of the step before keeps it. Unset by fills before
+    // 0.7.12, whose stand-ins any save after the reply's replaces.
+    fillStep: v.optional(v.number()),
     // Names a plain generation's reply among those to its promptMessageId. A
     // call with the same key gets this reply, not a new one.
     replyKey: v.optional(v.string()),
@@ -240,8 +243,8 @@ export const schema = defineSchema({
       v.union(v.literal("UIMessageChunk"), v.literal("TextStreamPart")),
     ),
     // Set by a client whose step saves put each tool result in a row of its
-    // own. Recovery skips the rows a step already saved by counting them, so
-    // a stream without it, from an earlier client, recovers one tool row per
+    // own. Recovery writes a step's rows as its writer saves them, so a
+    // stream without it, from an earlier client, recovers one tool row per
     // step.
     toolResultRows: v.optional(v.literal("perResult")),
 
@@ -267,6 +270,18 @@ export const schema = defineSchema({
      * the stepOrder of the result will be +1 of the tool call.
      */
     stepOrder: v.number(),
+    /**
+     * How many of its steps, from the first, exist as rows, so recovery
+     * writes only the steps after them. A step is counted once, by the first
+     * write of a row for it: its writer's save into the row of its open step,
+     * or a recovery that writes a row for it. A save replacing a recovery's
+     * stand-in for a step adds nothing, as the recovery counted that step.
+     * Other writers' rows share the stream's order, so their positions can't
+     * tell which steps are saved. Unset on a stream no save links, started by
+     * streams.create, or before 0.7.12: recovery skips one message per
+     * stepOrder from the stream's to the reply's.
+     */
+    savedSteps: v.optional(v.number()),
     /**
      * Set by the save that finishes the stream, whether that save ended it or
      * something before it did, like a stop or a timeout: the messages the save

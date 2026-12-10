@@ -968,7 +968,7 @@ describe("addToolOutput", () => {
       (await t.query(api.clientTools.messages, { threadId })).rows;
     expect(await rows()).toEqual(["0.0 success user:text", failed]);
     await expect(output(t, threadId)).rejects.toThrow(
-      /Tool call tc-client was not found/,
+      /Tool call tc-client is in a failed step/,
     );
     const retried = await t.action(api.clientTools.cont, {
       name: "retry-error",

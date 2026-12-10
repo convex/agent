@@ -6,7 +6,7 @@ import { Agent, createThread, createTool, listStreams } from "../index.js";
 import { app, components } from "./setup.test.js";
 import { mockModel } from "./mockModel.js";
 import type { ActionCtx } from "./types.js";
-import { waitsOnApp } from "../../shared.js";
+import { stepWaits } from "../../shared.js";
 
 const usage = {
   inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
@@ -636,21 +636,52 @@ test("a step whose approval was denied waits on nothing before its result is sav
         { type: "tool-approval-response", approvalId: "a1", approved: false },
       ],
     },
-  ];
-  expect(waitsOnApp(step)).toBe(false);
+  ].map((message) => ({ status: "success", message }));
+  expect(stepWaits(step).kind).toBe("answered");
 });
 
-test("a step whose provider-executed call asks for approval doesn't wait on the app", () => {
-  const step = [
+test("a structured-output reply whose provider-executed call asks for approval keeps its request open", async () => {
+  const s = await setup([
     {
-      role: "assistant" as const,
-      content: [
-        { type: "tool-call", toolCallId: "p1", providerExecuted: true },
-        { type: "tool-approval-request", toolCallId: "p1", approvalId: "a1" },
-      ],
+      type: "tool-call",
+      toolCallId: "m1",
+      toolName: "mcp_tool",
+      input: "{}",
+      providerExecuted: true,
+      dynamic: true,
     },
-  ];
-  expect(waitsOnApp(step)).toBe(false);
+    { type: "tool-approval-request", approvalId: "p1", toolCallId: "m1" },
+  ]);
+  const output = await s
+    .run(async (ctx) => {
+      const result = await s.agent.generateText(
+        ctx,
+        { threadId: s.threadId },
+        {
+          ...s.at,
+          output: Output.object({ schema: z.object({ n: z.number() }) }),
+        },
+      );
+      return result.output;
+    })
+    .catch((e: Error) => e.message);
+  const decided = await s.t
+    .mutation((ctx) =>
+      s.agent.approveToolCall(ctx, { threadId: s.threadId, approvalId: "p1" }),
+    )
+    .then(
+      () => "accepted",
+      (e: Error) => e.message,
+    );
+  expect({ output, decided, rows: await s.rows() }).toEqual({
+    output: expect.stringContaining("No object generated"),
+    decided: "accepted",
+    rows: [
+      ["user", "success", "Go"],
+      ["assistant", "success", undefined],
+      ["tool", "success", undefined],
+    ],
+  });
 });
 
 test("two agents with one replyKey keep their own replies", async () => {

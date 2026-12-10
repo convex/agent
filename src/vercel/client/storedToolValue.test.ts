@@ -23,6 +23,7 @@ import { inlineBudget } from "../fileMaterialization.js";
 import { toUIMessages } from "../UIMessages.js";
 import { fetchContextMessages } from "./search.js";
 import { saveMessages } from "./messages.js";
+import { storeFile } from "./files.js";
 import { components, initConvexTest, limitDocumentSize } from "./setup.test.js";
 import { DeltaStreamer } from "./streaming.js";
 import type { ActionCtx } from "./types.js";
@@ -369,6 +370,154 @@ describe("a message saved again with a stored tool result in it", () => {
       expect(outputsOf(await read())).toEqual([
         { type: "error-text", value: STORED_VALUE_GONE },
       ]);
+    });
+  });
+});
+
+describe("a saved reference to a stored value", () => {
+  const mismatched = (fileId: string) => ({
+    convexAgent: {
+      storedValue: "https://some-deployment.convex.cloud/api/storage/other",
+      storedFileId: fileId,
+      storedEncoding: "text" as const,
+    },
+  });
+
+  test.each([
+    [
+      "output",
+      (fileId: string) => ({
+        type: "text" as const,
+        value: "",
+        providerOptions: mismatched(fileId),
+      }),
+    ],
+    [
+      "content part",
+      (fileId: string) => ({
+        type: "content" as const,
+        value: [
+          {
+            type: "text" as const,
+            text: "",
+            providerOptions: mismatched(fileId),
+          },
+        ],
+      }),
+    ],
+  ])(
+    "on a tool result's %s reads nothing unless its URL matches its file",
+    async (_, output) => {
+      let prompted = "";
+      const agent = new Agent(components.agent, {
+        name: "a",
+        languageModel: mockModel({
+          doGenerate: async ({ prompt }) => {
+            prompted = JSON.stringify(prompt);
+            return {
+              content: [{ type: "text", text: "Ok" }],
+              finishReason: { unified: "stop" as const, raw: undefined },
+              usage: {
+                inputTokens: {
+                  total: 1,
+                  noCache: 1,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                },
+                outputTokens: { total: 1, text: 1, reasoning: 0 },
+              },
+              warnings: [],
+            };
+          },
+        }),
+      });
+      const t = initConvexTest();
+      const fileId = await t.action(async (ctx) => {
+        const { file } = await storeFile(
+          ctx,
+          components.agent,
+          new Blob(["text of the other file"], { type: "text/plain" }),
+        );
+        return file.fileId;
+      });
+      // A mutation saves the reference as given, without storing the value.
+      const { threadId, messageId } = await t.mutation(async (ctx) => {
+        const threadId = await createThread(ctx, components.agent, {
+          userId: "u1",
+        });
+        const { messages } = await agent.saveMessages(ctx, {
+          threadId,
+          messages: [
+            { role: "user", content: "Go." },
+            {
+              role: "assistant",
+              content: [
+                {
+                  type: "tool-call",
+                  toolCallId: "c",
+                  toolName: "t",
+                  input: {},
+                },
+              ],
+            },
+            {
+              role: "tool",
+              content: [
+                {
+                  type: "tool-result",
+                  toolCallId: "c",
+                  toolName: "t",
+                  output: output(fileId),
+                },
+              ],
+            },
+            { role: "user", content: "Repeat the tool result." },
+          ],
+          skipEmbeddings: true,
+        });
+        return { threadId, messageId: messages.at(-1)!._id };
+      });
+      await t.action(async (ctx) => {
+        await agent.generateText(
+          ctx,
+          { threadId },
+          { promptMessageId: messageId },
+        );
+      });
+      expect(prompted).not.toContain("text of the other file");
+      expect(prompted).toContain(STORED_VALUE_GONE);
+    },
+  );
+
+  test("reads its file after the deployment's URL changes", async () => {
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const output = { type: "text", value: big() };
+      const stored = (await storeLargeToolOutput(
+        ctx,
+        components.agent,
+        output,
+        inlineBudget(),
+      )) as { providerOptions: { convexAgent: { storedValue: string } } };
+      const ref = stored.providerOptions.convexAgent;
+      ref.storedValue = ref.storedValue.replace(
+        new URL(ref.storedValue).origin,
+        "https://api.example.com",
+      );
+      const [loaded] = await loadStoredToolOutputs(ctx, components.agent, [
+        doc({
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "c",
+              toolName: "t",
+              output: stored as never,
+            },
+          ],
+        }),
+      ]);
+      expect(outputsOf([loaded])).toEqual([output]);
     });
   });
 });

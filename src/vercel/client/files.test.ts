@@ -148,4 +148,74 @@ describe("storeFile", () => {
       honestReuse: true,
     });
   });
+  test("stores identical blobs one at a time, and different ones together", async () => {
+    // Forty saves of one hash each patch the same `files` row. Run together
+    // on a deployment, Convex's retries of that write conflict run out.
+    const inFlight = new Map<string, number>();
+    const most = new Map<string, number>();
+    let stored = 0;
+    const ctx = {
+      runAction: async () => null,
+      runMutation: async (_ref: unknown, args: { hash: string }) => {
+        const now = (inFlight.get(args.hash) ?? 0) + 1;
+        inFlight.set(args.hash, now);
+        most.set(args.hash, Math.max(most.get(args.hash) ?? 0, now));
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        inFlight.set(args.hash, now - 1);
+        return { fileId: `file-${args.hash}`, storageId: `s-${args.hash}` };
+      },
+      storage: {
+        store: async () => `new-${stored++}`,
+        getUrl: async (id: string) => `https://files.test/${id}`,
+        delete: async () => {},
+      },
+    } as unknown as Parameters<typeof storeFile>[0];
+    const component = {
+      files: { useExistingFile: {}, addFile: {} },
+    } as unknown as Parameters<typeof storeFile>[1];
+    const files = await Promise.all([
+      ...Array.from({ length: 40 }, () =>
+        storeFile(ctx, component, new Blob(["same"])),
+      ),
+      storeFile(ctx, component, new Blob(["other"])),
+    ]);
+    expect({
+      files: new Set(files.map((f) => f.file.fileId)).size,
+      mostAtOnce: [...most.values()],
+    }).toEqual({ files: 2, mostAtOnce: [1, 1] });
+  });
+
+  test("stores a blob after an identical one failed", async () => {
+    // The first save takes 5 ms to fail. The second save must start after
+    // that, and must still run.
+    const events: string[] = [];
+    let calls = 0;
+    const ctx = {
+      runAction: async () => null,
+      runMutation: async () => {
+        const call = calls++;
+        events.push(`start ${call}`);
+        if (call === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          events.push("fail 0");
+          throw new Error("first save failed");
+        }
+        return { fileId: "file", storageId: "storage" };
+      },
+      storage: { getUrl: async () => "https://files.test/storage" },
+    } as unknown as Parameters<typeof storeFile>[0];
+    const component = {
+      files: { useExistingFile: {}, addFile: {} },
+    } as unknown as Parameters<typeof storeFile>[1];
+    const saves = await Promise.allSettled([
+      storeFile(ctx, component, new Blob(["same"])),
+      storeFile(ctx, component, new Blob(["same"])),
+    ]);
+    expect(events).toEqual(["start 0", "fail 0", "start 1"]);
+    // Either call may finish hashing first, so either may be the one to fail.
+    expect(saves.map((save) => save.status).sort()).toEqual([
+      "fulfilled",
+      "rejected",
+    ]);
+  });
 });

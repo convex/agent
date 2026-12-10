@@ -403,6 +403,11 @@ type StoredRead = { kind: "found"; value: unknown } | { kind: "deleted" };
  * Reads a stored value through its `files` row. A file deleted with its last
  * message can't come back, so the caller gives the model STORED_VALUE_GONE;
  * any other failure throws, and the generation fails for a retry.
+ *
+ * `ref` comes from a saved message, so its URL must name the same blob as the
+ * `files` row it points to, or the result is STORED_VALUE_GONE too. Only the
+ * URL's last segment is compared, because the origin changes with the
+ * deployment's domain.
  */
 async function readStoredValue(
   ctx: ActionCtx,
@@ -411,10 +416,18 @@ async function readStoredValue(
 ): Promise<StoredRead> {
   const file = await ctx.runQuery(component.files.get, { fileId: ref.fileId });
   if (file === null) return { kind: "deleted" };
+  const url = await ctx.storage.getUrl(file.storageId);
+  if (url === null || lastSegment(url) !== lastSegment(ref.url)) {
+    return { kind: "deleted" };
+  }
   const blob = await ctx.storage.get(file.storageId);
   if (blob === null) return { kind: "deleted" };
   const value = decodeStoredValue(await blob.text(), ref.encoding);
   return { kind: "found", value };
+}
+
+function lastSegment(url: string): string {
+  return url.slice(url.lastIndexOf("/") + 1);
 }
 
 function withProviderOptions(
