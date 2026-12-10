@@ -42,7 +42,7 @@ import { addMessagesArgs, vOnSaveMessages, vSaved } from "./saveArgs.js";
 import { omit, pick } from "convex-helpers";
 import { cancelQueued, turnOfRow, turnsAt } from "./stamps.js";
 import type { MessageDoc, OnSaveMessagesArgs } from "../validators.js";
-import { approvalsAsked } from "../shared.js";
+import { stepWaits } from "../shared.js";
 
 // The durable module: a turn is answered by the one generation its job hands
 // the turn's handle. Nothing here infers which generation that is.
@@ -619,16 +619,6 @@ const partsOf = (m: { message?: { content: unknown } }) =>
   Array.isArray(m.message?.content) ? (m.message.content as Part[]) : [];
 
 /**
- * The saved message that asks the app for a tool approval, which its turn
- * waits on. A client tool's call asks for nothing: its step ends the turn.
- */
-export function approvalRequestOf(saved: MessageDoc[]) {
-  return saved.find((m) => approvalsAsked([m.message]).length > 0)?._id as
-    | Id<"messages">
-    | undefined;
-}
-
-/**
  * A step's save by the turn's generation `k`: only while `k` is the turn's
  * generation and the step is open. A saved step closes; one saved failed
  * stays open, and leaves the turn as it was. A save that adds a pending row
@@ -669,14 +659,26 @@ async function saveTurnStep(
   );
   // A save into a row something else failed fails every row it writes.
   if (saved.messages.some((m) => m.status === "failed")) return saved;
-  // A step that asks for approvals ends the generation: the turn waits.
-  const requestMessageId = continues
-    ? undefined
-    : approvalRequestOf(saved.messages);
+  // A last step that asks for approvals ends the generation: the turn waits
+  // on the row asking. One that waits only on a client's output answers it.
+  const waits = continues ? undefined : stepWaits(saved.messages);
+  const request =
+    waits?.kind === "awaitsApproval"
+      ? saved.messages.find((m) =>
+          partsOf(m).some(
+            (p) =>
+              p.type === "tool-approval-request" &&
+              waits.approvals.has(p.approvalId!),
+          ),
+        )
+      : undefined;
   await ctx.db.patch("turns", turn._id, {
     openStep: next,
     nextStep: next !== undefined ? next + 1 : turn.nextStep,
-    ...(requestMessageId && { status: "waiting", requestMessageId }),
+    ...(request && {
+      status: "waiting",
+      requestMessageId: request._id as Id<"messages">,
+    }),
   });
   return next !== undefined ? { ...saved, resume: { step: next } } : saved;
 }
@@ -872,6 +874,9 @@ export async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
       await replaceAnswer(ctx, doc, doc.answer, rest.onSaveMessages),
     );
     prompt = doc;
+  }
+  if (prompt.status === "failed") {
+    throw new Error(`Prompt ${prompt._id} failed: no prompt holds it`);
   }
   // Turns at the prompt's order, and waiting turns before it, end. Both use
   // the sending call's hook.
@@ -1313,39 +1318,16 @@ export async function respond(
     awaited ? { turnId: turn._id, step: request.step! } : undefined,
   );
   const messageId = saved.messages[0]._id as Id<"messages">;
-  // The request's step: its row and what was saved after it at its order,
-  // less failed rows, which no prompt holds. The awaited request's are those
-  // stamped with its step, as each of its decisions is; a plain generation
-  // can save at the same order.
+  // The request's step: its row and what was saved after it at its order.
+  // The awaited request's are those stamped with its step, as each of its
+  // decisions is; a plain generation can save at the same order.
   const stepRows = [
     request,
     ...(await rowsAt(ctx, request, request.stepOrder)),
   ].filter(
-    (r) =>
-      r.status !== "failed" &&
-      (!awaited || (r.turnId === request.turnId && r.step === request.step)),
+    (r) => !awaited || (r.turnId === request.turnId && r.step === request.step),
   );
-  const parts = stepRows.flatMap(partsOf);
-  const decided = new Set(
-    parts
-      .filter((p) => p.type === "tool-approval-response")
-      .map((p) => p.approvalId),
-  );
-  const settled = new Set([
-    ...parts.filter((p) => p.type === "tool-result").map((p) => p.toolCallId),
-    ...parts
-      .filter(
-        (p) => p.type === "tool-approval-request" && decided.has(p.approvalId),
-      )
-      .map((p) => p.toolCallId),
-  ]);
-  // Every call the step left open has its decision or its output, and every
-  // approval it asked for has its decision, a provider-executed call's too.
-  const allAnswered = parts.every((p) =>
-    p.type === "tool-call" && !p.providerExecuted
-      ? settled.has(p.toolCallId)
-      : p.type !== "tool-approval-request" || decided.has(p.approvalId),
-  );
+  const allAnswered = stepWaits(stepRows).kind === "answered";
   const continuation = args.generate
     ? { action: args.generate, onSaveMessages: args.onSaveMessages }
     : awaited

@@ -10,13 +10,12 @@ import { ConvexError, type Infer, type ObjectType } from "convex/values";
 import {
   DEFAULT_MESSAGE_RANGE,
   DEFAULT_RECENT_MESSAGES,
-  callsAnswered,
-  callsAsked,
   extractText,
-  finishesAnswer,
   isTool,
   sorted,
+  stepWaits,
   withDerivedReasoning,
+  type StepWaits,
 } from "../shared.js";
 import {
   vMessageDoc,
@@ -183,7 +182,9 @@ export async function replaceAnswer(
   }).collect();
   const plain = answering(prompt, rows, (row) => !row.turnId && replaces(row));
   const last = plain.filter((row) => row.status === "success").at(-1);
-  const plainGoes = last !== undefined && finishesAnswer(last.message);
+  const plainGoes =
+    last?.message?.role === "assistant" &&
+    stepWaits([last]).kind === "answered";
   const deleted = [
     ...(turn ? answering(prompt, rows, (row) => row.turnId === turn) : []),
     ...(plainGoes
@@ -601,17 +602,21 @@ async function finishedReply(
   ) {
     return null;
   }
-  if (finishesAnswer(reply.message)) return reply;
+  const waits = stepWaits([reply]);
+  if (waits.kind === "answered") return reply;
   // A reply waiting on the app continues once a decision or output answers it.
   // A tool result the app saved with saveMessage has another parent, or none.
   // Another reply's or turn's call may reuse a call's id: its result answers
   // only its own call.
-  const asked = callsAsked([reply.message]);
+  const waiting = (w: StepWaits) =>
+    w.kind === "answered"
+      ? 0
+      : w.outputs.size + (w.kind === "awaitsApproval" ? w.approvals.size : 0);
   for await (const row of after(true, reply.stepOrder)) {
     const continuesReply = row.parentMessageId === reply._id;
-    const answered = callsAnswered([reply.message, row.message]);
     const answersACall =
-      writerOf(row) === "app" && [...asked].some((id) => answered.has(id));
+      writerOf(row) === "app" &&
+      waiting(stepWaits([reply, row])) < waiting(waits);
     if (continuesReply || answersACall) return null;
   }
   return reply;

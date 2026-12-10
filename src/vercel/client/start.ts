@@ -39,7 +39,7 @@ import type { Message, MessageDoc } from "../../validators.js";
 import {
   getModelName,
   getProviderName,
-  waitsOnApp,
+  stepWaits,
   type ModelOrMetadata,
 } from "../../shared.js";
 import {
@@ -1358,10 +1358,7 @@ export async function startTurnGeneration<
       // reply it rejects fails, so a call made again asks the model again.
       // A step that ended on tool calls has no output yet: streamText's output
       // rejects, but the calls stay for an approval or a client's output.
-      const savedStep = lastSaved.flatMap((row) =>
-        row.message === undefined ? [] : [row.message],
-      );
-      const replyWaitsOnApp = waitsOnApp(savedStep);
+      const replyWaitsOnApp = stepWaits(lastSaved).kind !== "answered";
       const outputRejected = NoObjectGeneratedError.isInstance(cause);
       if (answered && !replyWaitsOnApp && outputRejected) {
         for (const message of lastSaved) {
