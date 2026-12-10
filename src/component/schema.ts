@@ -31,9 +31,8 @@ const vTurnJob = v.object({
   // Generation ids count from 1; the one allowed to write is generation,
   // and none is while a failure cleared it.
   generation: v.optional(v.number()),
-  // The attempt's failure. It stays for the attempt: once one of its
-  // generations failed other than transiently, a later transient failure
-  // is retryable.
+  // The attempt's worst failure, ranked transient < retryable < final. It
+  // stays for the attempt: a later failure replaces it only if as bad.
   failure: v.optional(v.object({ kind: vFailureKind, reason: v.string() })),
   // A crash waits for retryGeneration: the job set retryFailures: false,
   // or this step started an `execute` tool, which a rerun runs again.

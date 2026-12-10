@@ -980,7 +980,7 @@ describe("plain streams with their pending message", () => {
     expect(await rows()).toEqual(before);
   });
 
-  test("the app failing a plain streaming reply leaves its stream to its writer, as main does", async () => {
+  test("updateMessage refuses to end a plain streaming reply, which stays its writer's", async () => {
     const t = initConvexTest();
     const thread = await t.mutation(api.threads.createThread, {});
     const threadId = thread._id as Id<"threads">;
@@ -994,9 +994,21 @@ describe("plain streams with their pending message", () => {
         createStream: { format: "UIMessageChunk" },
       });
     const updated = await reply("Go.");
-    await t.mutation(api.messages.updateMessage, {
-      messageId: updated.messages[1]._id as Id<"messages">,
-      patch: { status: "failed", error: "Failed by the app." },
+    const replyId = updated.messages[1]._id as Id<"messages">;
+    for (const status of ["failed", "success"] as const) {
+      await expect(
+        t.mutation(api.messages.updateMessage, {
+          messageId: replyId,
+          patch: { status, message: { role: "assistant", content: "Edited." } },
+        }),
+      ).rejects.toThrow("is pending");
+    }
+    const [pending] = await t.query(api.messages.getMessagesByIds, {
+      messageIds: [replyId],
+    });
+    expect(pending).toMatchObject({
+      status: "pending",
+      message: { role: "assistant", content: [] },
     });
     const finalized = await reply("Again.");
     await t.mutation(api.messages.finalizeMessage, {
