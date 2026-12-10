@@ -250,12 +250,48 @@ export function mergeTransforms<TOOLS extends ToolSet>(
   return transforms;
 }
 
-// Streamers whose stream something else aborted, so their deltas were refused.
-const endedElsewhere = new WeakSet<object>();
+// The stream's row. A creation in flight is shared, so the row is created once.
+type Row =
+  | { kind: "none" }
+  | { kind: "creating"; id: Promise<string> }
+  | { kind: "created"; id: string };
+
+// Only DeltaStreamer's #step changes the state. A `done` starts in a
+// microtask, once the state that holds it is installed.
+type StreamState =
+  // Takes parts. `endedBy` says whether consumeStream ends the row at the end
+  // of its source or leaves it to the caller's save (issue #181).
+  | { kind: "open"; row: Row; endedBy: "streamer" | "caller" }
+  // Still takes parts while the caller writes those it holds, before it ends
+  // the row. No heartbeat: the row ends with the caller's save.
+  | { kind: "handingOver"; row: Row }
+  // Takes no more parts. The caller ends the row.
+  | { kind: "handedOver"; row: Row }
+  | { kind: "finishing"; row: Row; done: Promise<void> }
+  | { kind: "finished"; row: Row }
+  // Failed, still writing the parts it took before the failure.
+  | { kind: "draining"; row: Row; done: Promise<void> }
+  // Failed and writes nothing more. `elsewhere`: something else, like a stop,
+  // ended the row and refused a delta.
+  | { kind: "failed"; row: Row; elsewhere: boolean; done: Promise<void> };
+
+type StreamEvent =
+  | { type: "create" }
+  | { type: "created"; id: string }
+  | { type: "handOver" }
+  | { type: "drain" }
+  | { type: "stopAccepting" }
+  | { type: "finish" }
+  | { type: "finished" }
+  | { type: "fail"; reason: string }
+  | { type: "writeFailed"; reason: string; elsewhere: boolean }
+  | { type: "drained" };
+
+let endedElsewhere: (streamer: DeltaStreamer<any>) => boolean;
 
 /** Something else, like a stop, ended the stream and refused its deltas. */
 export function abortedElsewhere(streamer: DeltaStreamer<any>): boolean {
-  return endedElsewhere.has(streamer);
+  return endedElsewhere(streamer);
 }
 
 /**
@@ -266,7 +302,12 @@ export function abortedElsewhere(streamer: DeltaStreamer<any>): boolean {
  * optimize the data in transit.
  */
 export class DeltaStreamer<T> {
-  streamId: string | undefined;
+  // Lets the module's abortedElsewhere read the private state.
+  static {
+    endedElsewhere = (streamer) =>
+      streamer.#state.kind === "failed" && streamer.#state.elsewhere;
+  }
+
   public readonly config: {
     throttleMs: number;
     onAsyncAbort: (reason: string) => Promise<void>;
@@ -278,6 +319,11 @@ export class DeltaStreamer<T> {
         }>)
       | null;
   };
+  /** Aborted once the stream has failed and writes nothing more. */
+  public abortController: AbortController;
+  #state: StreamState;
+  // Mutations can't use timers, and end long before a stream times out.
+  readonly #heartbeats: boolean;
   #nextParts: T[] = [];
   // What the open step keeps inline of its tool results across its deltas.
   #stepResults = { bytes: MAX_STREAMED_STEP_RESULT_BYTES };
@@ -285,23 +331,9 @@ export class DeltaStreamer<T> {
   #ongoingWrite: Promise<void> | undefined;
   #flushTimer: ReturnType<typeof setTimeout> | undefined;
   #keepAliveTimer: ReturnType<typeof setTimeout> | undefined;
-  #keepAliveStopped: boolean;
-  #abortPromise: Promise<void> | undefined;
   #cursor: number = 0;
-  public abortController: AbortController;
-  /**
-   * When true, external code finishes the stream row (atomically with the
-   * message save, issue #181) and `consumeStream` must not.
-   */
-  #finishHandledExternally: boolean;
-  /**
-   * Set only where the row is finished before the source is drained. An
-   * optimization, not a race guard: `addDelta` already returns false for a
-   * non-streaming row.
-   */
-  #stoppedAccepting: boolean = false;
+  // How far consumeStream has read its source, for handOver.
   #stepEnds = 0;
-  #sourceDone = false;
   #progress: (() => void) | undefined;
 
   constructor(
@@ -339,23 +371,24 @@ export class DeltaStreamer<T> {
       compress: config.compress,
       materialize: config.materialize ?? null,
     };
-    this.#finishHandledExternally = config.finishHandledExternally ?? false;
-    this.streamId = config.streamId;
-    // Mutations can't use timers, and end long before a stream times out.
-    this.#keepAliveStopped = !("runAction" in ctx);
-    this.#keepAlive();
-    this.#nextParts = [];
     this.abortController = new AbortController();
-    this.abortController.signal.addEventListener("abort", () =>
-      this.#progress?.(),
-    );
+    this.#heartbeats = "runAction" in ctx;
+    this.#state = {
+      kind: "open",
+      row:
+        config.streamId === undefined
+          ? { kind: "none" }
+          : { kind: "created", id: config.streamId },
+      endedBy: config.finishHandledExternally === true ? "caller" : "streamer",
+    };
+    this.#keepAlive();
     if (config.abortSignal) {
       const signal = config.abortSignal;
       const abortFromSignal = () => {
         const reason = signal.reason
           ? errorToString(signal.reason)
           : "abortSignal";
-        void this.#abort(reason).catch(() => {
+        void this.fail(reason).catch(() => {
           // Best-effort cleanup — the stream timeout is the fallback.
         });
       };
@@ -369,31 +402,139 @@ export class DeltaStreamer<T> {
     }
   }
 
-  // Avoid race conditions by only creating once
-  #creatingStreamIdPromise: Promise<string> | undefined;
-  public async getStreamId() {
-    if (this.abortController.signal.aborted) {
-      await this.#abortPromise;
+  #step(event: StreamEvent): void {
+    const s = this.#state;
+    let next: StreamState = s;
+    switch (event.type) {
+      case "create":
+        if (
+          s.row.kind === "none" &&
+          (s.kind === "open" ||
+            s.kind === "handingOver" ||
+            s.kind === "handedOver")
+        ) {
+          const id = this.ctx
+            .runMutation(this.component.streams.create, {
+              ...this.metadata,
+              toolResultRows: "perResult",
+            })
+            .then((id) => {
+              this.#step({ type: "created", id });
+              return id;
+            });
+          next = { ...s, row: { kind: "creating", id } };
+        }
+        break;
+      case "created":
+        if (s.row.kind === "creating") {
+          next = { ...s, row: { kind: "created", id: event.id } };
+        }
+        break;
+      case "handOver":
+        if (s.kind === "open") next = { ...s, endedBy: "caller" };
+        break;
+      case "drain":
+        if (s.kind === "open") next = { kind: "handingOver", row: s.row };
+        break;
+      case "stopAccepting":
+        if (s.kind === "open" || s.kind === "handingOver") {
+          next = { kind: "handedOver", row: s.row };
+        }
+        break;
+      case "finish":
+        if (
+          s.kind === "open" ||
+          s.kind === "handingOver" ||
+          s.kind === "handedOver"
+        ) {
+          next =
+            s.row.kind === "none"
+              ? { kind: "finished", row: s.row }
+              : {
+                  kind: "finishing",
+                  row: s.row,
+                  done: Promise.resolve().then(() => this.#finishRow()),
+                };
+        }
+        break;
+      case "finished":
+        if (s.kind === "finishing") next = { kind: "finished", row: s.row };
+        break;
+      case "fail":
+        if (
+          s.kind === "open" ||
+          s.kind === "handingOver" ||
+          s.kind === "handedOver" ||
+          s.kind === "finishing"
+        ) {
+          const done = Promise.resolve().then(() =>
+            this.#failRow(event.reason, true),
+          );
+          // Parts held for the next delta are written before the row fails.
+          next =
+            this.#nextParts.length > 0
+              ? { kind: "draining", row: s.row, done }
+              : { kind: "failed", row: s.row, elsewhere: false, done };
+        }
+        break;
+      case "writeFailed":
+        // Nothing is written after a failed write, even by a failure draining
+        // the parts it holds: the failed range would be a gap in the stream.
+        if (s.kind === "draining") {
+          next = { ...s, kind: "failed", elsewhere: event.elsewhere };
+        } else if (s.kind === "failed") {
+          next = { ...s, elsewhere: s.elsewhere || event.elsewhere };
+        } else if (s.kind !== "finished") {
+          next = {
+            kind: "failed",
+            row: s.row,
+            elsewhere: event.elsewhere,
+            done: Promise.resolve().then(() =>
+              this.#failRow(event.reason, false),
+            ),
+          };
+        }
+        break;
+      case "drained":
+        if (s.kind === "draining") {
+          next = { ...s, kind: "failed", elsewhere: false };
+        }
+        break;
+    }
+    if (next === s) return;
+    this.#state = next;
+    if (s.kind === "open" && next.kind !== "open") {
+      if (this.#keepAliveTimer) clearTimeout(this.#keepAliveTimer);
+      this.#cancelScheduledFlush();
+      this.#progress?.();
+    }
+    if (next.kind === "failed") this.abortController.abort();
+    if (event.type === "created") this.#keepAlive();
+  }
+
+  /** The stream's ID, once its row is created. */
+  get streamId(): string | undefined {
+    const row = this.#state.row;
+    return row.kind === "created" ? row.id : undefined;
+  }
+
+  public async getStreamId(): Promise<string> {
+    const s = this.#state;
+    if (s.kind === "failed") {
+      await s.done;
       throw new Error("Cannot create a stream after it has been aborted");
     }
-    if (!this.streamId) {
-      if (!this.#creatingStreamIdPromise) {
-        this.#creatingStreamIdPromise = this.ctx.runMutation(
-          this.component.streams.create,
-          { ...this.metadata, toolResultRows: "perResult" },
-        );
-      }
-      this.streamId = await this.#creatingStreamIdPromise;
-      this.#keepAlive();
+    this.#step({ type: "create" });
+    const row = this.#state.row;
+    if (row.kind === "none") {
+      throw new Error("Cannot create a stream after it has finished");
     }
-    return this.streamId;
+    return row.kind === "created" ? row.id : await row.id;
   }
 
   public async addParts(parts: T[]) {
-    if (this.abortController.signal.aborted) {
-      return;
-    }
-    if (this.#stoppedAccepting) {
+    const s = this.#state;
+    if (s.kind !== "open" && s.kind !== "handingOver") {
       return;
     }
     // Buffer before awaiting: a part parked in stream creation would be
@@ -402,8 +543,11 @@ export class DeltaStreamer<T> {
     const streamId = await this.getOrCreateStreamId({
       ifAborted: "returnUndefined",
     });
-    if (!streamId) return;
-    if (this.#stoppedAccepting || this.abortController.signal.aborted) {
+    const after = this.#state;
+    if (
+      streamId === undefined ||
+      (after.kind !== "open" && after.kind !== "handingOver")
+    ) {
       return;
     }
     if (
@@ -431,8 +575,7 @@ export class DeltaStreamer<T> {
       if (
         this.#ongoingWrite ||
         this.#nextParts.length === 0 ||
-        this.#stoppedAccepting ||
-        this.abortController.signal.aborted
+        this.#state.kind !== "open"
       ) {
         return;
       }
@@ -455,8 +598,11 @@ export class DeltaStreamer<T> {
   }
 
   #keepAlive(failures = 0) {
-    const streamId = this.streamId;
-    if (this.#keepAliveStopped || !streamId) return;
+    const s = this.#state;
+    if (!this.#heartbeats || s.kind !== "open" || s.row.kind !== "created") {
+      return;
+    }
+    const streamId = s.row.id;
     clearTimeout(this.#keepAliveTimer);
     this.#keepAliveTimer = setTimeout(
       () => {
@@ -469,11 +615,6 @@ export class DeltaStreamer<T> {
       },
       KEEPALIVE_RETRY_MS[failures - 1] ?? KEEPALIVE_MS,
     );
-  }
-
-  #stopKeepAlive() {
-    this.#keepAliveStopped = true;
-    if (this.#keepAliveTimer) clearTimeout(this.#keepAliveTimer);
   }
 
   public async consumeStream(stream: AsyncIterableStream<T>) {
@@ -501,18 +642,8 @@ export class DeltaStreamer<T> {
       // A provider can throw while responding to an abort. Join the durable
       // abort transition here, outside the active delta writer, before
       // preserving the provider error for the caller.
-      await this.#abort(errorToString(error)).catch(() => {});
+      await this.fail(errorToString(error)).catch(() => {});
       throw error;
-    } finally {
-      this.#sourceDone = true;
-      this.#progress?.();
-    }
-    this.#stopKeepAlive();
-    // Abort cleanup owns the terminal component transition, so consumeStream
-    // must wait for it instead of also trying to finish the stream.
-    if (this.#endsInAbort()) {
-      await this.#waitForAbortCleanup();
-      return;
     }
     // EOF is the only point where every part has actually been handed over:
     // parts sit in the AI SDK's transform and tee pipeline until the iterator
@@ -520,18 +651,20 @@ export class DeltaStreamer<T> {
     try {
       await this.#flushPendingParts();
     } catch (error) {
-      if (this.#endsInAbort()) {
-        await this.#waitForAbortCleanup();
-      }
+      await this.#waitForFailure();
       throw error;
     }
-    if (this.#endsInAbort()) {
-      await this.#waitForAbortCleanup();
-      return;
-    }
-    if (!this.#finishHandledExternally) {
-      if (failure === undefined) await this.finish();
-      else await this.fail(failure);
+    const s = this.#state;
+    if (s.kind === "open" && s.endedBy === "caller") {
+      this.#step({ type: "stopAccepting" });
+    } else if (s.kind === "open" && failure !== undefined) {
+      await this.fail(failure);
+    } else if (s.kind === "open" || s.kind === "finishing") {
+      await this.finish();
+    } else {
+      // A failure or the caller ends the row, so consumeStream waits for a
+      // failure instead of also trying to finish the stream.
+      await this.#waitForFailure();
     }
   }
 
@@ -545,17 +678,19 @@ export class DeltaStreamer<T> {
    * with `streamId`.
    */
   public async handOver(stepEnds: number): Promise<string | undefined> {
-    const signal = this.abortController.signal;
-    while (this.#stepEnds < stepEnds && !this.#sourceDone && !signal.aborted) {
+    this.#step({ type: "handOver" });
+    while (this.#stepEnds < stepEnds && this.#state.kind === "open") {
       await new Promise<void>((resolve) => (this.#progress = resolve));
     }
     this.#progress = undefined;
-    this.#finishHandledExternally = true;
     await this.flushAndStopAccepting();
+    const s = this.#state;
     // A stream aborted elsewhere is still named, so the save that hands it
     // over ends its reply as that abort left it.
-    if (this.#endsInAbort() && !abortedElsewhere(this)) return undefined;
-    await this.#creatingStreamIdPromise?.catch(() => {});
+    if (s.kind === "draining" || (s.kind === "failed" && !s.elsewhere)) {
+      return undefined;
+    }
+    if (s.row.kind === "creating") await s.row.id.catch(() => {});
     return this.streamId;
   }
 
@@ -564,7 +699,7 @@ export class DeltaStreamer<T> {
    * resolves no delta write is outstanding and #nextParts is empty.
    */
   async #flushPendingParts(): Promise<void> {
-    while (!this.abortController.signal.aborted) {
+    while (this.#state.kind !== "failed") {
       const inFlight = this.#ongoingWrite;
       await inFlight;
       // #sendDelta reassigns #ongoingWrite from its own tail, so a write can
@@ -595,10 +730,9 @@ export class DeltaStreamer<T> {
    * duration of the drain, which drops more of the tail than it saves.
    */
   public async flushAndStopAccepting(): Promise<void> {
-    this.#stopKeepAlive();
-    this.#cancelScheduledFlush();
+    this.#step({ type: "drain" });
     await this.#flushPendingParts();
-    this.#stoppedAccepting = true;
+    this.#step({ type: "stopAccepting" });
   }
 
   /**
@@ -615,13 +749,15 @@ export class DeltaStreamer<T> {
     if (options?.ifAborted !== "returnUndefined") {
       return this.getStreamId();
     }
-    if (this.abortController.signal.aborted) {
-      await this.#abortPromise;
+    const before = this.#state;
+    if (before.kind === "failed") {
+      await before.done;
       return undefined;
     }
     const streamId = await this.getStreamId();
-    if (this.abortController.signal.aborted) {
-      await this.#abortPromise;
+    const after = this.#state;
+    if (after.kind === "failed") {
+      await after.done;
       return undefined;
     }
     return streamId;
@@ -637,7 +773,7 @@ export class DeltaStreamer<T> {
 
   async #sendDelta() {
     this.#cancelScheduledFlush();
-    if (this.abortController.signal.aborted) {
+    if (this.#state.kind === "failed") {
       return;
     }
     let success: boolean;
@@ -658,20 +794,17 @@ export class DeltaStreamer<T> {
         (sent) => this.ctx.runMutation(this.component.streams.addDelta, sent),
       );
     } catch (e) {
-      await this.#abortDelta(errorToString(e));
+      await this.#writeFailed(errorToString(e), false);
       return;
     }
     if (!success) {
       // A #sendDelta racing the inline save on the returnImmediately path
       // will get `success === false` because the stream row is already
-      // "finished". That's a benign late-write miss, not a failure —
-      // don't convert it into an abort. An abort writing its held parts
-      // stops accepting too, but there a refusal means the row ended elsewhere.
-      if (this.#stoppedAccepting && !this.#abortPromise) {
+      // "finished". That's a benign late-write miss, not a failure.
+      if (this.#state.kind === "handedOver") {
         return;
       }
-      endedElsewhere.add(this);
-      await this.#abortDelta(await this.#abortReason());
+      await this.#writeFailed(await this.#abortReason(), true);
       return;
     }
     this.#keepAlive();
@@ -735,11 +868,12 @@ export class DeltaStreamer<T> {
     const parts = this.config.compress
       ? this.config.compress(materialized.parts)
       : materialized.parts;
-    if (!this.streamId) {
+    const streamId = this.streamId;
+    if (streamId === undefined) {
       throw new Error("Creating a delta before the stream is created");
     }
     return {
-      streamId: this.streamId,
+      streamId,
       start,
       end,
       parts,
@@ -749,117 +883,100 @@ export class DeltaStreamer<T> {
     };
   }
 
-  public async finish() {
-    this.#stopKeepAlive();
-    this.#cancelScheduledFlush();
-    if (this.#creatingStreamIdPromise) {
-      this.streamId ??= await this.#creatingStreamIdPromise.catch(
-        () => undefined,
-      );
+  public async finish(): Promise<void> {
+    this.#step({ type: "finish" });
+    const s = this.#state;
+    if (s.kind === "finishing") {
+      await s.done;
+    } else {
+      await this.#waitForFailure();
     }
-    if (!this.streamId) {
+  }
+
+  public async fail(reason: string): Promise<void> {
+    this.#step({ type: "fail", reason });
+    const s = this.#state;
+    if (s.kind === "draining" || s.kind === "failed") {
+      await s.done;
+    }
+  }
+
+  async #finishRow(): Promise<void> {
+    const row = this.#state.row;
+    if (row.kind === "creating") await row.id.catch(() => {});
+    const streamId = this.streamId;
+    if (streamId === undefined) {
+      this.#step({ type: "finished" });
       return;
     }
     try {
       await this.#flushPendingParts();
     } catch (error) {
-      if (this.#endsInAbort()) {
-        await this.#waitForAbortCleanup();
-      }
+      await this.#waitForFailure();
       throw error;
     }
-    if (this.#endsInAbort()) {
-      await this.#waitForAbortCleanup();
+    if (this.#state.kind !== "finishing") {
+      await this.#waitForFailure();
       return;
     }
-    await this.ctx.runMutation(this.component.streams.finish, {
-      streamId: this.streamId,
-    });
+    await this.ctx.runMutation(this.component.streams.finish, { streamId });
+    this.#step({ type: "finished" });
   }
 
-  public async fail(reason: string) {
-    await this.#abort(reason);
-  }
-
-  async #abortDelta(reason: string) {
-    // Nothing is written after a failed write, even by an abort draining the
-    // parts it holds: the failed range would be a gap in the stream.
-    this.abortController.abort();
+  async #writeFailed(reason: string, elsewhere: boolean) {
+    const before = this.#state.kind;
+    this.#step({ type: "writeFailed", reason, elsewhere });
+    const after = this.#state;
     let callbackFailure: { error: unknown } | undefined;
     try {
       await this.config.onAsyncAbort(reason);
     } catch (error) {
       callbackFailure = { error };
     }
-    if (!this.#abortPromise) {
-      try {
-        await this.#abort(reason, false);
-      } catch {
-        // The stream timeout is the bounded cleanup fallback.
-      }
+    if (
+      after.kind === "failed" &&
+      before !== "draining" &&
+      before !== "failed"
+    ) {
+      // The stream timeout is the bounded cleanup fallback.
+      await after.done.catch(() => {});
     }
     if (callbackFailure) throw callbackFailure.error;
   }
 
-  // The stream ends in an abort once one begins or a write fails. An abort
-  // holding parts signals only after writing them, so the signal can't tell.
-  #endsInAbort() {
-    return (
-      this.abortController.signal.aborted || this.#abortPromise !== undefined
-    );
-  }
-
-  // Parts held for the next delta are written before the stream ends, unless
-  // a failed write is what ends it.
-  #abort(reason: string, waitForOngoingWrite = true): Promise<void> {
-    if (!this.#abortPromise) {
-      this.#stopKeepAlive();
-      this.#cancelScheduledFlush();
-      const held = waitForOngoingWrite && this.#nextParts.length > 0;
-      if (held) this.#stoppedAccepting = true;
-      else this.abortController.abort();
-      this.#abortPromise = this.#abortCreatedStream(
-        reason,
-        waitForOngoingWrite,
-        held,
-      );
-    }
-    return this.#abortPromise;
-  }
-
-  async #waitForAbortCleanup() {
-    let writeFailure: { error: unknown } | undefined;
+  // Resolves at once unless the stream is failing.
+  async #waitForFailure() {
+    const s = this.#state;
+    if (s.kind !== "draining" && s.kind !== "failed") return;
+    let failure: { error: unknown } | undefined;
     try {
       await this.#ongoingWrite;
     } catch (error) {
-      writeFailure = { error };
+      failure = { error };
     }
     try {
-      await this.#abortPromise;
+      await s.done;
     } catch (error) {
-      writeFailure ??= { error };
+      failure ??= { error };
     }
-    if (writeFailure) throw writeFailure.error;
+    if (failure) throw failure.error;
   }
 
-  async #abortCreatedStream(
-    reason: string,
-    waitForOngoingWrite: boolean,
-    held: boolean,
-  ) {
+  async #failRow(reason: string, waitForOngoingWrite: boolean) {
     let writeFailure: { error: unknown } | undefined;
+    const held = this.#state.kind === "draining";
     if (held) {
       try {
         await this.#flushPendingParts();
       } catch (error) {
         writeFailure = { error };
       }
-      this.abortController.abort();
+      this.#step({ type: "drained" });
     }
-    if (this.#creatingStreamIdPromise) {
-      this.streamId ??= await this.#creatingStreamIdPromise;
-    }
-    if (!this.streamId) return;
+    const row = this.#state.row;
+    if (row.kind === "creating") await row.id;
+    const streamId = this.streamId;
+    if (streamId === undefined) return;
     if (waitForOngoingWrite && !held) {
       try {
         await this.#ongoingWrite;
@@ -867,17 +984,17 @@ export class DeltaStreamer<T> {
         writeFailure = { error };
       }
     }
-    let abortFailure: { error: unknown } | undefined;
+    let failFailure: { error: unknown } | undefined;
     try {
       await this.ctx.runMutation(this.component.streams.fail, {
-        streamId: this.streamId,
+        streamId,
         reason,
       });
     } catch (error) {
-      abortFailure = { error };
+      failFailure = { error };
     }
     if (writeFailure) throw writeFailure.error;
-    if (abortFailure) throw abortFailure.error;
+    if (failFailure) throw failFailure.error;
   }
 }
 
