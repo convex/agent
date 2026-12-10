@@ -733,7 +733,8 @@ export function replayedExecution(replay: CallReplay): ReplayedExecution {
 /**
  * A saved result as the call's execute gives it back. An error returns too:
  * the SDK formats a thrown error itself, without toModelOutput, which gives
- * the model the saved output.
+ * the model the saved output. The replayed step then makes its result an
+ * error again, in start.ts's restoreSavedStep.
  */
 function savedExecution(output: ToolResultOutput): ReplayedExecution {
   switch (output.type) {
@@ -1036,7 +1037,11 @@ type ApprovalArgs = Parameters<typeof resolveToolApproval<ToolSet, Context>>[0];
  * app configured it. A saved denial is
  * given again, so the SDK sends the model that denial instead of running the
  * call's execute, and a call that asked keeps asking, under its saved
- * approval id, whatever the app's configuration now says.
+ * approval id, whatever the app's configuration now says. A call to a tool
+ * without an execute never asks: the client's output is its only result, and
+ * approving it would run nothing, so a request for it could never be
+ * answered. As `createTool` refuses `needsApproval` on such a tool, a
+ * toolApproval that asks for one fails the step before it is saved.
  */
 export function replayedToolApproval(
   generation: GenerationState,
@@ -1059,8 +1064,26 @@ export function replayedToolApproval(
         return { type: "user-approval" };
       case "none":
       case "awaitingOutput":
-      case "claimed":
-        return resolveToolApproval({ ...request, toolApproval });
+      case "claimed": {
+        const status = await resolveToolApproval({ ...request, toolApproval });
+        const { toolCall, tools } = request;
+        const tool =
+          tools !== undefined && Object.hasOwn(tools, toolCall.toolName)
+            ? tools[toolCall.toolName]
+            : undefined;
+        if (
+          status.type === "user-approval" &&
+          toolCall.providerExecuted !== true &&
+          tool !== undefined &&
+          tool.execute === undefined
+        ) {
+          throw new Error(
+            `The tool ${toolCall.toolName} has no execute, so a call to it can't wait for approval, as toolApproval asked.` +
+              " Ask the user in the client before calling addToolOutput.",
+          );
+        }
+        return status;
+      }
     }
   };
 }
