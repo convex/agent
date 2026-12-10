@@ -1709,4 +1709,113 @@ describe("search.ts", () => {
 
     expect(await fetch(messages[0]._id)).toEqual(await fetch(deleted[0]._id));
   });
+
+  it("leaves failed and stopped replies out of text search results", async () => {
+    const threadId = await createTestThread("me");
+    await t.run((mutCtx) =>
+      saveMessages(mutCtx, components.agent, {
+        threadId,
+        userId: "me",
+        messages: [
+          { role: "user", content: "What is the zebra code?" },
+          { role: "assistant", content: "The zebra code is WRONG-" },
+        ],
+        metadata: [{}, { status: "failed", error: "provider failed" }],
+      }),
+    );
+
+    const found = await fetchContextMessages(ctx, components.agent, {
+      userId: undefined,
+      threadId,
+      searchText: "zebra code",
+      contextOptions: {
+        recentMessages: 0,
+        searchOptions: { textSearch: true, limit: 10 },
+      },
+    });
+    expect(found.map((m) => [m.status, m.text])).toEqual([
+      ["success", "What is the zebra code?"],
+    ]);
+  });
+
+  it("searches nothing for a prompt with no text, like an image alone", async () => {
+    const threadId = await createTestThread("me");
+    await createTestMessages(threadId, "me", [
+      { role: "user", content: "earlier question", order: 0 },
+    ]);
+
+    const result = await fetchContextWithPrompt(ctx, components.agent, {
+      userId: "me",
+      threadId,
+      agentName: "test-agent",
+      usageHandler: undefined,
+      callSettings: {},
+      prompt: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "image",
+              image: new URL("https://example.com/cat.png"),
+              mediaType: "image/png",
+            },
+          ],
+        },
+      ],
+      messages: undefined,
+      promptMessageId: undefined,
+      contextOptions: {
+        recentMessages: 0,
+        searchOptions: { textSearch: true, limit: 5 },
+      },
+    });
+    expect(result.messages).toHaveLength(1);
+    expect(result.messages[0].role).toBe("user");
+  });
+
+  it("keeps each thread's turns together when searching other threads", async () => {
+    const save = async (content: string[]) => {
+      const threadId = await createTestThread("me");
+      await t.run((mutCtx) =>
+        saveMessages(mutCtx, components.agent, {
+          threadId,
+          userId: "me",
+          messages: [
+            { role: "user", content: content[0] },
+            { role: "assistant", content: content[1] },
+          ],
+        }),
+      );
+      return threadId;
+    };
+    const a = await save([
+      "How do otters sleep?",
+      "Otters sleep holding hands.",
+    ]);
+    const b = await save(["Where do otters live?", "Otters live in rivers."]);
+    const current = await createTestThread("me");
+
+    const found = await fetchContextMessages(ctx, components.agent, {
+      userId: "me",
+      threadId: current,
+      searchText: "otters",
+      contextOptions: {
+        recentMessages: 0,
+        searchOtherThreads: true,
+        searchOptions: { textSearch: true, limit: 10 },
+      },
+    });
+    const threads = found.map((m) => m.threadId);
+    expect(found).toHaveLength(4);
+    expect([
+      [a, a, b, b],
+      [b, b, a, a],
+    ]).toContainEqual(threads);
+    expect(found.map((m) => m.message?.role)).toEqual([
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+    ]);
+  });
 });

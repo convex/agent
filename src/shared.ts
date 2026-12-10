@@ -182,6 +182,26 @@ export function sorted<T extends { order: number; stepOrder: number }>(
   );
 }
 
+/**
+ * Search results in the order the model reads them: each thread's messages
+ * together and in order, threads in the order they first appear. Given hits
+ * ranked best first, threads come in order of their best hit.
+ */
+export function sortedByThread<
+  T extends { threadId: string; order: number; stepOrder: number },
+>(messages: T[]): T[] {
+  const rank = new Map<string, number>();
+  for (const m of messages) {
+    if (!rank.has(m.threadId)) rank.set(m.threadId, rank.size);
+  }
+  return [...messages].sort(
+    (a, b) =>
+      rank.get(a.threadId)! - rank.get(b.threadId)! ||
+      a.order - b.order ||
+      a.stepOrder - b.stepOrder,
+  );
+}
+
 export type ModelOrMetadata =
   | string
   | ({ provider: string } & ({ modelId: string } | { model: string }));

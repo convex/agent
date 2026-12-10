@@ -3633,8 +3633,8 @@ describe("context reads treat another thread's message like a missing one", () =
 
     expect(await search(own)).toMatchObject([
       { text: "apples one" },
-      { text: "apples secret" },
       { text: "apples two" },
+      { text: "apples secret" },
       { text: "apples later" },
     ]);
     expect(await search(stranger)).toEqual(await search(missing));
