@@ -11,8 +11,8 @@ Before, those calls threw "already handled".
 An approval request in a failed step can no longer be decided: the decision is
 rejected with an error saying the step failed, and the turn's automatic retry
 runs as usual. Before, the decision replaced the live turn with one that could
-never answer. Sending an output for a call in a failed step is rejected the
-same way, and a turn no longer starts at a failed message.
+never answer. Sending an output for a call in a failed step is rejected the same
+way, and a turn no longer starts at a failed message.
 
 Behavior change: a durable turn whose last step asks for approval of a
 provider-executed tool call now waits for that decision, as a plain generation
