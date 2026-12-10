@@ -578,7 +578,7 @@ test("a failed step's approval request can't be decided, and its turn runs again
     effects,
     endings: endings().map((e) => [e.promptMessageId, e.outcome]),
   }).toEqual({
-    refused: expect.stringContaining("was not found"),
+    refused: expect.stringContaining("is in a failed step"),
     effects: ["refund"],
     endings: [[s.promptMessageId, "answered"]],
   });

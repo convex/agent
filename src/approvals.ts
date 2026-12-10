@@ -143,8 +143,21 @@ export async function planToolCallResponses(
         }
       }
     }
-    // A failed message is in no prompt, so it doesn't continue its step.
-    if (doc.status !== "failed") continuedOrders.add(doc.order);
+    if (doc.status === "failed") {
+      for (const part of content) {
+        if (
+          (part.type === "tool-approval-request" &&
+            pendingApprovals.has(part.approvalId)) ||
+          (part.type === "tool-call" && pendingCalls.has(part.toolCallId))
+        ) {
+          throw new Error(
+            `${part.type === "tool-call" ? `Tool call ${part.toolCallId}` : `Approval request ${part.approvalId}`} is in a failed step: the model will never see its answer`,
+          );
+        }
+      }
+    } else {
+      continuedOrders.add(doc.order);
+    }
     if (pendingApprovals.size === 0 && pendingCalls.size === 0) break;
   }
 
