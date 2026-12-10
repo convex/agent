@@ -4254,6 +4254,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               toolName: string;
               type: "tool-result";
             };
+            rawOutput?: {
+              providerOptions?: Record<string, Record<string, any>>;
+              type: "text";
+              value: string;
+            };
             tool?: "execute" | "mutation";
           }>;
           threadId: string;
@@ -4391,6 +4396,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               toolCallId: string;
               toolName: string;
               type: "tool-result";
+            };
+            rawOutput?: {
+              providerOptions?: Record<string, Record<string, any>>;
+              type: "text";
+              value: string;
             };
           }
         | { kind: "refused" },

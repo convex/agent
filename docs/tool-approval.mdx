@@ -157,8 +157,10 @@ retry does not run it again, and its reply is built on a result saying the call
 result, continue approvals as a durable turn with `generateAction`: see
 [Durable generations](./durable-generations.mdx). An `execute` call's run is not
 recorded, so a durable turn's retry gets the same result for it. A call whose
-result another continuation saved first reports that saved, model-facing output
-in its tool-result event.
+result another continuation saved first reports what the tool returned in its
+tool-result event, as JSON would round-trip it, and the model reads the saved
+`toModelOutput` result. If what the tool returned wasn't saved, as with a result
+saved by an earlier version, the event reports the model's value instead.
 
 ## Handling multiple tool calls
 
