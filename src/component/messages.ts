@@ -959,7 +959,8 @@ export async function addMessagesHandler(
     later: [],
     next: undefined,
   };
-  let insertedAny = false;
+  // The last row the save inserts at the order of the row it fills.
+  let lastAtReply: number | undefined;
   if (embeddings) {
     assert(
       embeddings.vectors.length === messages.length,
@@ -1115,15 +1116,7 @@ export async function addMessagesHandler(
       (i === messages.length - 1 && messageDoc.status === "pending"
         ? pendingMessage?.streamId
         : undefined);
-    if (linked !== undefined && linked !== streamId) {
-      const stream = await ctx.db.get("streamingMessages", linked);
-      if (stream?.savedSteps !== undefined) {
-        await ctx.db.patch("streamingMessages", linked, {
-          savedSteps: stream.savedSteps + 1,
-        });
-      }
-    }
-    insertedAny = true;
+    if (order === pendingMessage?.order) lastAtReply = stepOrder;
     const messageId = await ctx.db.insert("messages", {
       ...messageDoc,
       order,
@@ -1150,11 +1143,11 @@ export async function addMessagesHandler(
     saved.push({ kind: "insert", doc: inserted });
   }
   // Rows the save adds past its step's stand-ins come before later steps'.
-  if (insertedAny) {
+  if (lastAtReply !== undefined) {
     for (const row of standIns.later) {
-      stepOrder = incrementMessagePosition(stepOrder, "stepOrder");
+      lastAtReply = incrementMessagePosition(lastAtReply, "stepOrder");
       await writeMessage(ctx, row, {
-        stepOrder,
+        stepOrder: lastAtReply,
         filledFrom: row.filledFrom,
         fillStep: row.fillStep,
       });
@@ -1167,6 +1160,23 @@ export async function addMessagesHandler(
   for (const row of standIns.replaced) {
     await deleteMessage(ctx, row);
     saved.push({ kind: "delete", doc: row });
+  }
+  // A save of the step a stream's row holds, linked or ended by a stop,
+  // saves that step of the stream. A stand-in's step was counted by the fill
+  // that wrote it.
+  const carried =
+    messages.length === 0 || pendingMessage?.filledFrom !== undefined
+      ? undefined
+      : (pendingMessage?.streamId ??
+        pendingMessage?.fillFrom ??
+        finishing?._id);
+  if (carried !== undefined) {
+    const stream = await ctx.db.get("streamingMessages", carried);
+    if (stream?.savedSteps !== undefined) {
+      await ctx.db.patch("streamingMessages", carried, {
+        savedSteps: stream.savedSteps + 1,
+      });
+    }
   }
   await orders.save();
   // Atomically finish the stream if requested, preventing UI flickering
@@ -1751,8 +1761,13 @@ export const _recoverReply = internalMutation({
   ) => {
     const message = await ctx.db.get("messages", messageId);
     assert(message, `Message ${messageId} not found`);
-    const { messages, steps, materializationFailures, streamsToRelease } =
-      await getStreamingMessagesWithMetadata(ctx, message, result, streams);
+    const {
+      messages,
+      steps,
+      materializationFailures,
+      streamsToRelease,
+      stepCounts,
+    } = await getStreamingMessagesWithMetadata(ctx, message, result, streams);
     if (materializationFailures.length > 0) {
       throw new Error(
         `Failed to materialize persisted assistant streams: ${JSON.stringify(materializationFailures)}`,
@@ -1780,6 +1795,13 @@ export const _recoverReply = internalMutation({
       },
       message,
     );
+    // Every step the streams carried is written now, or never will be.
+    for (const { streamId, steps } of stepCounts) {
+      const stream = (await ctx.db.get("streamingMessages", streamId))!;
+      await ctx.db.patch("streamingMessages", streamId, {
+        savedSteps: Math.max(stream.savedSteps ?? 0, steps),
+      });
+    }
     await releaseStreamFileOwnershipByIds(ctx, streamsToRelease);
     return saved.messages;
   },

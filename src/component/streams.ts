@@ -1194,6 +1194,8 @@ export async function getStreamingMessagesWithMetadata(
     reason: string;
   }>;
   streamsToRelease: Id<"streamingMessages">[];
+  // How many steps each stream that counts its saved steps carried.
+  stepCounts: { streamId: Id<"streamingMessages">; steps: number }[];
 }> {
   const streamingMessages = streams
     ? (
@@ -1207,6 +1209,7 @@ export async function getStreamingMessagesWithMetadata(
     steps: [],
     materializationFailures: [{ streamId, reason }],
     streamsToRelease: [],
+    stepCounts: [],
   });
   if (streamingMessages.length > MAX_MATERIALIZATION_STREAMS) {
     return failure(
@@ -1219,6 +1222,7 @@ export async function getStreamingMessagesWithMetadata(
   const messages: MessageWithMetadataInternal[] = [];
   const steps: (number | undefined)[] = [];
   const streamsToRelease: Id<"streamingMessages">[] = [];
+  const stepCounts: { streamId: Id<"streamingMessages">; steps: number }[] = [];
   for (const streamingMessage of streamingMessages) {
     try {
       // Iterated, not paginated: finalizeMessage reads these under a
@@ -1240,16 +1244,23 @@ export async function getStreamingMessagesWithMetadata(
         deltas.push(delta);
       }
       const { parts } = collectContiguousStreamParts(deltas);
-      const projected = projectPersistedUIMessageChunkSteps(
+      const bySteps = projectPersistedUIMessageChunkSteps(
         publicStreamMessage(streamingMessage),
         parts,
         metadata,
         streamingMessage.fileRefs,
         streamingMessage.toolResultRows === "perResult",
-      ).flatMap((stepMessages, step) =>
+      );
+      const projected = bySteps.flatMap((stepMessages, step) =>
         stepMessages.map((message) => ({ message, step })),
       );
       const { savedSteps } = streamingMessage;
+      if (savedSteps !== undefined) {
+        stepCounts.push({
+          streamId: streamingMessage._id,
+          steps: bySteps.length,
+        });
+      }
       // A stream that doesn't count its saved steps had one message saved
       // per stepOrder up to the reply's.
       const unsaved =
@@ -1268,5 +1279,11 @@ export async function getStreamingMessagesWithMetadata(
       );
     }
   }
-  return { messages, steps, materializationFailures: [], streamsToRelease };
+  return {
+    messages,
+    steps,
+    materializationFailures: [],
+    streamsToRelease,
+    stepCounts,
+  };
 }
