@@ -12,7 +12,7 @@ import {
   DEFAULT_RECENT_MESSAGES,
   extractText,
   isTool,
-  sorted,
+  sortedByThread,
   stepWaits,
   withDerivedReasoning,
   type StepWaits,
@@ -2586,6 +2586,30 @@ export const getSavedMessages = query({
   returns: v.union(v.null(), v.array(vMessageDoc)),
 });
 
+/**
+ * Whether a message can come back from search: the same rows the recent
+ * window reads. Surrounding ranges read them through the
+ * threadId_status_tool_order_stepOrder index instead.
+ */
+function searchable(message: Doc<"messages">) {
+  return message.status === "success" && !message.tool;
+}
+
+/**
+ * Whether a hit comes before the message being searched for. Orders of
+ * different threads are independent, so another thread's hits all count.
+ */
+function precedes(
+  message: Doc<"messages">,
+  target: Doc<"messages"> | null | undefined,
+) {
+  if (!target || message.threadId !== target.threadId) return true;
+  return (
+    message.order < target.order ||
+    (message.order === target.order && message.stepOrder < target.stepOrder)
+  );
+}
+
 export const searchMessages = action({
   args: {
     threadId: v.optional(v.id("threads")),
@@ -2678,7 +2702,7 @@ export const searchMessages = action({
       );
       return messages;
     }
-    return textSearchMessages?.flat() ?? [];
+    return sortedByThread(textSearchMessages ?? []);
   },
 });
 
@@ -2719,37 +2743,24 @@ export const _fetchSearchMessages = internalQuery({
             )
             // eslint-disable-next-line @convex-dev/no-filter-in-query -- We do not expect many messages with the same embeddingId for different users / threads
             .filter((q) =>
-              q.and(
-                q.eq(q.field("status"), "success"),
-                searchAllMessagesForUserId
-                  ? q.eq(q.field("userId"), searchAllMessagesForUserId)
-                  : q.eq(q.field("threadId"), threadId),
-              ),
+              searchAllMessagesForUserId
+                ? q.eq(q.field("userId"), searchAllMessagesForUserId)
+                : q.eq(q.field("threadId"), threadId),
             )
             .first(),
         ),
       )
     )
-      .filter((m): m is Doc<"messages"> => {
-        if (m === undefined || m === null || m.tool) return false;
-        if (!beforeMessage) return true;
-        // The order filter is only meaningful within the same thread.
-        // Messages from other threads have independent order sequences.
-        if (m.threadId !== beforeMessage.threadId) return true;
-        return (
-          m.order < beforeMessage.order ||
-          (m.order === beforeMessage.order &&
-            m.stepOrder < beforeMessage.stepOrder)
-        );
-      })
+      .filter(
+        (m): m is Doc<"messages"> =>
+          !!m && searchable(m) && precedes(m, beforeMessage),
+      )
       .map(publicMessage);
+    // Hits are ranked best first: vector hits, then the remaining text hits.
     messages.push(...(args.textSearchMessages ?? []));
-    // TODO: prioritize more recent messages
-    messages = sorted(messages);
     messages = messages.slice(0, args.limit);
-    // Fetch the surrounding messages
     if (!threadId) {
-      return messages;
+      return sortedByThread(messages);
     }
     const included: Record<string, Set<number>> = {};
     for (const m of messages) {
@@ -2802,12 +2813,11 @@ export const _fetchSearchMessages = internalQuery({
         messages.push(publicMessage(r));
       }
     }
-    return sorted(messages);
+    return sortedByThread(messages);
   },
 });
 
-// returns ranges of messages in order of text search relevance,
-// excluding duplicates in later ranges.
+// returns searchable messages in order of text search relevance.
 export const textSearch = query({
   args: {
     threadId: v.optional(v.id("threads")),
@@ -2834,41 +2844,29 @@ export const textSearch = query({
       console.warn("No text to search", targetMessage, args.text);
       return [];
     }
-    // When searching across threads (searchAllMessagesForUserId), the
-    // targetMessage's order is only meaningful within its own thread, so we
-    // can't apply it as a database-level filter. We still apply it post-fetch
-    // for same-thread results below.
-    const restrictOrderInDb = !args.searchAllMessagesForUserId && targetMessage;
-    const messages = await ctx.db
+    const hits = await ctx.db
       .query("messages")
-      .withSearchIndex("text_search", (q) =>
-        args.searchAllMessagesForUserId
+      .withSearchIndex("text_search", (q) => {
+        const scoped = args.searchAllMessagesForUserId
           ? q.search("text", text).eq("userId", args.searchAllMessagesForUserId)
-          : q.search("text", text).eq("threadId", args.threadId!),
+          : q.search("text", text).eq("threadId", args.threadId!);
+        return scoped.eq("status", "success").eq("tool", false);
+      })
+      // eslint-disable-next-line @convex-dev/no-filter-in-query -- a search index filters by equality only, and this is the same rule as `precedes`
+      .filter((q) =>
+        targetMessage
+          ? q.or(
+              q.neq(q.field("threadId"), targetMessage.threadId),
+              q.lt(q.field("order"), targetMessage.order),
+              q.and(
+                q.eq(q.field("order"), targetMessage.order),
+                q.lt(q.field("stepOrder"), targetMessage.stepOrder),
+              ),
+            )
+          : true,
       )
-      // Just in case tool messages slip through
-      // eslint-disable-next-line @convex-dev/no-filter-in-query -- we can't do this in the search index, but text search ideally isn't for really old orders
-      .filter((q) => {
-        const qq = q.eq(q.field("tool"), false);
-        if (restrictOrderInDb) {
-          return q.and(qq, q.lte(q.field("order"), targetMessage.order));
-        }
-        return qq;
-      })
       .take(args.limit);
-    return messages
-      .filter((m) => {
-        if (!targetMessage) return true;
-        // Order is only meaningful within the same thread; cross-thread
-        // results have independent order sequences and should pass through.
-        if (m.threadId !== targetMessage.threadId) return true;
-        return (
-          m.order < targetMessage.order ||
-          (m.order === targetMessage.order &&
-            m.stepOrder < targetMessage.stepOrder)
-        );
-      })
-      .map(publicMessage);
+    return hits.map(publicMessage);
   },
   returns: v.array(vMessageDoc),
 });

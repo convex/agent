@@ -203,7 +203,7 @@ export const schema = defineSchema({
     // Allows text search on message content
     .searchIndex("text_search", {
       searchField: "text",
-      filterFields: ["userId", "threadId"],
+      filterFields: ["userId", "threadId", "status", "tool"],
     })
     // Allows finding messages by vector embedding id
     .index("embeddingId_threadId", ["embeddingId", "threadId"]),
