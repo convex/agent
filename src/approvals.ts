@@ -6,7 +6,7 @@ import {
   withToolDetails,
   type ToolDetails,
 } from "./streaming/toolDetails.js";
-import { stepWaits } from "./shared.js";
+import { sorted, stepWaits } from "./shared.js";
 
 export type ToolCallApprovalDecision = {
   approvalId: string;
@@ -71,7 +71,9 @@ export async function planToolCallResponses(
       ? doc.message.content
       : [];
     if (doc.status === "success") {
-      const waits = stepWaits(read.filter((row) => row.order === doc.order));
+      const waits = stepWaits(
+        sorted(read.filter((row) => row.order === doc.order)),
+      );
       const providerCalls = new Set(
         content.flatMap((part) =>
           part.type === "tool-call" && part.providerExecuted

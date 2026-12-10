@@ -965,6 +965,43 @@ test("a later step's call reusing the id of the approved call its own continuati
   });
 });
 
+test("a sibling's continuation reusing an undecided call's id leaves that call's approval to decide", async () => {
+  const { approvalIds, respond, continueAt, results } = await requested([
+    "book",
+    "lamp",
+  ]);
+  const lamp = await respond([{ approvalId: approvalIds[1], approved: true }]);
+  await continueAt(
+    lamp.messageId,
+    mockModel({
+      contentSteps: [
+        [
+          {
+            type: "tool-call",
+            toolCallId: "c0",
+            toolName: "note",
+            input: JSON.stringify({ text: "x" }),
+          },
+        ],
+        [{ type: "text", text: "Waiting on the book." }],
+      ],
+    }),
+  );
+  const book = await respond([{ approvalId: approvalIds[0], approved: true }]);
+  await continueAt(book.messageId);
+  expect({
+    placed,
+    saved: outputs(await results()),
+  }).toEqual({
+    placed: ["lamp", "book"],
+    saved: [
+      { id: "c1", output: { type: "text", value: "placed lamp" } },
+      { id: "c0", output: { type: "text", value: "noted x" } },
+      ...placedBook,
+    ],
+  });
+});
+
 test("agent.start args reused with the caller's own onStart run the approved call once, and refuse the later call", async () => {
   const { t, threadId, messageId } = await approved();
   const model = mockModel({

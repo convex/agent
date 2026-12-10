@@ -44,9 +44,12 @@ export type StepWaits =
   | { kind: "awaitsOutput"; outputs: Set<string> };
 
 /**
- * What a step waits on, over all of its rows: the step's own and those saved
- * after it, its decisions and outputs. Only a `success` row holds a request,
- * a call, or an answer: a pending or failed one is in no prompt. A request a
+ * What a step waits on, over all of its rows in order: the step's own and
+ * those saved after it, its decisions and outputs. Only a `success` row holds
+ * a request, a call, or an answer: a pending or failed one is in no prompt.
+ * A model may reuse a call's id in a later step, so a request or result
+ * belongs to the latest call before it with its id, as in the continuation's
+ * context: a later call's result never answers an earlier call. A request a
  * policy decided is saved with its response in the step's tool row. A call
  * without a tool result waits for the client's output when it asked nothing,
  * or a policy approved it: the AI SDK ran no execute for it. A call a user
@@ -58,44 +61,57 @@ export function stepWaits(
   const parts = partsOf(
     rows.filter((row) => row.status === "success").map((row) => row.message),
   );
-  const results = new Set<string | undefined>();
+  type Call = {
+    call?: MessagePartLike;
+    request?: MessagePartLike;
+    answered: boolean;
+  };
+  const calls: Call[] = [];
+  const latest = new Map<string | undefined, Call>();
   const responses = new Map<string | undefined, boolean | undefined>();
-  const requests = new Map<string | undefined, MessagePartLike>();
   for (const part of parts) {
-    if (part.type === "tool-result") results.add(part.toolCallId);
-    if (part.type === "tool-approval-response") {
-      responses.set(part.approvalId, part.approved);
-    }
-    if (part.type === "tool-approval-request") {
-      requests.set(part.toolCallId, part);
+    switch (part.type) {
+      case "tool-call": {
+        const call: Call = { call: part, answered: false };
+        calls.push(call);
+        latest.set(part.toolCallId, call);
+        break;
+      }
+      case "tool-approval-request": {
+        let call = latest.get(part.toolCallId);
+        if (call === undefined) {
+          call = { answered: false };
+          calls.push(call);
+          latest.set(part.toolCallId, call);
+        }
+        call.request = part;
+        break;
+      }
+      case "tool-result": {
+        const call = latest.get(part.toolCallId);
+        if (call !== undefined) call.answered = true;
+        break;
+      }
+      case "tool-approval-response":
+        responses.set(part.approvalId, part.approved);
+        break;
     }
   }
   const approvals = new Map<string, string>();
-  for (const part of parts) {
-    if (
-      part.type === "tool-approval-request" &&
-      !responses.has(part.approvalId) &&
-      !results.has(part.toolCallId)
-    ) {
-      approvals.set(part.approvalId!, part.toolCallId!);
-    }
-  }
   const outputs = new Set<string>();
-  for (const part of parts) {
-    if (
-      part.type !== "tool-call" ||
-      part.providerExecuted === true ||
-      results.has(part.toolCallId)
-    ) {
-      continue;
+  for (const { call, request, answered } of calls) {
+    if (answered) continue;
+    if (request !== undefined && !responses.has(request.approvalId)) {
+      approvals.set(request.approvalId!, request.toolCallId!);
     }
-    const request = requests.get(part.toolCallId);
     if (
-      request === undefined ||
-      (request.isAutomatic === true &&
-        responses.get(request.approvalId) === true)
+      call !== undefined &&
+      call.providerExecuted !== true &&
+      (request === undefined ||
+        (request.isAutomatic === true &&
+          responses.get(request.approvalId) === true))
     ) {
-      outputs.add(part.toolCallId!);
+      outputs.add(call.toolCallId!);
     }
   }
   if (approvals.size > 0) return { kind: "awaitsApproval", approvals, outputs };

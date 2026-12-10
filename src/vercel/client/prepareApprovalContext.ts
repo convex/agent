@@ -318,9 +318,9 @@ function partsOf(messages: ModelMessage[]): (AssistantPart | ToolPart)[] {
 
 // The approval each part of the stored context belongs to, aligned with its
 // content. A model may reuse a toolCallId in a later step, so a call belongs
-// to the next request for its id that comes before any result for it (or else
-// the latest one), a result belongs to the latest request for its id, and one
-// with no such request is ordinary history.
+// to the next request for its id that comes before any result for it, a
+// result belongs to the latest call for its id, and a call with no such
+// request, with its result, is ordinary history, as stepWaits pairs them.
 function ownedParts(messages: ModelMessage[]): (Owned | undefined)[][] {
   const contents = messages.map((message) => partsOf([message]));
   const nextRequest = contents.map((content) =>
@@ -351,10 +351,11 @@ function ownedParts(messages: ModelMessage[]): (Owned | undefined)[][] {
         if (part.type === "tool-approval-request") {
           latest.set(part.toolCallId, part.approvalId);
         }
-      } else if (part.type === "tool-call" || part.type === "tool-result") {
-        approvalId =
-          (part.type === "tool-call" ? nextRequest[m][i] : undefined) ??
-          latest.get(part.toolCallId);
+      } else if (part.type === "tool-call") {
+        approvalId = nextRequest[m][i];
+        if (approvalId === undefined) latest.delete(part.toolCallId);
+      } else if (part.type === "tool-result") {
+        approvalId = latest.get(part.toolCallId);
       }
       return ownedBy(part, approvalId);
     }),
