@@ -163,8 +163,8 @@ export type Config = {
   embeddingModel?: EmbeddingModel;
   /**
    * The model `agent.experimental_decide` answers typed questions with.
-   * `convexGateway.decisionModel` needs the next `@convex-dev/ai-sdk-provider`
-   * release.
+   * `convexGateway.decisionModel` needs `@convex-dev/ai-sdk-provider` 0.3.1
+   * or newer.
    * e.g.
    * import { convexGateway } from "@convex-dev/ai-sdk-provider"
    * const myAgent = new Agent(components.agent, {

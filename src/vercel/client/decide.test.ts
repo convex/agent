@@ -5,6 +5,7 @@ import {
   type Experimental_DecisionQuestion,
 } from "ai";
 import { Experimental_DecisionMockModelV4 } from "ai/test";
+import { convexGateway } from "@convex-dev/ai-sdk-provider";
 import type {
   Experimental_DecisionModelV4Answer,
   Experimental_DecisionModelV4CallOptions,
@@ -284,6 +285,72 @@ describe("a stored decision", () => {
       usage: { promptTokens: 120, totalTokens: 120 },
       providerMetadata: { convexGateway: { cost: 0.00012 } },
     });
+  });
+
+  test("a convexGateway decision model decides as the agent's model and as a per-call model", async () => {
+    const requests: { url: string; body: { model: string } }[] = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      requests.push({ url, body: JSON.parse(init.body as string) });
+      return new Response(
+        JSON.stringify({
+          id: "decision-1",
+          model: "typesafe/jev-1.14-20261014",
+          answers: {
+            intent: {
+              type: "choice",
+              choice: "compare",
+              probabilities: { status: 0.1, compare: 0.9 },
+            },
+            ambiguous: { type: "noul", noul: 0.25 },
+          },
+          usage: { input_tokens: 80, output_tokens: 0, cost: 0.0001 },
+        }),
+      );
+    });
+    try {
+      const agent = makeAgent({
+        experimental_decisionModel:
+          convexGateway.decisionModel("typesafe/jev-1.14"),
+      });
+      const listed = await initConvexTest().action(async (ctx) => {
+        const { threadId } = await seedThread(ctx);
+        await agent.experimental_decide(ctx, { threadId }, { questions });
+        await agent.experimental_decide(
+          ctx,
+          { threadId },
+          {
+            questions,
+            model: convexGateway.decisionModel("cloudflare/clef-flash"),
+          },
+        );
+        return (await list(ctx, threadId, questions)).page;
+      });
+      expect(requests.map((r) => [r.url, r.body.model])).toEqual([
+        ["https://ai-gateway.convex.dev/alpha/decisions", "typesafe/jev-1.14"],
+        [
+          "https://ai-gateway.convex.dev/alpha/decisions",
+          "cloudflare/clef-flash",
+        ],
+      ]);
+      expect(
+        listed.map((d) => [d.requestedModel, d.provider, d.answers]),
+      ).toEqual(
+        ["cloudflare/clef-flash", "typesafe/jev-1.14"].map((model) => [
+          model,
+          "convexGateway",
+          {
+            intent: {
+              type: "choice",
+              choice: "compare",
+              probabilities: { status: 0.1, compare: 0.9 },
+            },
+            ambiguous: { type: "boolean", probability: 0.25 },
+          },
+        ]),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   test("is not stored without a thread or with saveMessages none", async () => {
