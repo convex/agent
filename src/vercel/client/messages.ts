@@ -14,8 +14,8 @@ import {
   type UIMessage,
 } from "../UIMessages.js";
 import {
+  addMessages,
   listMessages,
-  saveMessages as saveCanonicalMessages,
   type MessageOrder,
 } from "../../client/messages.js";
 import type {
@@ -76,6 +76,12 @@ export type SaveMessagesArgs = {
    */
   order?: MessageOrder;
   /**
+   * Identifies this save, like a webhook's event ID. Saving again in the thread
+   * for the same user with the same key adds nothing and starts no reply: it
+   * returns the messages saved the first time, with `repeated: true`.
+   */
+  idempotencyKey?: string;
+  /**
    * The message that these messages are in response to. They will be
    * the same "order" as this message, at increasing stepOrder(s).
    */
@@ -117,8 +123,9 @@ export async function saveMessages(
      */
     agentName?: string;
   },
-): Promise<{ messages: MessageDoc[] }> {
-  return saveAgentMessages(ctx, component, args);
+): Promise<{ messages: MessageDoc[]; repeated: boolean }> {
+  const { messages, repeated } = await saveAgentMessages(ctx, component, args);
+  return { messages, repeated: !!repeated };
 }
 
 // Not exported from the package: only an Agent reports its saves.
@@ -129,17 +136,24 @@ export async function saveAgentMessages(
     agentName?: string;
     /** A handle to the Agent's `onSaveMessages`. */
     onSaveMessages?: string;
+    createStream?: Parameters<typeof addMessages>[2]["createStream"];
+    generationId?: string;
+    replyKey?: string;
+    reuseReply?: string;
+    replaceReply?: { key: string; legacyAgentName?: string };
+    generate?: string;
   },
-): Promise<{ messages: MessageDoc[] }> {
+): ReturnType<typeof addMessages> {
   const serialized = await Promise.all(
     args.messages.map((message) => serializeMessage(ctx, component, message)),
   );
-  return saveCanonicalMessages(ctx, component, {
+  return addMessages(ctx, component, {
     threadId: args.threadId,
     userId: args.userId ?? undefined,
     agentName: args.agentName,
     promptMessageId: args.promptMessageId,
     order: args.order,
+    idempotencyKey: args.idempotencyKey,
     pendingMessageId: args.pendingMessageId,
     embeddings: args.embeddings,
     messages: serialized.map(({ message }) => message),
@@ -154,6 +168,12 @@ export async function saveAgentMessages(
     }),
     failPendingSteps: args.failPendingSteps ?? false,
     onSaveMessages: args.onSaveMessages,
+    createStream: args.createStream,
+    generationId: args.generationId,
+    replyKey: args.replyKey,
+    reuseReply: args.reuseReply,
+    replaceReply: args.replaceReply,
+    generate: args.generate,
   });
 }
 
@@ -168,6 +188,12 @@ export type SaveMessageArgs = {
    * Cannot be combined with promptMessageId or pendingMessageId.
    */
   order?: MessageOrder;
+  /**
+   * Identifies this save, like a webhook's event ID. Saving again in the thread
+   * for the same user with the same key adds nothing and starts no reply: it
+   * returns the messages saved the first time, with `repeated: true`.
+   */
+  idempotencyKey?: string;
   /**
    * The message that these messages are in response to. They will be
    * the same "order" as this message, at increasing stepOrder(s).
@@ -228,12 +254,13 @@ export async function saveMessage(
       vectors: [args.embedding.vector],
     };
   }
-  const { messages } = await saveMessages(ctx, component, {
+  const { messages, repeated } = await saveMessages(ctx, component, {
     threadId: args.threadId,
     userId: args.userId ?? undefined,
     agentName: args.agentName,
     promptMessageId: args.promptMessageId,
     order: args.order,
+    idempotencyKey: args.idempotencyKey,
     pendingMessageId: args.pendingMessageId,
     messages:
       args.prompt !== undefined
@@ -243,5 +270,5 @@ export async function saveMessage(
     embeddings,
   });
   const message = messages.at(-1)!;
-  return { messageId: message._id, message };
+  return { messageId: message._id, message, repeated };
 }

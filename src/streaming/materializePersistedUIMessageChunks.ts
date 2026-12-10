@@ -1,19 +1,33 @@
 import {
+  storedChunkOutput,
+  storedRefsOf,
+  toolRows,
+} from "./storedToolValue.js";
+import {
   vToolResultOutput,
   type Message,
   type MessageContentParts,
   type MessageWithMetadataInternal,
-  type StreamDelta,
   type StreamMessage,
 } from "../validators.js";
 import { validate } from "convex-helpers/validators";
-import { encodeToolJsonFields } from "./toolJson.js";
 import {
-  collectContiguousStreamParts,
+  encodeStoredToolCall,
+  encodeToolJsonFields,
+  messageProviderMetadata,
+  storeInputSchemaInput,
+} from "./toolJson.js";
+import {
+  resultDetails,
+  toolPartDetails,
+  withToolDetails,
+} from "./toolDetails.js";
+import {
   createPersistedUIMessageChunkState,
-  PersistedUIMessageChunkError,
+  isSupportedUIMessageChunkType,
   reducePersistedUIMessageChunks,
   setParsedToolInput,
+  toolInputText,
   type PersistedSourcePart,
   type PersistedToolPart,
   type PersistedUIMessagePart,
@@ -35,27 +49,46 @@ export function projectPersistedUIMessageChunks(
   chunks: readonly unknown[],
   metadata: PersistedStreamMetadata,
   fileRefs: readonly { url: string; fileId: string }[] = [],
+  resultPerRow = true,
 ): MessageWithMetadataInternal[] {
+  return projectPersistedUIMessageChunkSteps(
+    stream,
+    chunks,
+    metadata,
+    fileRefs,
+    resultPerRow,
+  ).flat();
+}
+
+/**
+ * The messages each step of the chunks projects to, by step: a step begins at
+ * its `start-step`, and what comes before the first one is the first step's.
+ */
+export function projectPersistedUIMessageChunkSteps(
+  stream: StreamMessage,
+  chunks: readonly unknown[],
+  metadata: PersistedStreamMetadata,
+  fileRefs: readonly { url: string; fileId: string }[] = [],
+  resultPerRow = true,
+): MessageWithMetadataInternal[][] {
   if (stream.format !== "UIMessageChunk") {
     throw new Error(
       `projectPersistedUIMessageChunks: unsupported stream format "${stream.format ?? "text"}" for stream ${stream.streamId}`,
     );
   }
-  validatePersistedUIMessageChunkIds(stream.streamId, chunks);
-  let reduced;
-  try {
-    reduced = reducePersistedUIMessageChunks(
-      createPersistedUIMessageChunkState(),
-      chunks,
-    );
-  } catch (error) {
-    throw persistedProjectionError(error);
+  validatePersistedUIMessageChunks(stream.streamId, chunks);
+  const reduced = reducePersistedUIMessageChunks(
+    createPersistedUIMessageChunkState(),
+    chunks,
+  );
+  if (reduced.stop) {
+    throw new Error(reduced.stop.reason);
   }
   for (const toolCallId of reduced.touchedToolCallIds) {
     setParsedToolInput(
       reduced.state,
       toolCallId,
-      parseCompleteJson(reduced.state.toolInputText.get(toolCallId) ?? ""),
+      parseCompleteJson(toolInputText(reduced.state, toolCallId)),
     );
   }
   return projectPersistedUIMessageChunkParts(
@@ -63,23 +96,25 @@ export function projectPersistedUIMessageChunks(
     stream,
     metadata,
     fileRefs,
+    resultPerRow,
   );
 }
 
-export function getPersistedUIMessageChunkParts(
-  deltas: readonly StreamDelta[],
-  fromCursor = 0,
-): { parts: unknown[]; cursor: number } {
-  return collectContiguousStreamParts(deltas, fromCursor);
-}
-
-export function validatePersistedUIMessageChunkIds(
+export function validatePersistedUIMessageChunks(
   streamId: string,
   chunks: readonly unknown[],
 ) {
   for (const value of chunks) {
     if (!value || typeof value !== "object" || Array.isArray(value)) continue;
     const chunk = value as Record<string, unknown>;
+    if (
+      typeof chunk.type === "string" &&
+      !isSupportedUIMessageChunkType(chunk.type)
+    ) {
+      throw new Error(
+        `persisted chunk type "${chunk.type}" is not part of the supported UIMessageChunk wire format`,
+      );
+    }
     if (
       chunk.type === "start" &&
       typeof chunk.messageId === "string" &&
@@ -95,16 +130,15 @@ export function projectPersistedUIMessageChunkParts(
   stream: StreamMessage,
   metadata: PersistedStreamMetadata,
   fileRefs: readonly { url: string; fileId: string }[] = [],
-): MessageWithMetadataInternal[] {
-  const blocks: PersistedUIMessagePart[][] = [];
-  let block: PersistedUIMessagePart[] = [];
-  const flush = () => {
-    if (block.length > 0) blocks.push(block);
-    block = [];
-  };
+  resultPerRow = true,
+): MessageWithMetadataInternal[][] {
+  const blocks: { step: number; parts: PersistedUIMessagePart[] }[] = [];
+  let block: (typeof blocks)[number] = { step: 0, parts: [] };
+  let stepStarts = 0;
   for (const part of parts) {
     if (part.type === "step-start") {
-      flush();
+      if (block.parts.length > 0) blocks.push(block);
+      block = { step: stepStarts++, parts: [] };
     } else if (
       part.type === "text" ||
       part.type === "reasoning" ||
@@ -116,16 +150,17 @@ export function projectPersistedUIMessageChunkParts(
       isToolPart(part) ||
       part.type.startsWith("data-")
     ) {
-      block.push(part);
+      block.parts.push(part);
     }
   }
-  flush();
+  if (block.parts.length > 0) blocks.push(block);
 
   const messages: Array<{
+    step: number;
     message: Message;
     sources: ReturnType<typeof projectSources>;
   }> = [];
-  for (const current of blocks) {
+  for (const { step, parts: current } of blocks) {
     const sources = projectSources(current);
     const assistantContent: AssistantContentPart[] = [];
     const tools = current.filter(isToolPart);
@@ -176,21 +211,20 @@ export function projectPersistedUIMessageChunkParts(
         });
       } else if (isToolPart(part) && part.state !== "input-streaming") {
         const input = part.input ?? {};
-        const call = encodeToolJsonFields(
-          {
-            type: "tool-call" as const,
-            toolCallId: part.toolCallId,
-            toolName: getToolName(part),
-            input,
-            providerExecuted: part.providerExecuted,
-            ...(part.title ? { title: part.title } : {}),
-            ...(part.toolMetadata ? { toolMetadata: part.toolMetadata } : {}),
-            ...(part.callProviderMetadata
-              ? { providerOptions: part.callProviderMetadata }
-              : {}),
-          },
-          ["input"],
-          "providerOptions",
+        const call = encodeStoredToolCall(
+          withToolDetails(
+            {
+              type: "tool-call" as const,
+              toolCallId: part.toolCallId,
+              toolName: getToolName(part),
+              input,
+              providerExecuted: part.providerExecuted,
+              ...(part.callProviderMetadata
+                ? { providerOptions: part.callProviderMetadata }
+                : {}),
+            },
+            toolPartDetails(part),
+          ),
         );
         assistantContent.push({ ...call, args: call.input });
         if (part.approval) {
@@ -203,6 +237,13 @@ export function projectPersistedUIMessageChunkParts(
               : {}),
             ...(part.approval.signature
               ? { signature: part.approval.signature }
+              : {}),
+            ...(part.approval.inputSchemaInput !== undefined
+              ? {
+                  providerOptions: storeInputSchemaInput(
+                    part.approval.inputSchemaInput,
+                  ),
+                }
               : {}),
           });
         }
@@ -222,6 +263,7 @@ export function projectPersistedUIMessageChunkParts(
     }
     if (assistantContent.length > 0) {
       messages.push({
+        step,
         message: { role: "assistant", content: assistantContent },
         sources,
       });
@@ -257,24 +299,28 @@ export function projectPersistedUIMessageChunkParts(
         toolContent.push(toolResult(part, "normal"));
       }
     }
-    if (toolContent.length > 0) {
-      messages.push({
-        message: { role: "tool", content: toolContent },
-        sources: [],
-      });
+    // A step's save replaces its stand-ins row by row, and recovery from a
+    // stream started before 0.7.12 skips saved rows by counting them, so it
+    // makes the rows `toolRows` makes. A stream an earlier client started
+    // saved one tool row per step.
+    const rows = resultPerRow ? toolRows(toolContent) : [toolContent];
+    for (const content of rows.filter((content) => content.length > 0)) {
+      messages.push({ step, message: { role: "tool", content }, sources: [] });
     }
   }
 
-  return messages.map(({ message, sources }) => {
+  const steps: MessageWithMetadataInternal[][] = Array.from(
+    { length: Math.max(stepStarts, 1) },
+    () => [],
+  );
+  for (const { step, message, sources } of messages) {
     const content = Array.isArray(message.content) ? message.content : [];
-    const providerMetadataValue = content.find(
-      (part) => part.providerOptions !== undefined,
-    )?.providerOptions;
+    const providerMetadataValue = messageProviderMetadata(content);
     const hasToolCall =
       message.role === "tool" ||
       content.some((part) => part.type === "tool-call");
     const fileIds = referencedFileIds(message, fileRefs);
-    return {
+    steps[step].push({
       message,
       status: metadata.status,
       finishReason: hasToolCall ? "tool-calls" : "stop",
@@ -288,8 +334,9 @@ export function projectPersistedUIMessageChunkParts(
         ? { fileIds: fileIds as MessageWithMetadataInternal["fileIds"] }
         : {}),
       ...(metadata.error !== undefined ? { error: metadata.error } : {}),
-    } satisfies MessageWithMetadataInternal;
-  });
+    } satisfies MessageWithMetadataInternal);
+  }
+  return steps;
 }
 
 function projectSources(parts: PersistedUIMessagePart[]) {
@@ -341,6 +388,9 @@ function referencedFileIds(
         }
       }
     }
+    if (part.type === "tool-result") {
+      for (const ref of storedRefsOf(part.output)) urls.add(ref.url);
+    }
   }
   return [
     ...new Set(
@@ -378,18 +428,32 @@ function toolResult(
             : typeof raw === "string"
               ? { type: "text" as const, value: raw }
               : { type: "json" as const, value: raw ?? null };
+  // A stored result streamed with an empty value and a reference to its
+  // file. A failed call's stored error is an `error-text` value in either
+  // mode: its file holds the text itself.
+  const stored =
+    mode === "execution-denied"
+      ? undefined
+      : storedChunkOutput(part.resultProviderMetadata);
   const providerOptions =
-    part.resultProviderMetadata ?? part.callProviderMetadata;
-  return {
-    type: "tool-result",
-    toolCallId: part.toolCallId,
-    toolName: getToolName(part),
-    output:
-      output?.type === "json" || output?.type === "error-json"
-        ? encodeToolJsonFields(output, ["value"], "providerOptions")
-        : output,
-    ...(providerOptions ? { providerOptions } : {}),
-  };
+    stored !== undefined
+      ? (stored.metadata ?? part.callProviderMetadata)
+      : (part.resultProviderMetadata ?? part.callProviderMetadata);
+  return withToolDetails(
+    {
+      type: "tool-result" as const,
+      toolCallId: part.toolCallId,
+      toolName: getToolName(part),
+      output:
+        stored !== undefined
+          ? (stored.output as typeof output)
+          : output?.type === "json" || output?.type === "error-json"
+            ? encodeToolJsonFields(output, ["value"], "providerOptions")
+            : output,
+      ...(providerOptions ? { providerOptions } : {}),
+    },
+    resultDetails(toolPartDetails(part)),
+  );
 }
 
 function isToolPart(part: PersistedUIMessagePart): part is PersistedToolPart {
@@ -398,7 +462,8 @@ function isToolPart(part: PersistedUIMessagePart): part is PersistedToolPart {
 
 function getToolName(part: PersistedToolPart): string {
   if (part.type === "dynamic-tool") {
-    if (!part.toolName) throw new Error("Dynamic tool part is missing toolName");
+    if (!part.toolName)
+      throw new Error("Dynamic tool part is missing toolName");
     return part.toolName;
   }
   // AI SDK's UI wire format encodes static tools as `tool-${name}`.
@@ -414,21 +479,4 @@ function parseCompleteJson(value: string): unknown {
   } catch {
     return undefined;
   }
-}
-
-export function persistedProjectionError(error: unknown): Error {
-  if (!(error instanceof PersistedUIMessageChunkError)) {
-    return error instanceof Error ? error : new Error(String(error));
-  }
-  if (error.code === "missing-approval") {
-    return new Error(
-      `Persisted tool-output-denied for tool call "${error.id}" requires a preceding approval request.`,
-    );
-  }
-  if (error.code === "unsupported-chunk") {
-    return new Error(`unsupported durable chunk type "${error.chunkType}"`);
-  }
-  return new Error(
-    `Received ${error.chunkType} for missing ${error.partType} part with ID "${error.id}".`,
-  );
 }

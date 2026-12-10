@@ -1,12 +1,12 @@
 import { describe, expect, it, test } from "vitest";
 import { z } from "zod";
-import { generateText, stepCountIs } from "ai";
+import { generateText, stepCountIs, wrapLanguageModel } from "ai";
 import { MockEmbeddingModelV4 } from "ai/test";
 import { getFunctionAddress } from "convex/server";
 import { resolveUsageModel } from "./start.js";
 import { Agent, createThread, createTool } from "../index.js";
 import { components, initConvexTest } from "./setup.test.js";
-import { mockModel } from "./mockModel.js";
+import { mockModel, type MockLanguageModel } from "./mockModel.js";
 import type { ActionCtx, Config } from "./types.js";
 
 describe("resolveUsageModel", () => {
@@ -155,7 +155,7 @@ describe("a generation takes its userId from the thread it saves to", () => {
     expect(r.calls.slice(0, 3)).toEqual([
       "query messages:listMessagesByThreadId",
       "mutation messages:addMessages",
-      "mutation streams:create",
+      "mutation streams:addDelta",
     ]);
     expect(r.calls).not.toContain("query threads:getThread");
     expect(r.seen.tool).toEqual(["u1"]);
@@ -314,6 +314,209 @@ describe("agent.start", () => {
       ["assistant", "failed", "Stopped"],
     ]);
   });
+
+  test("args reused for a second AI SDK call run that call's tools once each, saved with their outputs", async () => {
+    const ran: string[] = [];
+    const place = createTool({
+      description: "place",
+      inputSchema: z.object({ item: z.string() }),
+      execute: async (_ctx, { item }) => {
+        ran.push(item);
+        return `placed ${item}`;
+      },
+    });
+    const call = (id: string, item: string) => [
+      {
+        type: "tool-call" as const,
+        toolCallId: id,
+        toolName: "place",
+        input: JSON.stringify({ item }),
+      },
+    ];
+    const agent = new Agent(components.agent, {
+      name: "start",
+      tools: { place },
+      languageModel: mockModel({
+        contentSteps: [
+          call("c1", "book"),
+          [{ type: "text", text: "First." }],
+          call("c2", "pen"),
+          [{ type: "text", text: "Second." }],
+        ],
+      }),
+    });
+    const tools = await initConvexTest().action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const { args, save } = await agent.start(
+        ctx,
+        { prompt: "hi", stopWhen: stepCountIs(2) },
+        { threadId },
+      );
+      for (let i = 0; i < 2; i++) {
+        await generateText({
+          ...args,
+          onStepFinish: (step) =>
+            save({ step }, step.finishReason === "tool-calls"),
+        });
+      }
+      const { page } = await ctx.runQuery(
+        components.agent.messages.listMessagesByThreadId,
+        { threadId, order: "asc" },
+      );
+      return page
+        .filter((m) => m.message?.role === "tool")
+        .map((m) => [
+          m.status,
+          (m.message!.content as { output: { value: unknown } }[])[0].output
+            .value,
+        ]);
+    });
+    expect({ ran, tools }).toEqual({
+      ran: ["book", "pen"],
+      tools: [
+        ["success", "placed book"],
+        ["success", "placed pen"],
+      ],
+    });
+  });
+
+  test("a model the AI SDK call passes over args.model is the one it calls", async () => {
+    const agent = new Agent(components.agent, {
+      name: "start",
+      languageModel: mockModel({ content: [{ type: "text", text: "done" }] }),
+    });
+    let middlewareCalls = 0;
+    const text = await initConvexTest().action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const { args, save } = await agent.start(
+        ctx,
+        { prompt: "hi" },
+        { threadId },
+      );
+      const result = await generateText({
+        ...args,
+        model: wrapLanguageModel({
+          model: args.model as MockLanguageModel,
+          middleware: {
+            specificationVersion: "v4",
+            wrapGenerate: ({ doGenerate }) => {
+              middlewareCalls++;
+              return doGenerate();
+            },
+          },
+        }),
+        onStepFinish: (step) => save({ step }),
+      });
+      return result.text;
+    });
+    expect({ text, middlewareCalls }).toEqual({
+      text: "done",
+      middlewareCalls: 1,
+    });
+  });
+});
+
+describe("generateObject's save after its generation stopped rejects, as generateText's does", () => {
+  const objectText = JSON.stringify({ hello: "world" });
+  const schema = z.object({ hello: z.string() });
+
+  test("stopped by its abortSignal while the provider answered", async () => {
+    const controller = new AbortController();
+    const model = mockModel({ content: [{ type: "text", text: objectText }] });
+    const doGenerate = model.doGenerate.bind(model);
+    model.doGenerate = async (options) => {
+      const result = await doGenerate(options);
+      controller.abort(new Error("user stopped"));
+      await sleep(5);
+      return result;
+    };
+    const agent = new Agent(components.agent, {
+      name: "object",
+      languageModel: model,
+    });
+    const out = await initConvexTest().action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const outcome = await agent
+        .generateObject(
+          ctx,
+          { threadId },
+          { schema, prompt: "hi", abortSignal: controller.signal },
+        )
+        .then(
+          (r) => `resolved ${JSON.stringify(r.object)}`,
+          (e: Error) => `rejected ${e.message}`,
+        );
+      return { outcome, rows: await threadRows(ctx, threadId) };
+    });
+    expect(out).toEqual({
+      outcome: "rejected user stopped",
+      rows: [
+        ["user", "success", null],
+        ["assistant", "failed", "user stopped"],
+      ],
+    });
+  });
+
+  test("failed by a second generation at the same prompt", async () => {
+    let second: (() => Promise<unknown>) | undefined;
+    let first = true;
+    const model = mockModel({ content: [{ type: "text", text: objectText }] });
+    const doGenerate = model.doGenerate.bind(model);
+    model.doGenerate = async (options) => {
+      if (first) {
+        first = false;
+        await second!();
+      }
+      return doGenerate(options);
+    };
+    let usageReports = 0;
+    const agent = new Agent(components.agent, {
+      name: "object",
+      languageModel: model,
+      usageHandler: async () => {
+        usageReports++;
+      },
+    });
+    const out = await initConvexTest().action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const { messageId } = await agent.saveMessage(ctx, {
+        threadId,
+        prompt: "hi",
+      });
+      const call = () =>
+        agent
+          .generateObject(
+            ctx,
+            { threadId },
+            { schema, promptMessageId: messageId },
+          )
+          .then(
+            (r) => `resolved ${JSON.stringify(r.object)}`,
+            (e: Error) => `rejected ${e.message}`,
+          );
+      let secondOutcome: unknown;
+      second = async () => {
+        secondOutcome = await call();
+      };
+      const firstOutcome = await call();
+      return {
+        firstOutcome,
+        secondOutcome,
+        usageReports,
+        rows: await threadRows(ctx, threadId),
+      };
+    });
+    expect(out).toEqual({
+      firstOutcome: "rejected Restarting",
+      secondOutcome: 'resolved {"hello":"world"}',
+      usageReports: 2,
+      rows: [
+        ["user", "success", null],
+        ["assistant", "failed", "Restarting"],
+        ["assistant", "success", null],
+      ],
+    });
+  });
 });
 
 test("a missing model throws before the prompt is saved", async () => {
@@ -334,6 +537,80 @@ test("a missing model throws before the prompt is saved", async () => {
   });
   expect(error).toContain("model is required");
   expect(rows).toEqual([]);
+});
+
+test("a system message in history with allowSystemInMessages: false throws before the prompt is saved", async () => {
+  const agent = new Agent(components.agent, {
+    name: "no-system",
+    languageModel: mockModel({ content: [{ type: "text", text: "ok" }] }),
+  });
+  const { error, rows } = await initConvexTest().action(async (ctx) => {
+    const threadId = await createThread(ctx, components.agent, {});
+    await agent.saveMessage(ctx, {
+      threadId,
+      message: { role: "system", content: "Be brief." },
+    });
+    const error = await agent
+      .generateText(
+        ctx,
+        { threadId },
+        { prompt: "hi", allowSystemInMessages: false },
+      )
+      .then(
+        () => null,
+        (e: Error) => e.message,
+      );
+    return { error, rows: await threadRows(ctx, threadId) };
+  });
+  expect(error).toContain("require allowSystemInMessages: true");
+  expect(rows).toEqual([["system", "success", null]]);
+});
+
+test("at a prompt, a context read that throws fails the reply its save started, and the reply's stream", async () => {
+  const agent = new Agent(components.agent, {
+    name: "no-context",
+    languageModel: mockModel({ content: [{ type: "text", text: "ok" }] }),
+    contextHandler: async () => {
+      throw new Error("No context.");
+    },
+  });
+  const { error, rows, streams } = await initConvexTest().action(
+    async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const { messageId } = await agent.saveMessage(ctx, {
+        threadId,
+        prompt: "hi",
+      });
+      const error = await agent
+        .streamText(
+          ctx,
+          { threadId },
+          { promptMessageId: messageId },
+          { saveStreamDeltas: true },
+        )
+        .then(
+          () => null,
+          (e: Error) => e.message,
+        );
+      const streams = await ctx.runQuery(components.agent.streams.list, {
+        threadId,
+        statuses: ["streaming", "finished", "aborted"],
+      });
+      return {
+        error,
+        rows: await threadRows(ctx, threadId),
+        streams: streams.map((stream) => stream.status),
+      };
+    },
+  );
+  expect({ error, rows, streams }).toEqual({
+    error: "No context.",
+    rows: [
+      ["user", "success", null],
+      ["assistant", "failed", "No context."],
+    ],
+    streams: ["aborted"],
+  });
 });
 
 test("the agent's prepareStep gets the ctx its tools get, and a call's prepareStep replaces it", async () => {
@@ -390,4 +667,276 @@ test("the agent's prepareStep gets the ctx its tools get, and a call's prepareSt
     }));
   });
   expect(seen).toEqual([...turns, { call: 0 }]);
+});
+
+test("generateText treats a prompt from another thread like a missing one", async () => {
+  const model = mockModel({
+    content: [{ type: "text", text: "ok" }],
+  }) as MockLanguageModel;
+  const agent = new Agent(components.agent, {
+    name: "foreign-prompt",
+    languageModel: model,
+    contextOptions: {
+      recentMessages: 0,
+      searchOptions: { textSearch: true, limit: 5 },
+    },
+  });
+  const t = initConvexTest();
+  const { threadId, foreign, missing } = await t.action(async (ctx) => {
+    const { threadId } = await agent.createThread(ctx);
+    await agent.saveMessage(ctx, { threadId, prompt: "zebra stripes" });
+    const { threadId: otherThreadId } = await agent.createThread(ctx);
+    const { messageId: foreign } = await agent.saveMessage(ctx, {
+      threadId: otherThreadId,
+      prompt: "zebra secret",
+    });
+    const { messageId: missing } = await agent.saveMessage(ctx, {
+      threadId,
+      prompt: "gone",
+    });
+    await agent.deleteMessage(ctx, { messageId: missing });
+    return { threadId, foreign, missing };
+  });
+  const searched: unknown[] = [];
+  const generate = (promptMessageId: string) =>
+    t
+      .action(async (ctx) => {
+        const { text } = await agent.generateText(
+          {
+            ...ctx,
+            runAction: (async (ref: never, args: never) => {
+              searched.push(args);
+              return ctx.runAction(ref, args);
+            }) as typeof ctx.runAction,
+          },
+          { threadId },
+          { promptMessageId },
+        );
+        return text;
+      })
+      .catch((e: Error) => `throws: ${e.message}`);
+
+  const outcome = await generate(foreign);
+  expect(JSON.stringify(searched)).not.toContain("secret");
+  expect(JSON.stringify(model.doGenerateCalls)).not.toContain("secret");
+  expect(outcome.replace(foreign, missing)).toEqual(await generate(missing));
+});
+
+test("a user-wide search treats another user's prompt like a missing one", async () => {
+  const vectorFor = (text: string) =>
+    Array.from({ length: 128 }, (_, i) =>
+      i === (text.includes("secret") ? 1 : 0) ? 1 : 0,
+    );
+  const model = mockModel({
+    content: [{ type: "text", text: "ok" }],
+  }) as MockLanguageModel;
+  const agent = new Agent(components.agent, {
+    name: "foreign-user-prompt",
+    languageModel: model,
+    embeddingModel: new MockEmbeddingModelV4({
+      modelId: "test-embedding",
+      doEmbed: async ({ values }) => ({
+        embeddings: values.map(vectorFor),
+        warnings: [],
+      }),
+    }),
+    contextOptions: {
+      searchOtherThreads: true,
+      searchOptions: { textSearch: true, vectorSearch: true, limit: 5 },
+    },
+  });
+  const t = initConvexTest();
+  const { foreign, missing } = await t.action(async (ctx) => {
+    const { threadId } = await agent.createThread(ctx, { userId: "u" });
+    await agent.saveMessage(ctx, { threadId, prompt: "zebra stripes" });
+    const { threadId: strangerThreadId } = await agent.createThread(ctx, {
+      userId: "stranger",
+    });
+    const { messageId: foreign } = await agent.saveMessage(ctx, {
+      threadId: strangerThreadId,
+      prompt: "zebra secret",
+    });
+    const { messageId: missing } = await agent.saveMessage(ctx, {
+      threadId,
+      prompt: "gone",
+    });
+    await agent.deleteMessage(ctx, { messageId: missing });
+    return { foreign, missing };
+  });
+  const searched: { text?: string; embedding?: number[] }[] = [];
+  const generate = (promptMessageId: string) =>
+    t
+      .action(async (ctx) => {
+        const { text } = await agent.generateText(
+          {
+            ...ctx,
+            runAction: (async (ref: never, args: never) => {
+              searched.push(args);
+              return ctx.runAction(ref, args);
+            }) as typeof ctx.runAction,
+          },
+          { userId: "u" },
+          { promptMessageId },
+        );
+        return text;
+      })
+      .catch((e: Error) => `throws: ${e.message}`);
+
+  const outcome = await generate(foreign);
+  expect(searched.map((args) => args.text)).not.toContain("zebra secret");
+  expect(searched.map((args) => args.embedding)).not.toContainEqual(
+    vectorFor("secret"),
+  );
+  expect(JSON.stringify(model.doGenerateCalls)).not.toContain("secret");
+  expect(outcome).toEqual(await generate(missing));
+});
+
+// https://github.com/convex/agent/issues/562
+// https://github.com/convex/agent/issues/573
+describe("a plain generation at an answered prompt, with regenerate: true", () => {
+  const ran: string[] = [];
+  const agent = new Agent(components.agent, {
+    name: "again",
+    languageModel: mockModel(),
+    stopWhen: stepCountIs(2),
+    tools: {
+      look: createTool({
+        description: "look",
+        inputSchema: z.object({ q: z.string() }),
+        execute: async (_ctx, { q }) => `found ${q}`,
+      }),
+      place: createTool({
+        description: "place",
+        inputSchema: z.object({ item: z.string() }),
+        needsApproval: true,
+        execute: async (_ctx, { item }) => {
+          ran.push(item);
+          return `placed ${item}`;
+        },
+      }),
+    },
+  });
+  const call = (toolName: string, input: object) => ({
+    type: "tool-call" as const,
+    toolCallId: toolName,
+    toolName,
+    input: JSON.stringify(input),
+  });
+  const answer = (...steps: (string | ReturnType<typeof call>)[]) =>
+    mockModel({
+      contentSteps: steps.map((step) => [
+        typeof step === "string" ? { type: "text", text: step } : step,
+      ]),
+    }) as MockLanguageModel;
+  const requests = (model: MockLanguageModel) =>
+    [...model.doGenerateCalls, ...model.doStreamCalls].map(({ prompt }) =>
+      prompt.map(({ role, content }) =>
+        [
+          role,
+          ...(typeof content === "string"
+            ? [content]
+            : content.map((part) => ("text" in part ? part.text : part.type))),
+        ].join(" "),
+      ),
+    );
+  const texts = async (ctx: ActionCtx, threadId: string) => {
+    const { page } = await ctx.runQuery(
+      components.agent.messages.listMessagesByThreadId,
+      { threadId, order: "asc" },
+    );
+    return page.map((m) => `${m.message?.role} ${m.text ?? ""}`.trim());
+  };
+
+  test.each(["generateText", "streamText"] as const)(
+    "%s replaces its answer: the prompt goes alone, and the next turn reads only the new answer",
+    async (method) => {
+      const again = answer("Venus");
+      const next = answer("Jupiter");
+      const rows = await initConvexTest().action(async (ctx) => {
+        const threadId = await createThread(ctx, components.agent, {});
+        const { messageId } = await agent.saveMessage(ctx, {
+          threadId,
+          prompt: "Name one planet.",
+        });
+        const generate = async (args: {
+          model: MockLanguageModel;
+          promptMessageId?: string;
+          prompt?: string;
+          regenerate?: boolean;
+        }) => {
+          if (method === "generateText") {
+            await agent.generateText(ctx, { threadId }, args);
+          } else {
+            const result = await agent.streamText(ctx, { threadId }, args);
+            await result.consumeStream();
+          }
+        };
+        await generate({
+          promptMessageId: messageId,
+          model: answer(call("look", { q: "planets" }), "Mars"),
+        });
+        await generate({
+          promptMessageId: messageId,
+          model: again,
+          regenerate: true,
+        });
+        await generate({ prompt: "Another one?", model: next });
+        return texts(ctx, threadId);
+      });
+      expect(requests(again)).toEqual([["user Name one planet."]]);
+      expect(requests(next)).toEqual([
+        ["user Name one planet.", "assistant Venus", "user Another one?"],
+      ]);
+      expect(rows).toEqual([
+        "user Name one planet.",
+        "assistant Venus",
+        "user Another one?",
+        "assistant Jupiter",
+      ]);
+    },
+  );
+
+  test("continuing an approval again replaces the earlier continuation, and the call runs once", async () => {
+    ran.length = 0;
+    const again = answer("Placed it again.");
+    const t = initConvexTest();
+    const { threadId, approvalId } = await t.action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const { steps } = await agent.generateText(
+        ctx,
+        { threadId },
+        {
+          prompt: "Order a book.",
+          model: answer(call("place", { item: "book" })),
+        },
+      );
+      const [approvalId] = steps
+        .flatMap((step) => step.content)
+        .flatMap((part) =>
+          part.type === "tool-approval-request" ? [part.approvalId] : [],
+        );
+      return { threadId, approvalId };
+    });
+    const { messageId } = await t.run((ctx) =>
+      agent.approveToolCall(ctx, { threadId, approvalId }),
+    );
+    const rows = await t.action(async (ctx) => {
+      for (const model of [answer("Placed it."), again]) {
+        await agent.generateText(
+          ctx,
+          { threadId },
+          { promptMessageId: messageId, model, regenerate: true },
+        );
+      }
+      return texts(ctx, threadId);
+    });
+    expect(ran).toEqual(["book"]);
+    expect(requests(again)[0].at(-1)).toBe("tool tool-result");
+    expect(rows).toEqual([
+      "user Order a book.",
+      "assistant",
+      "tool",
+      "assistant Placed it again.",
+    ]);
+  });
 });

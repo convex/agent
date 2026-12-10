@@ -20,7 +20,13 @@ import {
   type ReasoningFilePart,
 } from "@ai-sdk/provider-utils";
 import type { Infer } from "convex/values";
-import { toModelMessage, fromModelMessage, toUIFilePart } from "./mapping.js";
+import {
+  type Content,
+  toModelMessage,
+  toModelMessageContent,
+  fromModelMessage,
+  toUIFilePart,
+} from "./mapping.js";
 import {
   deriveReasoning,
   extractText,
@@ -35,11 +41,24 @@ import type {
   SourcePart,
   vSource,
 } from "../validators.js";
+import {
+  chunkMetadataWithRef,
+  isStorableOutput,
+  savedValueOf,
+} from "../streaming/storedToolValue.js";
 import { omit, pick } from "convex-helpers";
 import {
   decodeToolJsonFields,
   encodeToolJsonFields,
+  loadInputSchemaInput,
+  messageProviderMetadata,
 } from "../streaming/toolJson.js";
+import {
+  resultDetails,
+  withToolDetails,
+  toolPartDetails,
+  toolPartFields,
+} from "../streaming/toolDetails.js";
 
 export type UIStatus = "streaming" | MessageStatus;
 
@@ -77,11 +96,23 @@ function mapUIToolJson<M extends UIMessageWithParts>(
   message: M,
   transform: <T extends object>(part: T, keys: readonly string[]) => T,
 ): M {
-  const parts = message.parts.map((part) =>
-    part.type.startsWith("tool-") || part.type === "dynamic-tool"
-      ? transform(part, ["input", "rawInput", "output"])
-      : part,
-  );
+  const parts = message.parts.map((part) => {
+    if (!part.type.startsWith("tool-") && part.type !== "dynamic-tool") {
+      return part;
+    }
+    const mapped = transform(part, [
+      "input",
+      "rawInput",
+      "output",
+      "toolMetadata",
+    ]);
+    const approval = (mapped as { approval?: object }).approval;
+    const mappedApproval =
+      approval && transform(approval, ["inputSchemaInput"]);
+    return mappedApproval === approval
+      ? mapped
+      : { ...mapped, approval: mappedApproval };
+  });
   return parts.some((part, i) => part !== message.parts[i])
     ? { ...message, parts }
     : message;
@@ -125,20 +156,43 @@ export async function fromUIMessages<METADATA = unknown>(
         _id: uiMessage.id,
         tool: false,
       } satisfies MessageDoc & { streaming: boolean; metadata?: METADATA };
-      const modelMessages = await convertToModelMessages([
-        decodeUIMessageToolJson(uiMessage),
-      ]);
+      const decoded = decodeUIMessageToolJson(uiMessage);
+      const modelMessages = await convertToModelMessages([decoded]);
       const citations = uiMessage.parts.flatMap((part) =>
         part.type === "text" ? [part.citations] : [],
       );
       const cited = citations.some((partCitations) => partCitations?.length);
       let textPartIndex = 0;
-      return modelMessages
+      const toolDetails = new Map(
+        decoded.parts.flatMap((part) =>
+          part.type === "dynamic-tool" || part.type.startsWith("tool-")
+            ? [
+                [
+                  (part as { toolCallId: string }).toolCallId,
+                  toolPartDetails(part),
+                ] as const,
+              ]
+            : [],
+        ),
+      );
+      const docs = modelMessages
         .map((modelMessage, i) => {
           if (modelMessage.content.length === 0) {
             return undefined;
           }
           const message = fromModelMessage(modelMessage);
+          if (toolDetails.size && Array.isArray(message.content)) {
+            message.content = message.content.map((part) => {
+              const details =
+                "toolCallId" in part && toolDetails.get(part.toolCallId);
+              if (!details) return part;
+              return part.type === "tool-call"
+                ? withToolDetails(part, details)
+                : part.type === "tool-result"
+                  ? withToolDetails(part, resultDetails(details))
+                  : part;
+            }) as typeof message.content;
+          }
           if (cited && Array.isArray(message.content)) {
             message.content = message.content.map((part) => {
               if (part.type !== "text") {
@@ -161,29 +215,24 @@ export async function fromUIMessages<METADATA = unknown>(
               text: extractText(message),
               ...deriveReasoning(message),
               finishReason: tool ? "tool-calls" : "stop",
-              sources: fromSourceParts(uiMessage.parts),
             };
           if (Array.isArray(modelMessage.content)) {
-            // Find a content part with providerOptions (type assertion needed for SDK compatibility)
-            const partWithProviderOptions = modelMessage.content.find(
-              (c): c is typeof c & { providerOptions: unknown } =>
-                "providerOptions" in c && c.providerOptions !== undefined,
+            // convertToModelMessages changes providerMetadata to providerOptions
+            const providerOptions = messageProviderMetadata(
+              modelMessage.content,
             );
-            if (partWithProviderOptions?.providerOptions) {
-              // convertToModelMessages changes providerMetadata to providerOptions
-              const providerOptions =
-                partWithProviderOptions.providerOptions as
-                  | Record<string, Record<string, unknown>>
-                  | undefined;
-              if (providerOptions) {
-                doc.providerMetadata = providerOptions;
-                doc.providerOptions ??= providerOptions;
-              }
+            if (providerOptions) {
+              doc.providerMetadata = providerOptions;
+              doc.providerOptions ??= providerOptions;
             }
           }
           return doc;
         })
         .filter((d) => d !== undefined);
+      // The sources of every step go on one doc, as a step's are saved on one
+      // message, so toUIMessages shows each once.
+      if (docs.length) docs[0].sources = fromSourceParts(uiMessage.parts);
+      return docs;
     }),
   );
   return nested.flat();
@@ -275,13 +324,12 @@ function groupAssistantMessages<METADATA = unknown>(
   const groups: Group<METADATA>[] = [];
 
   let currentAssistantGroup: (MessageDoc & ExtraFields<METADATA>)[] = [];
-  let currentOrder: number | undefined;
 
   for (const message of messages) {
-    const coreMessage = message.message && toModelMessage(message.message);
-    if (!coreMessage) continue;
+    const role = message.message?.role;
+    if (!role) continue;
 
-    if (coreMessage.role === "user" || coreMessage.role === "system") {
+    if (role === "user" || role === "system") {
       // Finish any current assistant group
       if (currentAssistantGroup.length > 0) {
         groups.push({
@@ -289,38 +337,35 @@ function groupAssistantMessages<METADATA = unknown>(
           messages: currentAssistantGroup,
         });
         currentAssistantGroup = [];
-        currentOrder = undefined;
       }
       // Add singleton group
       groups.push({
-        role: coreMessage.role,
+        role,
         message,
       });
     } else {
       // Assistant or tool message
-
-      // Start new group if order changes or this is the first assistant/tool message
-      if (currentOrder !== undefined && message.order !== currentOrder) {
-        if (currentAssistantGroup.length > 0) {
-          groups.push({
-            role: "assistant",
-            messages: currentAssistantGroup,
-          });
-          currentAssistantGroup = [];
-        }
-      }
-
-      currentOrder = message.order;
-      currentAssistantGroup.push(message);
-
-      // End group if this is an assistant message without tool calls
-      if (coreMessage.role === "assistant" && !message.tool) {
+      const previous = currentAssistantGroup.at(-1);
+      if (
+        previous &&
+        !continuesReply(previous, { order: message.order, role })
+      ) {
         groups.push({
           role: "assistant",
           messages: currentAssistantGroup,
         });
         currentAssistantGroup = [];
-        currentOrder = undefined;
+      }
+
+      currentAssistantGroup.push(message);
+
+      // End group if this is an assistant message without tool calls
+      if (role === "assistant" && !message.tool) {
+        groups.push({
+          role: "assistant",
+          messages: currentAssistantGroup,
+        });
+        currentAssistantGroup = [];
       }
     }
   }
@@ -463,6 +508,7 @@ function createAssistantUIMessage<
         toolCallId: string;
         isAutomatic?: boolean;
         signature?: string;
+        inputSchemaInput?: unknown;
       }
     | {
         type: "tool-approval-response";
@@ -484,11 +530,13 @@ function createAssistantUIMessage<
     const rawContent = message.message?.content;
     if (Array.isArray(rawContent)) {
       for (const part of rawContent) {
-        if (
-          part.type === "tool-approval-request" ||
-          part.type === "tool-approval-response"
-        ) {
-          approvalParts.push(part as ApprovalPart);
+        if (part.type === "tool-approval-request") {
+          approvalParts.push({
+            ...part,
+            ...loadInputSchemaInput(part.providerOptions),
+          });
+        } else if (part.type === "tool-approval-response") {
+          approvalParts.push(part);
         }
         // Check for execution-denied in tool-result outputs
         if (
@@ -510,18 +558,20 @@ function createAssistantUIMessage<
   const allParts: UIMessage<METADATA, DATA_PARTS, TOOLS>["parts"] = [];
 
   for (const message of group) {
-    const coreMessage = message.message && toModelMessage(message.message);
-    if (!coreMessage) continue;
-
-    const content = coreMessage.content;
-    const nonStringContent =
-      content && typeof content !== "string" ? content : [];
+    if (!message.message) continue;
+    const storedContent = message.message.content;
+    // Each stored part is read with the model part it is sent as, which drops
+    // what only the UI shows.
+    const parts =
+      typeof storedContent === "string"
+        ? []
+        : storedContent.flatMap((stored) =>
+            (toModelMessageContent([stored] as Content) as ModelPart[]).map(
+              (contentPart) => ({ stored, contentPart }),
+            ),
+          );
+    const nonStringContent = parts.map(({ contentPart }) => contentPart);
     const text = extractTextFromMessageDoc(message);
-    const storedContent = message.message!.content;
-    const storedTextParts = Array.isArray(storedContent)
-      ? storedContent.filter((part) => part.type === "text")
-      : [];
-    let textPartIndex = 0;
 
     const state = message.streaming
       ? ("streaming" as const)
@@ -552,10 +602,10 @@ function createAssistantUIMessage<
     }
 
     // Add all structured content parts
-    for (const contentPart of nonStringContent) {
+    for (const { stored, contentPart } of parts) {
       switch (contentPart.type) {
         case "text": {
-          const citations = storedTextParts[textPartIndex++]?.citations;
+          const citations = stored.type === "text" && stored.citations;
           allParts.push({
             state,
             ...metadataOf(contentPart),
@@ -592,8 +642,8 @@ function createAssistantUIMessage<
             type: "step-start",
           } satisfies StepStartUIPart);
           const callProviderMetadata = ownProviderMetadata(contentPart);
-          const toolPart: ToolUIPart<TOOLS> = {
-            type: `tool-${contentPart.toolName as keyof TOOLS & string}`,
+          const toolPart = {
+            ...toolPartFields(contentPart.toolName, stored),
             toolCallId: contentPart.toolCallId,
             input: contentPart.input as DeepPartial<
               TOOLS[keyof TOOLS & string]["input"]
@@ -609,7 +659,7 @@ function createAssistantUIMessage<
                   callProviderMetadata:
                     metadataOf(contentPart).providerMetadata,
                 }),
-          };
+          } as ToolUIPart<TOOLS> | DynamicToolUIPart;
           allParts.push(toolPart);
           break;
         }
@@ -623,12 +673,7 @@ function createAssistantUIMessage<
 
           // Check if this is an execution-denied result
           if (typedPart.output?.type === "execution-denied") {
-            const call = allParts.find(
-              (part) =>
-                part.type === `tool-${contentPart.toolName}` &&
-                "toolCallId" in part &&
-                part.toolCallId === contentPart.toolCallId,
-            ) as ToolUIPart | undefined;
+            const call = findToolPart(allParts, contentPart);
 
             if (call) {
               call.state = "output-denied";
@@ -655,29 +700,29 @@ function createAssistantUIMessage<
             typeof typedPart.output?.type === "string"
               ? typedPart.output.value
               : typedPart.output;
-          // Check for error at both the content part level (isError) and message level
-          // isError may exist on stored tool results but isn't in ToolResultPart type
+          // isError may exist on stored tool results but isn't in ToolResultPart type.
+          // A failed row's `error` says why its step ended, not how this call
+          // did, so it never marks a result as failed.
           const outputType = typedPart.output?.type;
           const hasError =
             (contentPart as { isError?: boolean }).isError ||
-            message.error ||
             outputType === "error-text" ||
             outputType === "error-json";
-          const errorText =
-            message.error ||
-            (hasError
-              ? outputType === "error-json" && typeof output !== "string"
-                ? JSON.stringify(output)
-                : String(output)
-              : undefined);
-          const call = allParts.find(
-            (part) =>
-              part.type === `tool-${contentPart.toolName}` &&
-              "toolCallId" in part &&
-              part.toolCallId === contentPart.toolCallId,
-          ) as ToolUIPart | undefined;
+          const errorText = hasError
+            ? outputType === "error-json" && typeof output !== "string"
+              ? JSON.stringify(output)
+              : String(output)
+            : undefined;
+          const call = findToolPart(allParts, contentPart);
+          // A value kept in file storage shows as empty, with its reference
+          // in the part's metadata, as its stream chunk showed it.
+          const savedMetadata = metadataOf(contentPart).providerMetadata;
+          const savedOutput = typedPart.output;
+          const where = savedValueOf(savedOutput);
           const resultProviderMetadata =
-            metadataOf(contentPart).providerMetadata;
+            where.kind === "stored" && isStorableOutput(savedOutput)
+              ? chunkMetadataWithRef(savedMetadata, where.ref, savedOutput.type)
+              : savedMetadata;
           if (call) {
             if (resultProviderMetadata) {
               (
@@ -696,24 +741,25 @@ function createAssistantUIMessage<
             }
           } else {
             // Tool call is on a previous page - create standalone tool part
+            const fields = toolPartFields(contentPart.toolName, stored);
             if (hasError) {
               allParts.push({
-                type: `tool-${contentPart.toolName}`,
+                ...fields,
                 toolCallId: contentPart.toolCallId,
                 state: "output-error",
                 input: undefined,
                 errorText: errorText ?? "Unknown error",
                 ...(resultProviderMetadata ? { resultProviderMetadata } : {}),
-              } satisfies ToolUIPart<TOOLS>);
+              } as ToolUIPart<TOOLS> | DynamicToolUIPart);
             } else {
               allParts.push({
-                type: `tool-${contentPart.toolName}`,
+                ...fields,
                 toolCallId: contentPart.toolCallId,
                 state: "output-available",
                 input: undefined,
                 output,
                 ...(resultProviderMetadata ? { resultProviderMetadata } : {}),
-              } satisfies ToolUIPart<TOOLS>);
+              } as ToolUIPart<TOOLS> | DynamicToolUIPart);
             }
           }
           break;
@@ -725,6 +771,7 @@ function createAssistantUIMessage<
             approvalId: string;
             isAutomatic?: boolean;
             signature?: string;
+            inputSchemaInput?: unknown;
           };
           const toolCallPart = allParts.find(
             (part) =>
@@ -740,6 +787,9 @@ function createAssistantUIMessage<
                 : {}),
               ...(typedPart.signature !== undefined
                 ? { signature: typedPart.signature }
+                : {}),
+              ...(typedPart.inputSchemaInput !== undefined
+                ? { inputSchemaInput: typedPart.inputSchemaInput }
                 : {}),
             };
           } else {
@@ -841,6 +891,9 @@ function createAssistantUIMessage<
           ...(approvalPart.signature !== undefined
             ? { signature: approvalPart.signature }
             : {}),
+          ...(approvalPart.inputSchemaInput !== undefined
+            ? { inputSchemaInput: approvalPart.inputSchemaInput }
+            : {}),
         };
         if (!finalStates.has(toolCallPart.state)) {
           toolCallPart.state = "approval-requested";
@@ -913,6 +966,8 @@ function createAssistantUIMessage<
     metadata: group.find((m) => m.metadata)?.metadata,
   };
 }
+
+type ModelPart = Exclude<Content, string>[number];
 
 type ContentMetadata = {
   providerOptions?: ProviderOptions;
@@ -1007,16 +1062,59 @@ function toSourcePart(
   } satisfies SourceDocumentUIPart;
 }
 
+function findToolPart(
+  parts: UIMessage["parts"],
+  { toolName, toolCallId }: { toolName: string; toolCallId: string },
+) {
+  return parts.find(
+    (part) =>
+      "toolCallId" in part &&
+      part.toolCallId === toolCallId &&
+      (part.type === "dynamic-tool"
+        ? part.toolName === toolName
+        : part.type === `tool-${toolName}`),
+  ) as ToolUIPart | undefined;
+}
+
+/**
+ * Whether an assistant or tool message continues the reply of the assistant
+ * message before it. toUIMessages groups rows by it, and combineUIMessages
+ * re-joins UI messages split by pages or streams by it.
+ * A failed attempt ends its reply after its own tool results: an assistant
+ * message after it is a retry, shown as a reply of its own.
+ */
+function continuesReply(
+  previous: { order: number; status: UIStatus },
+  next: { order: number; role: "assistant" | "tool" },
+): boolean {
+  return (
+    next.order === previous.order &&
+    (previous.status !== "failed" || next.role === "tool")
+  );
+}
+
 export function combineUIMessages(messages: UIMessage[]): UIMessage[] {
   const combined = messages.reduce((acc, message) => {
     if (!acc.length) {
       return [message];
     }
     const previous = acc.at(-1)!;
+    // A UI message that starts with a part of a call in the one before is that
+    // call's tool row, split from it by a page. A retry's call, even with a
+    // reused id, can't start one: a call always follows its step-start part.
+    const first = message.parts.at(0);
+    const role =
+      first !== undefined &&
+      "toolCallId" in first &&
+      previous.parts.some(
+        (part) => "toolCallId" in part && part.toolCallId === first.toolCallId,
+      )
+        ? "tool"
+        : "assistant";
     if (
-      message.order !== previous.order ||
-      previous.role !== message.role ||
-      message.role !== "assistant"
+      previous.role !== "assistant" ||
+      message.role !== "assistant" ||
+      !continuesReply(previous, { order: message.order, role })
     ) {
       acc.push(message);
       return acc;

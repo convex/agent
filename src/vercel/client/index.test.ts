@@ -9,7 +9,7 @@ import {
   type MessageDoc,
 } from "../index.js";
 import { v } from "convex/values";
-import { stepCountIs } from "ai";
+import { Output, stepCountIs } from "ai";
 import { app, components } from "./setup.test.js";
 import { z } from "zod/v4";
 import { MockLanguageModel, mockModel } from "./mockModel.js";
@@ -159,6 +159,12 @@ const generateObjectAction = agent.asObjectAction({
 });
 const generateTextAction = agent.asTextAction({});
 const streamTextAction = agent.asTextAction({ stream: true });
+const helloOutput = Output.object({ schema: z.object({ hello: z.string() }) });
+const generateOutputAction = agent.asTextAction({ output: helloOutput });
+const streamOutputAction = agent.asTextAction({
+  output: helloOutput,
+  stream: true,
+});
 const saveMessageMutation = agent.asSaveMessagesMutation();
 
 const createAndGenerate = app.action({
@@ -241,6 +247,19 @@ const fetchContextAction = app.action({
   },
 });
 
+const generateWithoutRecentMessages = app.action({
+  args: { threadId: v.string(), promptMessageId: v.string() },
+  handler: async (ctx, args) => {
+    const { savedMessages } = await agent.generateText(
+      ctx,
+      { threadId: args.threadId },
+      { promptMessageId: args.promptMessageId },
+      { contextOptions: { recentMessages: 0 } },
+    );
+    return savedMessages!.map(({ order, stepOrder }) => ({ order, stepOrder }));
+  },
+});
+
 const { api, internal, createTest } = app.defineModules({
   index: {
     captureRawBodies,
@@ -251,12 +270,15 @@ const { api, internal, createTest } = app.defineModules({
     generateObjectAction,
     generateTextAction,
     streamTextAction,
+    generateOutputAction,
+    streamOutputAction,
     saveMessageMutation,
     createAndGenerate,
     continueThreadAction,
     generateTextWithThread,
     generateObjectWithThread,
     fetchContextAction,
+    generateWithoutRecentMessages,
   },
 });
 
@@ -546,6 +568,22 @@ describe("Agent-generated mutations/actions/queries", () => {
     expect(objResult.object).toBeDefined();
   });
 
+  test.each(["generateOutputAction", "streamOutputAction"] as const)(
+    "asTextAction with an output returns it: %s",
+    async (action) => {
+      const t = createTest();
+      const threadId = await t.run(async (ctx) =>
+        createThread(ctx, components.agent, { userId: "8" }),
+      );
+      const result = await t.action(internal.index[action], {
+        threadId,
+        prompt: "Give object",
+      });
+      const hello: string = result.output.hello;
+      expect(hello).toBe("world");
+    },
+  );
+
   test("asTextAction maps its system wire field to AI SDK instructions", async () => {
     const t = createTest();
     const before = agentModel.doGenerateCalls.length;
@@ -604,5 +642,36 @@ describe("Agent context and search options", () => {
       contextOptions: { recentMessages: 1 },
     });
     expect(context.length).toBeGreaterThan(0);
+  });
+
+  test("generateText sends promptMessageId when recentMessages is 0 (#559)", async () => {
+    const t = createTest();
+    const threadId = await t.run(async (ctx) =>
+      createThread(ctx, components.agent, { userId: "11" }),
+    );
+    const save = (content: string) =>
+      t.run(async (ctx) =>
+        agent.saveMessage(ctx, {
+          threadId,
+          userId: "11",
+          message: { role: "user", content },
+        }),
+      );
+    await save("Earlier history");
+    const { messageId, message } = await save("Only send this prompt");
+
+    const saved = await t.action(api.index.generateWithoutRecentMessages, {
+      threadId,
+      promptMessageId: messageId,
+    });
+
+    expect(agentModel.doGenerateCalls.at(-1)!.prompt).toEqual([
+      { role: "system", content: "You are a test agent" },
+      {
+        role: "user",
+        content: [{ type: "text", text: "Only send this prompt" }],
+      },
+    ]);
+    expect(saved).toEqual([{ order: message.order, stepOrder: 1 }]);
   });
 });

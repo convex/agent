@@ -11,6 +11,7 @@ import { saveAgentMessages } from "./messages.js";
 import type { Message } from "../../validators.js";
 import { assert } from "convex-helpers";
 import type { VectorDimension } from "../../component/vector/tables.js";
+import type { Resume } from "./durable.js";
 
 export async function saveInputMessages(
   ctx: MutationCtx | ActionCtx,
@@ -32,14 +33,26 @@ export async function saveInputMessages(
     storageOptions?: {
       saveMessages?: "all" | "promptAndOutput";
     };
+    /** Starts the generation's stream with its pending message. */
+    createStream?: Parameters<typeof saveAgentMessages>[2]["createStream"];
+    generationId?: string;
+    /** The call's replyKey, kept on the reply's pending row. */
+    replyKey?: string;
+    /** The call's replyKey, if it takes a finished reply over a new one. */
+    reuseReply?: string;
+    /** The reply a call with `regenerate: true` deletes. */
+    replaceReply?: { key: string; legacyAgentName?: string };
+    turn?: string;
   } & Pick<
     Config,
     "usageHandler" | "textEmbeddingModel" | "embeddingModel" | "callSettings"
   >,
 ): Promise<{
   promptMessageId: string | undefined;
-  pendingMessage: MessageDoc;
+  pendingMessage: MessageDoc | undefined;
   savedMessages: MessageDoc[];
+  streamId: string | undefined;
+  resume?: Resume;
 }> {
   const shouldSave = args.storageOptions?.saveMessages ?? "promptAndOutput";
   // If only a promptMessageId is provided, this will be empty.
@@ -83,24 +96,59 @@ export async function saveInputMessages(
       embeddings.vectors.push(null);
     }
   }
-  const saved = await saveAgentMessages(ctx, component, {
-    threadId,
-    userId,
-    messages: [...toSave, { role: "assistant", content: [] }],
-    metadata: [
-      ...Array.from({ length: toSave.length }, () => ({})),
-      { status: "pending" },
-    ],
-    failPendingSteps: !!args.promptMessageId,
-    promptMessageId: args.promptMessageId,
-    embeddings,
-    onSaveMessages: args.onSaveMessagesHandle,
-  });
+  if (args.turn !== undefined && toSave.length > 0) {
+    throw new Error("A turn's generation saves no new messages");
+  }
+  // A turn's generation begins with its handle, and gets the turn's prompt
+  // and saved steps back. A plain generation saves its input messages.
+  const saved =
+    args.turn !== undefined
+      ? await ctx.runMutation(component.generations.begin, {
+          turn: args.turn,
+          threadId,
+          userId,
+          promptMessageId: args.promptMessageId,
+          failPendingSteps: true,
+          onSaveMessages: args.onSaveMessagesHandle,
+          createStream: args.createStream,
+        })
+      : await saveAgentMessages(ctx, component, {
+          threadId,
+          userId,
+          messages: [...toSave, { role: "assistant", content: [] }],
+          metadata: [
+            ...Array.from({ length: toSave.length }, () => ({})),
+            { status: "pending" },
+          ],
+          failPendingSteps: !!args.promptMessageId,
+          promptMessageId: args.promptMessageId,
+          embeddings,
+          onSaveMessages: args.onSaveMessagesHandle,
+          createStream: args.createStream,
+          generationId: args.generationId,
+          replyKey: args.replyKey,
+          reuseReply: args.reuseReply,
+          replaceReply: args.replaceReply,
+        });
+  const resume = saved.resume as Resume | undefined;
+  // A plain generation with a finished reply saves nothing: that reply came
+  // back in saved.messages, and replays.
+  if (resume?.done) {
+    return {
+      streamId: undefined,
+      promptMessageId: resume.promptMessageId,
+      pendingMessage: undefined,
+      savedMessages: saved.messages,
+      resume,
+    };
+  }
   return {
+    streamId: saved.streamId,
     promptMessageId: toSave.length
       ? saved.messages.at(-2)!._id
-      : args.promptMessageId,
-    pendingMessage: saved.messages.at(-1)!,
+      : (resume?.promptMessageId ?? args.promptMessageId),
+    pendingMessage: saved.messages.at(-1),
     savedMessages: saved.messages.slice(0, -1),
+    resume,
   };
 }

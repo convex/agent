@@ -247,6 +247,31 @@ generated lazily if the message is used as a prompt. Or you can provide an
 embedding upfront if it's available, or later explicitly generate them using
 `agent.generateEmbeddings`.
 
+### Saving a message once
+
+A webhook can deliver the same event twice. Pass its ID as `idempotencyKey`, so
+the second delivery adds no message and starts no reply:
+
+```ts
+const { messageId, repeated } = await agent.saveMessage(ctx, {
+  threadId,
+  prompt: event.text,
+  idempotencyKey: event.id,
+  generate: internal.chat.respond,
+});
+```
+
+The second call returns the first `messageId`, with `repeated: true`. If you
+schedule the reply yourself rather than with `generate`, skip that when
+`repeated` is true. A key applies to one thread and the `userId` the save
+passes. A save passing a `userId` also repeats a save with the key that passed
+none, unless its messages belong to another user. A key is remembered for as
+long as its thread exists. Once every message it saved is deleted, the same key
+saves them again.
+
+Mutations called from a Convex client don't need a key: Convex runs each one
+once.
+
 ## Configuring the storage of messages
 
 Generally the defaults are fine, but if you want to pass in multiple messages
@@ -339,7 +364,9 @@ thread. Reports can arrive out of order, so re-read messages that still exist by
 id. A `delete` entry's message is already gone, and the report carries its
 `order`, `stepOrder` and `status`. If the Agent can't resolve the mutation, for
 example after a deploy removed it, the call fails before it saves. Writes made
-without the Agent aren't reported.
+without the Agent aren't reported. When a
+[durable turn](./durable-generations.mdx) ends, the hook also gets a call with
+`messages: []` and `ended`.
 
 ```ts
 import { Agent, vOnSaveMessagesArgs } from "@convex-dev/agent";

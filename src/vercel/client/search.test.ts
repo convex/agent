@@ -1150,6 +1150,185 @@ describe("search.ts", () => {
       ]);
     });
 
+    it("reads the prompt's turn without recent messages, once beside search (#559)", async () => {
+      const threadId = await createTestThread("user559");
+      const vector = Array.from({ length: 128 }, (_, i) => (i === 0 ? 1 : 0));
+      const save = (
+        messages: { role: "user" | "assistant"; content: string }[],
+        vectors: (number[] | null)[],
+      ) =>
+        t.run((mutCtx) =>
+          saveMessages(mutCtx, components.agent, {
+            threadId,
+            userId: "user559",
+            messages,
+            embeddings: { model: "test-embedding", vectors },
+          }),
+        );
+      await save(
+        [
+          { role: "user", content: "The keyword is mango" },
+          { role: "assistant", content: "Noted" },
+        ],
+        [vector, null],
+      );
+      const { messages: saved } = await save(
+        [
+          { role: "user", content: "What was the keyword?" },
+          { role: "assistant", content: "Checking" },
+        ],
+        [null, null],
+      );
+
+      const result = await fetchContextWithPrompt(ctx, components.agent, {
+        ...baseArgs,
+        userId: "user559",
+        threadId,
+        prompt: undefined,
+        messages: undefined,
+        promptMessageId: saved[0]._id,
+        embeddingModel: new MockEmbeddingModelV4({
+          modelId: "test-embedding",
+          doEmbed: async ({ values }) => ({
+            embeddings: values.map(() => vector),
+            warnings: [],
+          }),
+        }),
+        contextOptions: {
+          recentMessages: 0,
+          searchOptions: {
+            vectorSearch: true,
+            limit: 1,
+            // Reaches the prompt's turn from the search hit before it.
+            messageRange: { before: 0, after: 2 },
+          },
+        },
+      });
+
+      expect(result.messages.map((m) => m.content)).toEqual([
+        "The keyword is mango",
+        "What was the keyword?",
+        "Checking",
+      ]);
+      expect([result.order, result.stepOrder]).toEqual([saved[0].order, 0]);
+    });
+
+    it("reads no history without recent messages when the prompt is pending or another thread's", async () => {
+      const threadId = await createTestThread("user559-guard");
+      const otherThreadId = await createTestThread("user559-guard");
+      const save = (
+        id: string,
+        messages: { role: "user" | "assistant"; content: string }[],
+        status: "pending" | "success" = "success",
+      ) =>
+        t.run((mutCtx) =>
+          saveMessages(mutCtx, components.agent, {
+            threadId: id,
+            userId: "user559-guard",
+            messages,
+            metadata: messages.map(() => ({ status })),
+          }),
+        );
+      await save(threadId, [
+        { role: "user", content: "Earlier question" },
+        { role: "assistant", content: "Earlier answer" },
+      ]);
+      const prompt = [{ role: "user" as const, content: "Prompt" }];
+      const { messages: pending } = await save(threadId, prompt, "pending");
+      const { messages: foreign } = await save(otherThreadId, prompt);
+
+      for (const prompt of [pending[0], foreign[0]]) {
+        const result = await fetchContextWithPrompt(ctx, components.agent, {
+          ...baseArgs,
+          userId: "user559-guard",
+          threadId,
+          prompt: undefined,
+          messages: undefined,
+          promptMessageId: prompt._id,
+          contextOptions: { recentMessages: 0 },
+        });
+        expect(result).toEqual({
+          messages: [],
+          messageIds: [],
+          order: undefined,
+          stepOrder: undefined,
+        });
+      }
+    });
+
+    it("reads the prompt with only a userId, and another user's or a deleted one like a missing one (#574)", async () => {
+      const save = async (userId: string, content: string) => {
+        const threadId = await createTestThread(userId);
+        const { messages } = await t.run((mutCtx) =>
+          saveMessages(mutCtx, components.agent, {
+            threadId,
+            userId,
+            messages: [{ role: "user", content }],
+          }),
+        );
+        return messages[0];
+      };
+      const fetch = (promptMessageId: string) =>
+        fetchContextWithPrompt(ctx, components.agent, {
+          ...baseArgs,
+          userId: "user574",
+          threadId: undefined,
+          prompt: undefined,
+          messages: undefined,
+          promptMessageId,
+        });
+      const mine = await save("user574", "What was the code word?");
+      const theirs = await save("someone else", "Not yours");
+      const deleted = await save("user574", "Deleted");
+      await t.run((mutCtx) =>
+        mutCtx.runMutation(components.agent.messages.deleteByIds, {
+          messageIds: [deleted._id],
+        }),
+      );
+
+      expect(await fetch(mine._id)).toEqual({
+        messages: [{ role: "user", content: "What was the code word?" }],
+        messageIds: [mine._id],
+        order: mine.order,
+        stepOrder: 0,
+      });
+      for (const prompt of [theirs, deleted]) {
+        expect(await fetch(prompt._id)).toEqual({
+          messages: [],
+          messageIds: [],
+          order: undefined,
+          stepOrder: undefined,
+        });
+      }
+    });
+
+    it("fills the recent window past a page the byte cap cut short", async () => {
+      const threadId = await createTestThread("userBig");
+      const big = "x".repeat(400_000);
+      for (let batch = 0; batch < 3; batch++) {
+        await t.run((mutCtx) =>
+          saveMessages(mutCtx, components.agent, {
+            threadId,
+            userId: "userBig",
+            messages: Array.from({ length: 5 }, (_, i) => ({
+              role: "user" as const,
+              content: `${batch * 5 + i} ${big}`,
+            })),
+          }),
+        );
+      }
+
+      const recent = await fetchContextMessages(ctx, components.agent, {
+        userId: "userBig",
+        threadId,
+        contextOptions: { recentMessages: 15 },
+      });
+
+      expect(recent.map((m) => Number(m.text!.split(" ", 1)[0]))).toEqual(
+        Array.from({ length: 15 }, (_, i) => i),
+      );
+    });
+
     it("still omits an older order longer than the window when the continued one has no successful messages", async () => {
       const threadId = await createTestThread("user433b");
       const steps = Array.from({ length: 1_103 }, (_, i) => ({
@@ -1471,5 +1650,66 @@ describe("search.ts", () => {
       expect(result.messages[1].content).toBe("Input message"); // inputMessages
       expect(result.messages[2].content).toBe("Default prompt"); // inputPrompt
     });
+  });
+
+  it("searches by a target message from another of the user's threads", async () => {
+    const mine = await createTestThread("me");
+    const older = await createTestThread("me");
+    await createTestMessages(mine, "me", [
+      { role: "user", content: "banana bread", order: 0 },
+    ]);
+    const { messages } = await t.run((mutCtx) =>
+      saveMessages(mutCtx, components.agent, {
+        threadId: older,
+        userId: "me",
+        messages: [{ role: "user", content: "banana" }],
+      }),
+    );
+
+    const found = await fetchContextMessages(ctx, components.agent, {
+      userId: undefined,
+      threadId: mine,
+      targetMessageId: messages[0]._id,
+      contextOptions: {
+        recentMessages: 0,
+        searchOtherThreads: true,
+        searchOptions: { textSearch: true, limit: 5 },
+      },
+    });
+    expect(found.map((m) => m.text)).toContain("banana bread");
+  });
+
+  it("treats another user's target like a missing one when given only a userId", async () => {
+    const theirs = await createTestThread("someone else");
+    const save = (content: string) =>
+      t.run((mutCtx) =>
+        saveMessages(mutCtx, components.agent, {
+          threadId: theirs,
+          userId: "someone else",
+          messages: [{ role: "user", content }],
+        }),
+      );
+    const { messages } = await save("banana");
+    const { messages: deleted } = await save("deleted");
+    await t.run((mutCtx) =>
+      mutCtx.runMutation(components.agent.messages.deleteByIds, {
+        messageIds: [deleted[0]._id],
+      }),
+    );
+    const fetch = (targetMessageId: string) =>
+      fetchContextMessages(ctx, components.agent, {
+        userId: "me",
+        threadId: undefined,
+        targetMessageId,
+        contextOptions: {
+          recentMessages: 0,
+          searchOptions: { textSearch: true, limit: 5 },
+        },
+      }).then(
+        (found) => found.map((m) => m.text),
+        (e: Error) => e.message,
+      );
+
+    expect(await fetch(messages[0]._id)).toEqual(await fetch(deleted[0]._id));
   });
 });

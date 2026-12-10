@@ -16,7 +16,7 @@ import type {
 } from "convex/server";
 import { useMemo } from "react";
 import type { SyncStreamsReturnValue } from "../client/types.js";
-import type { StreamArgs } from "../../validators.js";
+import type { MessageStatus, StreamArgs } from "../../validators.js";
 import type { StreamQuery } from "./types.js";
 import {
   type UIMessage,
@@ -133,6 +133,12 @@ export function useUIMessages<Query extends UIMessagesQuery<any, any>>(
       ? boolean
       : ErrorMessage<"To enable streaming, your query must take in streamArgs: vStreamArgs and return a streams object returned from syncStreams. See docs.">;
     skipStreamIds?: string[];
+    /**
+     * The statuses of the messages the query lists, like `listMessages`'s
+     * `statuses`. All by default. A stream whose save wrote a reply of one of
+     * these statuses is left out, as the reply shows instead.
+     */
+    statuses?: MessageStatus[];
   },
 ): UsePaginatedQueryResult<UIMessagesQueryResult<Query>> {
   // These are full messages
@@ -153,7 +159,11 @@ export function useUIMessages<Query extends UIMessagesQuery<any, any>>(
       paginated.status === "LoadingFirstPage"
       ? "skip"
       : ({ ...args, paginationOpts: { cursor: null, numItems: 0 } } as any),
-    { startOrder, skipStreamIds: options.skipStreamIds },
+    {
+      startOrder,
+      skipStreamIds: options.skipStreamIds,
+      statuses: options.statuses,
+    },
   );
 
   const results = useMemo(

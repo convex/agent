@@ -37,6 +37,17 @@ export type MessageStatus = Infer<typeof vMessageStatus>;
  * messages that still exist by id for their current state, and place them by
  * `order` and `stepOrder` rather than by arrival. A `delete` entry's message
  * is gone, and the entry carries its `order`, `stepOrder` and `status`.
+ *
+ * `ended` comes once each time a durable turn ends, with `messages: []`,
+ * scheduled in the transaction that ends it. `promptMessageId` is the turn's
+ * prompt. A turn waiting on an approval hasn't ended. The outcomes:
+ * - `"answered"`: its generation finished the reply.
+ * - `"failed"`: it failed, and `retryGeneration` can run it again.
+ * - `"exhausted"`: it failed, and no retry may run it again: it is out of
+ *   retries, or its model error isn't retryable.
+ * - `"stopped"`: a stop ended it, or its decisions carried no `generate`.
+ * - `"replaced"`: a new answer to its prompt, or a later prompt, replaced it.
+ * - `"deleted"`: its prompt, its reply, or its thread was deleted.
  */
 export const vOnSaveMessagesArgs = v.object({
   threadId: v.string(),
@@ -51,6 +62,20 @@ export const vOnSaveMessagesArgs = v.object({
       order: v.number(),
       stepOrder: v.number(),
       status: vMessageStatus,
+    }),
+  ),
+  ended: v.optional(
+    v.object({
+      promptMessageId: v.string(),
+      outcome: v.union(
+        v.literal("answered"),
+        v.literal("failed"),
+        v.literal("exhausted"),
+        v.literal("stopped"),
+        v.literal("replaced"),
+        v.literal("deleted"),
+      ),
+      reason: v.string(),
     }),
   ),
 });
@@ -720,6 +745,10 @@ export const vStreamArgs = v.optional(
 );
 export type StreamArgs = Infer<typeof vStreamArgs>;
 
+export const vStreamSaved = v.object({
+  status: v.union(v.literal("success"), v.literal("failed")),
+});
+
 export const vStreamMessage = v.object({
   streamId: v.string(),
   status: v.union(
@@ -727,6 +756,11 @@ export const vStreamMessage = v.object({
     v.literal("finished"),
     v.literal("aborted"),
   ),
+  // Why an aborted stream was aborted.
+  abortReason: v.optional(v.string()),
+  // An ended stream whose generation's saved messages hold what it carried,
+  // with the status of the reply its save wrote.
+  saved: v.optional(vStreamSaved),
   format: v.optional(
     v.union(v.literal("UIMessageChunk"), v.literal("TextStreamPart")),
   ),
@@ -834,15 +868,21 @@ export const vDecisionQuestion = v.union(
     instructions: v.optional(vDecisionInput),
     criteria: v.array(vDecisionInput),
   }),
-  v.object({ type: v.literal("box"), instructions: vDecisionInput }),
+  v.object({
+    type: v.literal("box"),
+    instructions: v.optional(vDecisionInput),
+  }),
   v.object({
     type: v.literal("boolean"),
     instructions: v.optional(vDecisionInput),
     criteria: v.optional(
-      v.object({
-        true: v.optional(vDecisionInput),
-        false: v.optional(vDecisionInput),
-      }),
+      v.union(
+        v.object({
+          true: v.optional(vDecisionInput),
+          false: v.optional(vDecisionInput),
+        }),
+        v.null(),
+      ),
     ),
   }),
 );

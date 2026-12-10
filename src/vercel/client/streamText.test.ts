@@ -1,8 +1,9 @@
-import { describe, expect, test } from "vitest";
-import { Agent, createThread } from "../index.js";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
+import { Agent, createThread, saveMessage } from "../index.js";
 import { v } from "convex/values";
 import { APICallError, type LanguageModelV4Source } from "@ai-sdk/provider";
-import { app, components } from "./setup.test.js";
+import { convertUint8ArrayToBase64 } from "@ai-sdk/provider-utils";
+import { app, components, limitDocumentSize } from "./setup.test.js";
 import { mockModel } from "./mockModel.js";
 import { runStreamCleanup } from "./streamText.js";
 import type { StreamingOptions } from "./streaming.js";
@@ -339,7 +340,15 @@ const streamTextAbortedMidStream = app.action({
         threadId,
         statuses: ["streaming"],
       });
-      if (streaming.length) {
+      const streamed =
+        streaming.length > 0 &&
+        (
+          await ctx.runQuery(components.agent.streams.listDeltas, {
+            threadId,
+            cursors: [{ streamId: streaming[0].streamId, cursor: 0 }],
+          })
+        ).length > 0;
+      if (streamed) {
         await ctx.runMutation(components.agent.streams.abort, {
           streamId: streaming[0].streamId,
           reason: "external abort",
@@ -349,6 +358,88 @@ const streamTextAbortedMidStream = app.action({
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     await result.consumeStream();
+  },
+});
+
+// A stop lands between two text deltas: the second is refused.
+const streamTextStoppedBetweenDeltas = app.action({
+  args: { threadId: v.string() },
+  handler: async (ctx, { threadId }) => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const model = mockModel({
+      doStream: async () => ({
+        stream: new ReadableStream({
+          async start(controller) {
+            controller.enqueue({ type: "stream-start", warnings: [] });
+            controller.enqueue({ type: "text-start", id: "t" });
+            controller.enqueue({
+              type: "text-delta",
+              id: "t",
+              delta: "Half. ",
+            });
+            await held;
+            controller.enqueue({
+              type: "text-delta",
+              id: "t",
+              delta: "More. ",
+            });
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            controller.enqueue({ type: "text-end", id: "t" });
+            controller.enqueue({
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: {
+                inputTokens: {
+                  total: 1,
+                  noCache: 1,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                },
+                outputTokens: { total: 1, text: 1, reasoning: 0 },
+              },
+            });
+            controller.close();
+          },
+        }),
+      }),
+    });
+    const result = await agent.streamText(
+      ctx,
+      { threadId },
+      { prompt: "Test", model },
+      {
+        saveStreamDeltas: {
+          returnImmediately: true,
+          chunking: "word",
+          throttleMs: 0,
+        },
+      },
+    );
+    for (let i = 0; i < 100; i++) {
+      const [live] = await ctx.runQuery(components.agent.streams.list, {
+        threadId,
+        statuses: ["streaming"],
+      });
+      const streamed =
+        live &&
+        (
+          await ctx.runQuery(components.agent.streams.listDeltas, {
+            threadId,
+            cursors: [{ streamId: live.streamId, cursor: 0 }],
+          })
+        ).some((d) => d.parts.some((p) => p.type === "text-delta"));
+      if (streamed) {
+        await ctx.runMutation(components.agent.streams.abort, {
+          streamId: live.streamId,
+          reason: "Stopped",
+        });
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    release();
+    await Promise.resolve(result.consumeStream()).catch(() => {});
   },
 });
 
@@ -428,8 +519,118 @@ const streamTextFinalSaveRejected = app.action({
   },
 });
 
+// The thread is deleted just before the save that starts its stream.
+const streamTextThreadDeletedBeforeStream = app.action({
+  args: { threadId: v.string(), returnImmediately: v.boolean() },
+  handler: async (ctx, { threadId, returnImmediately }) => {
+    const deletingCtx = {
+      ...ctx,
+      runMutation: (async (reference, args) => {
+        if (hasKeys(args, ["createStream"]) && args.createStream) {
+          await ctx.runAction(
+            components.agent.threads.deleteAllForThreadIdSync,
+            {
+              threadId,
+            },
+          );
+        }
+        return ctx.runMutation(reference, args);
+      }) as typeof ctx.runMutation,
+    };
+    const errors: string[] = [];
+    let aborts = 0;
+    try {
+      const result = await agent.streamText(
+        deletingCtx,
+        { threadId },
+        { prompt: "Test", onAbort: () => void aborts++ },
+        {
+          saveStreamDeltas: {
+            chunking: "word",
+            throttleMs: 0,
+            returnImmediately,
+          },
+        },
+      );
+      await result.consumeStream({
+        onError: (error) => void errors.push(errorToString(error)),
+      });
+      await result.text;
+    } catch (error) {
+      errors.push(errorToString(error));
+    }
+    const streams = await ctx.runQuery(components.agent.streams.list, {
+      threadId,
+      statuses: ["streaming", "finished", "aborted"],
+    });
+    return { errors, streams: streams.length, aborts };
+  },
+});
+
+const streamTextStoppedBeforeStart = app.action({
+  args: { threadId: v.string() },
+  handler: async (ctx, { threadId }) => {
+    const stop = new AbortController();
+    stop.abort("Stopped before start");
+    const result = await agent.streamText(
+      ctx,
+      { threadId },
+      { prompt: "Test", abortSignal: stop.signal },
+      { saveStreamDeltas: true },
+    );
+    await result.consumeStream();
+  },
+});
+
+// A generated picture past the 1 MiB a document holds, once base64 encoded.
+const picture = convertUint8ArrayToBase64(
+  Uint8Array.from({ length: 800_000 }, (_, i) => i % 251),
+);
+const streamTextGeneratedFile = app.action({
+  args: { type: v.union(v.literal("file"), v.literal("reasoning-file")) },
+  handler: async (ctx, { type }) => {
+    const painter = new Agent(components.agent, {
+      name: "painter",
+      languageModel: mockModel({
+        content: [
+          {
+            type,
+            mediaType: "image/png",
+            data: { type: "data", data: picture },
+          },
+          { type: "text", text: "Here." },
+        ],
+      }),
+    });
+    const threadId = await createThread(ctx, components.agent, {});
+    const result = await painter.streamText(
+      ctx,
+      { threadId },
+      { prompt: "Paint." },
+      { saveStreamDeltas: true },
+    );
+    await result.consumeStream();
+    const { page } = await painter.listMessages(ctx, {
+      threadId,
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+    return page
+      .filter((m) => m.message?.role === "assistant")
+      .map((m) => ({
+        status: m.status,
+        files: (
+          m.message!.content as { type: string; data?: unknown; url?: string }[]
+        )
+          .filter((p) => p.type === type)
+          .map((p) => String(p.url ?? p.data).startsWith("https://")),
+        owned: m.fileIds?.length ?? 0,
+      }));
+  },
+});
+
 const { api, createTest } = app.defineModules({
   streamText: {
+    streamTextStoppedBeforeStart,
     streamTextReturnImmediately,
     streamTextEmptyAwaited,
     streamTextEmptyReturnImmediately,
@@ -441,11 +642,28 @@ const { api, createTest } = app.defineModules({
     streamTextFullStreamErrors,
     streamTextRejectedRequest,
     streamTextAbortedMidStream,
+    streamTextStoppedBetweenDeltas,
     streamTextEmptyNoStorageAwaited,
     streamTextWithSources,
     streamTextFinalSaveRejected,
+    streamTextThreadDeletedBeforeStream,
+    streamTextGeneratedFile,
   },
 });
+
+test.each(["file", "reasoning-file"] as const)(
+  "streamText saves a generated %s past a document's size in file storage",
+  async (type) => {
+    limitDocumentSize();
+    onTestFinished(() => {
+      vi.restoreAllMocks();
+    });
+    const t = createTest();
+    expect(
+      await t.action(api.streamText.streamTextGeneratedFile, { type }),
+    ).toEqual([{ status: "success", files: [true], owned: 1 }]);
+  },
+);
 
 describe("streamText source visibility", () => {
   test.each([
@@ -801,7 +1019,7 @@ describe("saveStreamDeltas flushes buffered parts (issue #323)", () => {
     ).toBe(FINAL_TEXT);
   });
 
-  test("an out of band abort keeps the step that finished before it was seen", async () => {
+  test("an out of band abort ends the reply with its reason, even after its step finished", async () => {
     const t = createTest();
     const threadId = await t.run(async (ctx) =>
       createThread(ctx, components.agent, { userId: "u1" }),
@@ -819,8 +1037,8 @@ describe("saveStreamDeltas flushes buffered parts (issue #323)", () => {
     expect(streams).toHaveLength(1);
     expect(streams[0].status).toBe("aborted");
 
-    // The generation learns of the abort only after its step finished. An
-    // abort stops what hasn't finished, and doesn't rewrite what has.
+    // The generation learns of the abort only after its step finished: the
+    // stop ends the reply, whatever its writer saves after it.
     const messages = await t.run(async (ctx) =>
       agent.listMessages(ctx, {
         threadId,
@@ -830,8 +1048,64 @@ describe("saveStreamDeltas flushes buffered parts (issue #323)", () => {
     expect(
       messages.page
         .filter((m) => m.message?.role === "assistant")
-        .map((m) => m.status),
-    ).toEqual(["success"]);
+        .map((m) => [m.status, m.error]),
+    ).toEqual([["failed", "external abort"]]);
+  });
+
+  test("a stream its already aborted signal stops records the signal's reason, as its reply does", async () => {
+    const t = createTest();
+    const threadId = await t.run(async (ctx) =>
+      createThread(ctx, components.agent, { userId: "u1" }),
+    );
+    await t.action(api.streamText.streamTextStoppedBeforeStart, { threadId });
+    await t.finishAllScheduledFunctions(() => {});
+    const streams = await t.run(async (ctx) =>
+      ctx.runQuery(components.agent.streams.list, {
+        threadId,
+        statuses: ["streaming", "finished", "aborted"],
+      }),
+    );
+    const messages = await t.run(async (ctx) =>
+      agent.listMessages(ctx, {
+        threadId,
+        statuses: ["pending", "success", "failed"],
+        paginationOpts: { cursor: null, numItems: 50 },
+      }),
+    );
+    expect({
+      streams: streams.map((s) => [s.status, s.abortReason]),
+      replies: messages.page
+        .filter((m) => m.message?.role === "assistant")
+        .map((m) => [m.status, m.error]),
+    }).toEqual({
+      streams: [["aborted", "Stopped before start"]],
+      replies: [["failed", "Stopped before start"]],
+    });
+  });
+
+  test("a generation whose next delta a stop refused ends with the stop's reason and what it streamed", async () => {
+    const t = createTest();
+    const threadId = await t.run(async (ctx) =>
+      createThread(ctx, components.agent, { userId: "u1" }),
+    );
+
+    await t.action(api.streamText.streamTextStoppedBetweenDeltas, {
+      threadId,
+    });
+    await t.finishAllScheduledFunctions(() => {});
+
+    const messages = await t.run(async (ctx) =>
+      agent.listMessages(ctx, {
+        threadId,
+        statuses: ["pending", "success", "failed"],
+        paginationOpts: { cursor: null, numItems: 50 },
+      }),
+    );
+    expect(
+      messages.page
+        .filter((m) => m.message?.role === "assistant")
+        .map((m) => [m.status, m.error, m.text]),
+    ).toEqual([["failed", "Stopped", "Half. "]]);
   });
 
   test("the awaited path keeps every part up to the last step end", async () => {
@@ -969,4 +1243,130 @@ describe("the deferred final save fails", () => {
         .map((m) => [m.status, m.text]),
     ).toEqual([["success", "filled elsewhere"]]);
   });
+});
+
+describe("the thread is deleted before the stream is created", () => {
+  // The stream starts with the pending message's save, which the caller
+  // awaits either way, so its failure is the caller's error.
+  test.each([
+    ["awaited deltas", false, ["not found"]],
+    ["returnImmediately", true, ["not found"]],
+  ])(
+    "leaves no stream row or unhandled rejection with %s",
+    async (_, returnImmediately, expectedErrors) => {
+      const t = createTest();
+      const threadId = await t.run(async (ctx) =>
+        createThread(ctx, components.agent, { userId: "u1" }),
+      );
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandled.push(reason);
+      };
+      process.on("unhandledRejection", onUnhandled);
+      let result;
+      try {
+        result = await t.action(
+          api.streamText.streamTextThreadDeletedBeforeStream,
+          { threadId, returnImmediately },
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      } finally {
+        process.off("unhandledRejection", onUnhandled);
+      }
+      expect(result.streams).toBe(0);
+      expect(result.aborts).toBe(1);
+      expect(
+        result.errors.map((e) =>
+          e.includes(`Thread ${threadId} not found`) ? "not found" : e,
+        ),
+      ).toEqual(expectedErrors);
+      expect(unhandled.map(errorToString)).toEqual([]);
+    },
+  );
+});
+
+test("a saved generation's stream has the call's provider options over the Agent's, as the model gets them", async () => {
+  const optioned = new Agent(components.agent, {
+    name: "optioned-stream-test",
+    languageModel: mockModel({
+      content: [{ type: "text", text: FINAL_TEXT }],
+    }),
+    providerOptions: { openai: { user: "agent" } },
+  });
+  const providerOptions = { openai: { user: "call" } };
+  const t = createTest();
+  const threadId = await t.run((ctx) =>
+    createThread(ctx, components.agent, {}),
+  );
+  await t.action(async (ctx) => {
+    const result = await optioned.streamText(
+      ctx,
+      { threadId },
+      { prompt: "Go.", providerOptions },
+      { saveStreamDeltas: { throttleMs: 0 } },
+    );
+    await result.consumeStream();
+  });
+  const streams = await t.query((ctx) =>
+    ctx.runQuery(components.agent.streams.list, {
+      threadId,
+      statuses: ["streaming", "finished", "aborted"],
+    }),
+  );
+  expect(streams.map((s) => s.providerOptions)).toEqual([providerOptions]);
+});
+
+test.each(["file", "reasoning-file"] as const)(
+  "a mutation saves a %s's bytes inline, as it can't store them",
+  async (type) => {
+    const t = createTest();
+    const bytes = Uint8Array.from({ length: 100_000 }, (_, i) => i % 251);
+    const saved = await t.mutation(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const { message } = await saveMessage(ctx, components.agent, {
+        threadId,
+        message: {
+          role: "assistant",
+          content: [{ type, mediaType: "image/png", data: bytes }],
+        },
+      });
+      return message;
+    });
+    const [part] = saved.message!.content as { data?: unknown }[];
+    expect({
+      inline: part.data instanceof ArrayBuffer,
+      owned: saved.fileIds?.length ?? 0,
+    }).toEqual({ inline: true, owned: 0 });
+  },
+);
+
+test("a mutation saves base64 files past the inline budget inline, as it can't store them", async () => {
+  const t = createTest();
+  // Four files of about 150 KiB of base64 each: 600 KiB in all.
+  const files = Array.from({ length: 4 }, (_, n) =>
+    convertUint8ArrayToBase64(
+      Uint8Array.from({ length: 112_000 }, (_, i) => (i * (n + 1)) % 251),
+    ),
+  );
+  const saved = await t.mutation(async (ctx) => {
+    const threadId = await createThread(ctx, components.agent, {});
+    const { message } = await saveMessage(ctx, components.agent, {
+      threadId,
+      message: {
+        role: "user",
+        content: files.map((data) => ({
+          type: "file" as const,
+          mediaType: "image/png",
+          data,
+        })),
+      },
+    });
+    return message;
+  });
+  expect({
+    inline: (saved.message!.content as { data?: unknown }[]).map(
+      (part, i) => part.data === files[i],
+    ),
+    owned: saved.fileIds?.length ?? 0,
+  }).toEqual({ inline: [true, true, true, true], owned: 0 });
 });

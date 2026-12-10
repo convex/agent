@@ -3,14 +3,15 @@ import { useMemo, useState, useEffect } from "react";
 import { type UIDataTypes, type UIMessageChunk, type UITools } from "ai";
 import type { StreamQuery, StreamQueryArgs } from "./types.js";
 import { type UIMessage } from "../UIMessages.js";
+import type { MessageStatus } from "../../validators.js";
 import {
   applyUIMessageChunksIncremental,
   blankUIMessage,
   emptyIncrementalStreamState,
-  getParts,
   statusFromStreamStatus,
   type IncrementalStreamState,
 } from "../deltas.js";
+import { collectContiguousStreamParts } from "../../streaming/persistedUIMessageChunks.js";
 import { useDeltaStreams } from "./useDeltaStreams.js";
 
 // Polyfill structuredClone to support incremental UI-message reduction on React Native.
@@ -46,6 +47,8 @@ export function useStreamingUIMessages<
   options?: {
     startOrder?: number;
     skipStreamIds?: string[];
+    /** The statuses of the messages the query lists. All by default. */
+    statuses?: MessageStatus[];
   },
   // TODO: make generic on metadata, etc.
 ): UIMessage<METADATA, DATA_PARTS, TOOLS>[] | undefined {
@@ -109,10 +112,8 @@ export function useStreamingUIMessages<
             const prevState =
               existing?.streamState ?? emptyIncrementalStreamState();
 
-            const { parts: newParts, cursor } = getParts<UIMessageChunk>(
-              deltas,
-              fromCursor,
-            );
+            const { parts: newParts, cursor } =
+              collectContiguousStreamParts<UIMessageChunk>(deltas, fromCursor);
 
             const base =
               existing?.uiMessage ??
@@ -139,11 +140,12 @@ export function useStreamingUIMessages<
               ];
             }
 
-            const { message, streamState } = applyUIMessageChunksIncremental(
-              base as UIMessage,
-              newParts,
-              prevState,
-            );
+            const { message, streamState } =
+              await applyUIMessageChunksIncremental(
+                base as UIMessage,
+                newParts,
+                prevState,
+              );
             message.status = status;
             return [
               streamId,

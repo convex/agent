@@ -61,4 +61,36 @@ describe("mergeUIMessages", () => {
     ]);
     expect(result[0].text).toBe("a1 a2");
   });
+
+  it("keeps an ended stream whose steps no saved message holds", () => {
+    const result = mergeUIMessages(
+      [message("saved-1", "1/1", "success", "7")],
+      [message("stream-3", "1/3", "success", "8")],
+    );
+    expect(result.map((m) => [m.id, m.text])).toEqual([["saved-1", "7 8"]]);
+  });
+
+  it("keeps an aborted stream whatever a saved message holds", () => {
+    const result = mergeUIMessages(
+      [message("saved-1", "1/1", "success", "OK")],
+      [message("stream-3", "1/3", "failed", "OK")],
+    );
+    expect(result.map((m) => [m.id, m.status, m.text])).toEqual([
+      ["saved-1", "failed", "OK OK"],
+    ]);
+  });
+
+  it("keeps a finished stream whose tool part moved past the saved one", () => {
+    const call = { type: "tool-lookup", toolCallId: "c1", input: {} };
+    const saved = message("saved-1", "1/1", "success", "");
+    saved.parts = [{ ...call, state: "input-available" }] as never;
+    const stream = message("stream-3", "1/3", "success", "");
+    stream.parts = [
+      { ...call, state: "output-available", output: "found" },
+    ] as never;
+    const result = mergeUIMessages([saved], [stream]);
+    expect(result.map((m) => m.parts)).toEqual([
+      [{ ...call, state: "output-available", output: "found" }],
+    ]);
+  });
 });

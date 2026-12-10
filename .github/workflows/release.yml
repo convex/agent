@@ -49,6 +49,7 @@ jobs:
           CONVEX_DISABLE_TELEMETRY: "1"
         run: |
           npm run test:e2e
+          npm run build:codegen
           git diff --exit-code -- src/component/_generated
           test -z "$(git ls-files --others --exclude-standard src/component/_generated)"
       - id: pack

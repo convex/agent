@@ -7,10 +7,7 @@ import type {
 } from "ai";
 import type { GenericId, Infer } from "convex/values";
 import { expectTypeOf, test } from "vitest";
-import type {
-  ContextOptions,
-  StorageOptions,
-} from "./vercel/client/types.js";
+import type { ContextOptions, StorageOptions } from "./vercel/client/types.js";
 import type { DecisionDoc } from "./vercel/client/decide.js";
 import {
   vContextOptions,
@@ -32,7 +29,23 @@ expectTypeOf<StorageOptions>().toExtend<Infer<typeof vStorageOptions>>();
 expectTypeOf<FinishReason>().toExtend<Infer<typeof vFinishReason>>();
 
 type MessageBasedOnSchema = IdsToStrings<
-  Omit<Doc<"messages">, "files" | "stepId" | "parentMessageId" | "textLengths">
+  Omit<
+    Doc<"messages">,
+    | "files"
+    | "stepId"
+    | "parentMessageId"
+    | "textLengths"
+    | "streamId"
+    | "generationId"
+    | "fillFrom"
+    | "filledFrom"
+    | "fillStep"
+    | "turnId"
+    | "step"
+    | "turnPrompt"
+    | "answer"
+    | "replyKey"
+  >
 >;
 expectTypeOf<Infer<typeof vMessageDoc>>().toEqualTypeOf<MessageBasedOnSchema>();
 expectTypeOf<MessageBasedOnSchema>().toEqualTypeOf<Infer<typeof vMessageDoc>>();

@@ -20,6 +20,10 @@ import {
   type ToolApprovalResponse,
   type ProviderMetadata,
   type JSONValue,
+  type TextStreamPart,
+  type UIMessageChunk,
+  isDeepEqualData,
+  toUIMessageChunk,
 } from "ai";
 import {
   vMessageWithMetadata,
@@ -46,9 +50,47 @@ import {
 import type { ActionCtx, AgentComponent } from "./client/types.js";
 import type { MutationCtx } from "./client/types.js";
 import { MAX_FILE_SIZE, storeFile } from "./client/files.js";
-import { materializeCanonicalToolResultContentFiles } from "./fileMaterialization.js";
+import {
+  inlineBudget,
+  type InlineBudget,
+  keepInline,
+  type MaterializedFileRef,
+  materializeCanonicalToolResultContentFiles,
+  materializeInlineFile,
+  storeBytes,
+} from "./fileMaterialization.js";
 import type { Infer } from "convex/values";
-import { decodeToolJsonFields } from "../streaming/toolJson.js";
+import {
+  chunkMetadataWithRef,
+  decodeStoredValue,
+  emptyValue,
+  encodeStoredValue,
+  isStorableOutput,
+  optionsWithoutRef,
+  optionsWithRef,
+  savedValueOf,
+  storedRefsOf,
+  toolRows,
+  type StoredRef,
+} from "../streaming/storedToolValue.js";
+import {
+  convexValueSize,
+  MAX_STEP_INLINE_BYTES,
+  MAX_STREAMED_DELTA_RESULT_BYTES,
+  MAX_STREAMED_STEP_RESULT_BYTES,
+} from "../streaming/valueSize.js";
+import {
+  decodeToolJsonFields,
+  loadInputSchemaInput,
+  storeInputSchemaInput,
+} from "../streaming/toolJson.js";
+import {
+  callDetails,
+  resultDetails,
+  withToolDetails,
+  withoutToolDetails,
+  type ToolDetails,
+} from "../streaming/toolDetails.js";
 import {
   convertUint8ArrayToBase64,
   type FileData,
@@ -56,6 +98,7 @@ import {
   type ProviderReference,
   type ReasoningFilePart,
   type ReasoningPart,
+  type ToolApprovalRequest,
   type ToolResultOutput,
 } from "@ai-sdk/provider-utils";
 import { parse, validate } from "convex-helpers/validators";
@@ -85,11 +128,13 @@ export async function serializeMessage(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   message: ModelMessage | Message,
+  budget: InlineBudget = inlineBudget(),
 ): Promise<{ message: SerializedMessage; fileIds?: string[] }> {
   const { content, fileIds } = await serializeContent(
     ctx,
     component,
     message.content,
+    budget,
   );
   return {
     message: {
@@ -116,23 +161,6 @@ export function fromModelMessage(message: ModelMessage): Message {
   } as SerializedMessage;
 }
 
-export async function serializeOrThrow(
-  message: ModelMessage | Message,
-): Promise<SerializedMessage> {
-  const { content } = await serializeContent(
-    {} as any,
-    {} as any,
-    message.content,
-  );
-  return {
-    role: message.role,
-    content,
-    ...(message.providerOptions
-      ? { providerOptions: message.providerOptions }
-      : {}),
-  } as SerializedMessage;
-}
-
 export function toModelMessage(
   message: SerializedMessage | ModelMessage,
 ): ModelMessage {
@@ -140,6 +168,283 @@ export function toModelMessage(
     ...message,
     content: toModelMessageContent(message.content),
   } as ModelMessage;
+}
+
+/**
+ * A tool result's output with each value its document can't keep moved to
+ * file storage, in the form src/streaming/storedToolValue.ts describes.
+ * `budget` is what the document still keeps inline: a value stays inline when
+ * it fits, and is then counted against it. Only an action can store a file,
+ * so from a mutation or a workflow step's ctx the output stays as it is.
+ */
+export async function storeLargeToolOutput(
+  ctx: ActionCtx | MutationCtx,
+  component: AgentComponent,
+  output: unknown,
+  budget: InlineBudget,
+): Promise<unknown> {
+  if (!("runAction" in ctx && "storage" in ctx)) return output;
+  if (isContentOutput(output)) {
+    const value = await Promise.all(
+      output.value.map((part) =>
+        storeLargeContentText(ctx, component, part, budget),
+      ),
+    );
+    return { ...output, value };
+  }
+  if (!isStorableOutput(output)) return output;
+  if (savedValueOf(output).kind === "stored") return output;
+  // Checked before the first await, so outputs stored concurrently against
+  // one budget each see what the others kept.
+  if (keepInline(budget, convexValueSize(output.value))) return output;
+  const ref = await storeValue(ctx, component, output.value);
+  return {
+    ...output,
+    value: emptyValue(output.type),
+    providerOptions: optionsWithRef(output.providerOptions, ref),
+  };
+}
+
+async function storeLargeContentText(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  part: unknown,
+  budget: InlineBudget,
+): Promise<unknown> {
+  if (!isRecord(part) || part.type !== "text") return part;
+  if (savedValueOf(part).kind === "stored") return part;
+  if (keepInline(budget, convexValueSize(part.text))) return part;
+  const ref = await storeValue(ctx, component, part.text);
+  return {
+    ...part,
+    text: "",
+    providerOptions: optionsWithRef(part.providerOptions, ref),
+  };
+}
+
+async function storeValue(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  value: unknown,
+): Promise<StoredRef> {
+  const { text, encoding } = encodeStoredValue(value);
+  const mediaType = encoding === "text" ? "text/plain" : "application/json";
+  const file = await storeBytes(
+    ctx,
+    component,
+    new TextEncoder().encode(text),
+    mediaType,
+  );
+  return { url: file.url, fileId: file.fileId, encoding };
+}
+
+/** A stream part's tool result: the field that holds it, and its output. */
+type StreamedResult = {
+  field: "output" | "errorText" | "error";
+  output: unknown;
+};
+
+/**
+ * A UI stream's `tool-output-available` and `tool-output-error` chunks, and a
+ * text stream's `tool-result` and `tool-error` parts, hold a tool result. A
+ * failed call's error is its `error-text` output.
+ */
+function streamedResultOf(
+  part: Record<string, unknown>,
+): StreamedResult | undefined {
+  switch (part.type) {
+    case "tool-output-available":
+    case "tool-result":
+      return {
+        field: "output",
+        output: normalizeToolOutput(part.output as JSONValue),
+      };
+    case "tool-output-error":
+      return {
+        field: "errorText",
+        output: { type: "error-text", value: String(part.errorText) },
+      };
+    case "tool-error":
+      return {
+        field: "error",
+        output: { type: "error-text", value: String(part.error) },
+      };
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Stream parts with each tool result `step` can't keep moved to file
+ * storage. The part keeps an empty value, and the reference with the output's
+ * type in its `providerMetadata`, from which stream recovery saves the output
+ * a step's own save makes for a stored value. `step` is what the stream's
+ * open step still keeps inline of its results: each `start-step` part refills
+ * it.
+ */
+export async function storeLargeStreamOutputs<T>(
+  ctx: ActionCtx | MutationCtx,
+  component: AgentComponent,
+  parts: T[],
+  step: InlineBudget,
+): Promise<{ parts: T[]; fileRefs: MaterializedFileRef[] }> {
+  const fileRefs: MaterializedFileRef[] = [];
+  // `parts` is one delta. `keepInline` counts a result against the delta and
+  // against `step`, so a `start-step` refilling `step` doesn't let the delta
+  // keep more than MAX_STREAMED_DELTA_RESULT_BYTES.
+  const delta: InlineBudget = { bytes: MAX_STREAMED_DELTA_RESULT_BYTES, step };
+  const storeLarge = async (part: T): Promise<T> => {
+    if (!isRecord(part)) return part;
+    if (part.type === "start-step") {
+      step.bytes = MAX_STREAMED_STEP_RESULT_BYTES;
+      return part;
+    }
+    const result = streamedResultOf(part);
+    if (result === undefined) return part;
+    const saved = await storeLargeToolOutput(
+      ctx,
+      component,
+      result.output,
+      delta,
+    );
+    for (const ref of storedRefsOf(saved)) {
+      fileRefs.push({ url: ref.url, fileId: ref.fileId });
+    }
+    // A `content` output's stored text parts carry their own references.
+    if (isContentOutput(saved)) return { ...part, output: saved };
+    if (!isStorableOutput(saved)) return part;
+    const where = savedValueOf(saved);
+    if (where.kind === "inline") return part;
+    return {
+      ...part,
+      [result.field]: emptyValue(saved.type),
+      providerMetadata: chunkMetadataWithRef(
+        part.providerMetadata,
+        where.ref,
+        saved.type,
+      ),
+    };
+  };
+  return { parts: await Promise.all(parts.map(storeLarge)), fileRefs };
+}
+
+/** The text the model reads for a stored value whose file was deleted. */
+export const STORED_VALUE_GONE =
+  "This tool result was kept in file storage and its file has been deleted.";
+
+/**
+ * The documents with each tool result value kept in file storage read back
+ * into its message, so the model reads the result the tool returned.
+ */
+export async function loadStoredToolOutputs<
+  T extends { message?: MessageDoc["message"] },
+>(ctx: ActionCtx, component: AgentComponent, docs: T[]): Promise<T[]> {
+  const load = async (doc: T): Promise<T> => {
+    const content = doc.message?.content;
+    if (!Array.isArray(content)) return doc;
+    const loaded = await Promise.all(
+      content.map(async (part) => {
+        if (part.type !== "tool-result") return part;
+        const output = await loadOutput(ctx, component, part.output);
+        return { ...part, output: output as typeof part.output };
+      }),
+    );
+    return { ...doc, message: { ...doc.message, content: loaded } };
+  };
+  return Promise.all(docs.map(load));
+}
+
+async function loadOutput(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  output: unknown,
+): Promise<unknown> {
+  if (isContentOutput(output)) {
+    const value = await Promise.all(
+      output.value.map((part) => loadContentText(ctx, component, part)),
+    );
+    return { ...output, value };
+  }
+  if (!isStorableOutput(output)) return output;
+  const where = savedValueOf(output);
+  if (where.kind === "inline") return output;
+  const read = await readStoredValue(ctx, component, where.ref);
+  const options = optionsWithoutRef(output.providerOptions);
+  switch (read.kind) {
+    case "found":
+      return withProviderOptions({ ...output, value: read.value }, options);
+    case "deleted":
+      return withProviderOptions(
+        { type: "error-text", value: STORED_VALUE_GONE },
+        options,
+      );
+  }
+}
+
+async function loadContentText(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  part: unknown,
+): Promise<unknown> {
+  if (!isRecord(part)) return part;
+  const where = savedValueOf(part);
+  if (where.kind === "inline") return part;
+  const read = await readStoredValue(ctx, component, where.ref);
+  const text = read.kind === "found" ? read.value : STORED_VALUE_GONE;
+  return withProviderOptions(
+    { ...part, text },
+    optionsWithoutRef(part.providerOptions),
+  );
+}
+
+type StoredRead = { kind: "found"; value: unknown } | { kind: "deleted" };
+
+/**
+ * Reads a stored value through its `files` row. A file deleted with its last
+ * message can't come back, so the caller gives the model STORED_VALUE_GONE;
+ * any other failure throws, and the generation fails for a retry.
+ *
+ * `ref` comes from a saved message, so its URL must name the same blob as the
+ * `files` row it points to, or the result is STORED_VALUE_GONE too. Only the
+ * URL's last segment is compared, because the origin changes with the
+ * deployment's domain.
+ */
+async function readStoredValue(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  ref: StoredRef,
+): Promise<StoredRead> {
+  const file = await ctx.runQuery(component.files.get, { fileId: ref.fileId });
+  if (file === null) return { kind: "deleted" };
+  const url = await ctx.storage.getUrl(file.storageId);
+  if (url === null || lastSegment(url) !== lastSegment(ref.url)) {
+    return { kind: "deleted" };
+  }
+  const blob = await ctx.storage.get(file.storageId);
+  if (blob === null) return { kind: "deleted" };
+  const value = decodeStoredValue(await blob.text(), ref.encoding);
+  return { kind: "found", value };
+}
+
+function lastSegment(url: string): string {
+  return url.slice(url.lastIndexOf("/") + 1);
+}
+
+function withProviderOptions(
+  item: Record<string, unknown>,
+  options: Record<string, Record<string, unknown>> | undefined,
+): Record<string, unknown> {
+  const { providerOptions: _, ...rest } = item;
+  if (options === undefined) return rest;
+  return { ...rest, providerOptions: options };
+}
+
+function isContentOutput(
+  output: unknown,
+): output is { type: "content"; value: unknown[] } {
+  return (
+    isRecord(output) && output.type === "content" && Array.isArray(output.value)
+  );
 }
 
 export function docsToModelMessages(messages: MessageDoc[]): ModelMessage[] {
@@ -302,8 +607,16 @@ export async function serializeResponseMessages<TOOLS extends ToolSet>(
   step: StepResult<TOOLS>,
   model: ModelOrMetadata | undefined,
   responseMessages: ModelMessage[],
+  toolDetails?: StepToolDetails,
 ): Promise<{ messages: MessageWithMetadata[] }> {
-  return serializeStepMessages(ctx, component, step, model, responseMessages);
+  return serializeStepMessages(
+    ctx,
+    component,
+    step,
+    model,
+    responseMessages,
+    toolDetails,
+  );
 }
 
 async function serializeStepMessages<TOOLS extends ToolSet>(
@@ -312,6 +625,7 @@ async function serializeStepMessages<TOOLS extends ToolSet>(
   step: StepResult<TOOLS>,
   model: ModelOrMetadata | undefined,
   messagesToSerialize: ModelMessage[],
+  toolDetails: StepToolDetails | undefined,
 ): Promise<{ messages: MessageWithMetadata[] }> {
   // If there are tool results, there's another message with the tool results
   // ref: https://github.com/vercel/ai/blob/main/packages/ai/src/generate-text/to-response-messages.ts#L120
@@ -329,20 +643,111 @@ async function serializeStepMessages<TOOLS extends ToolSet>(
     sources: hasToolMessage ? undefined : sources,
   } satisfies Omit<MessageWithMetadata, "message" | "text" | "fileIds">;
   const toolFields = { sources };
-  const toSerialize = withStepCitations(step, messagesToSerialize);
+  const toSerialize = withStepToolDetails(
+    step,
+    withStepCitations(step, messagesToSerialize),
+    toolDetails,
+  );
 
-  const messages: MessageWithMetadata[] = await Promise.all(
-    toSerialize.map(async (msg): Promise<MessageWithMetadata> => {
-      const { message, fileIds } = await serializeMessage(ctx, component, msg);
-      return parse(vMessageWithMetadata, {
+  // The step's text and sources are saved once, on its first tool row.
+  const rows = toSerialize.flatMap(
+    (message): { message: ModelMessage; fields: object }[] =>
+      message.role === "tool"
+        ? toolRows(message.content).map((content, i) => ({
+            message: { ...message, content },
+            fields: i === 0 ? { ...toolFields, text: step.text } : {},
+          }))
+        : [{ message, fields: { ...assistantFields, text: step.text } }],
+  );
+  // `saveStep` writes all of these rows in one mutation.
+  const stepBudget = { bytes: MAX_STEP_INLINE_BYTES };
+  const messages = await Promise.all(
+    rows.map(async ({ message, fields }) => {
+      const serialized = await serializeMessage(
+        ctx,
+        component,
         message,
-        ...(message.role === "tool" ? toolFields : assistantFields),
-        text: step.text,
-        fileIds,
-      });
+        inlineBudget(stepBudget),
+      );
+      return parse(vMessageWithMetadata, { ...serialized, ...fields });
     }),
   );
   return { messages };
+}
+
+// Keyed by the saved fields, so a field the SDK renames fails to compile.
+type UIToolDetails = Pick<
+  Extract<UIMessageChunk, { type: "tool-input-available" }>,
+  keyof ToolDetails
+>;
+
+export type StepToolDetails = {
+  /** The generation's tools, which the SDK's UI stream derives parts from. */
+  tools?: ToolSet;
+  /** Saved calls the step answers, such as the ones an approval continues. */
+  savedCalls?: Map<string, ToolDetails>;
+  /** Each call's input as the AI SDK accepted it, which a replay returns. */
+  modelInputs?: Map<string, { toolName: string; input: unknown }>;
+};
+
+/**
+ * Response messages leave out what the SDK shows on each tool's UI part, which
+ * it keeps on the step's own tool calls. It is put back on the saved call with
+ * the same id, as `toUIMessageChunk` derives it. A result is shown on its
+ * call's part, so it keeps whether that call is dynamic: the call in this
+ * step, or the saved one it answers.
+ */
+function withStepToolDetails<TOOLS extends ToolSet>(
+  step: StepResult<TOOLS>,
+  messages: ModelMessage[],
+  { tools, savedCalls, modelInputs }: StepToolDetails = {},
+): ModelMessage[] {
+  const calls = new Map<string, { toolName: string } & ToolDetails>();
+  for (const part of step.content) {
+    if (part.type === "tool-call") {
+      const chunk = toUIMessageChunk(part as TextStreamPart<ToolSet>, {
+        tools,
+      });
+      calls.set(part.toolCallId, {
+        toolName: part.toolName,
+        ...callDetails((chunk ?? {}) as UIToolDetails),
+      });
+    }
+  }
+  return messages.map((message) => {
+    if (typeof message.content === "string" || message.role === "system") {
+      return message;
+    }
+    return {
+      ...message,
+      content: message.content.map((part) => {
+        if (part.type === "tool-call") {
+          const { toolName, ...call } = calls.get(part.toolCallId) ?? {};
+          const model = modelInputs?.get(part.toolCallId);
+          const kept =
+            model?.toolName === part.toolName &&
+            !isDeepEqualData(model.input, part.input)
+              ? {
+                  ...part,
+                  providerOptions: storeInputSchemaInput(
+                    model.input,
+                    part.providerOptions,
+                  ),
+                }
+              : part;
+          return toolName === part.toolName
+            ? withToolDetails(kept, call)
+            : kept;
+        }
+        if (part.type === "tool-result") {
+          const call =
+            calls.get(part.toolCallId) ?? savedCalls?.get(part.toolCallId);
+          return call ? withToolDetails(part, resultDetails(call)) : part;
+        }
+        return part;
+      }),
+    } as ModelMessage;
+  });
 }
 
 /**
@@ -508,6 +913,7 @@ export async function serializeContent(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   content: Content | Message["content"],
+  budget: InlineBudget = inlineBudget(),
 ): Promise<{ content: SerializedContent; fileIds?: string[] }> {
   if (typeof content === "string") {
     return { content };
@@ -565,12 +971,14 @@ export async function serializeContent(
           let data =
             toStoredProviderReference(part.data) ??
             serializeDataOrUrl(part.data);
-          if (data instanceof ArrayBuffer && data.byteLength > MAX_FILE_SIZE) {
-            const { file } = await storeFile(
-              ctx,
-              component,
-              new Blob([data], { type: getMimeOrMediaType(part) }),
-            );
+          const file = await materializeInlineFile(
+            ctx,
+            component,
+            data,
+            getMimeOrMediaType(part) ?? "",
+            budget,
+          );
+          if (file) {
             data = file.url;
             fileIds.push(file.fileId);
           }
@@ -608,10 +1016,20 @@ export async function serializeContent(
             ctx,
             component,
             output,
+            budget,
           );
-          fileIds.push(...materialized.fileRefs.map((ref) => ref.fileId));
+          const stored = await storeLargeToolOutput(
+            ctx,
+            component,
+            materialized.output,
+            budget,
+          );
+          fileIds.push(
+            ...materialized.fileRefs.map((ref) => ref.fileId),
+            ...storedRefsOf(stored).map((ref) => ref.fileId),
+          );
           return serializeToolResult(
-            { ...part, output: materialized.output } as ToolResultPart,
+            { ...part, output: stored } as ToolResultPart,
             metadata,
           );
         }
@@ -627,9 +1045,20 @@ export async function serializeContent(
           } satisfies Infer<typeof vReasoningPart>;
         }
         case "reasoning-file": {
+          const { url, data } = serializeReasoningFile(part);
+          const file =
+            data !== undefined &&
+            (await materializeInlineFile(
+              ctx,
+              component,
+              data,
+              part.mediaType,
+              budget,
+            ));
+          if (file) fileIds.push(file.fileId);
           return {
             type: part.type,
-            ...serializeReasoningFile(part),
+            ...(file ? { url: file.url } : { url, data }),
             mediaType: part.mediaType,
             ...metadata,
           } satisfies Infer<typeof vReasoningFilePart>;
@@ -653,14 +1082,7 @@ export async function serializeContent(
           return part satisfies Infer<typeof vSourcePart>;
         }
         case "tool-approval-request": {
-          return {
-            type: part.type,
-            approvalId: part.approvalId,
-            toolCallId: part.toolCallId,
-            isAutomatic: "isAutomatic" in part ? part.isAutomatic : undefined,
-            signature: "signature" in part ? part.signature : undefined,
-            ...metadata,
-          } satisfies Infer<typeof vToolApprovalRequest>;
+          return serializeApprovalRequest(part, metadata);
         }
         case "tool-approval-response": {
           return {
@@ -760,14 +1182,7 @@ export function fromModelMessageContent(content: Content): Message["content"] {
             ...metadata,
           } satisfies Infer<typeof vCustomContentPart>;
         case "tool-approval-request":
-          return {
-            type: part.type,
-            approvalId: part.approvalId,
-            toolCallId: part.toolCallId,
-            isAutomatic: "isAutomatic" in part ? part.isAutomatic : undefined,
-            signature: "signature" in part ? part.signature : undefined,
-            ...metadata,
-          } satisfies Infer<typeof vToolApprovalRequest>;
+          return serializeApprovalRequest(part, metadata);
         case "tool-approval-response":
           return {
             type: part.type,
@@ -798,7 +1213,7 @@ export function toModelMessageContent(
         providerMetadata?: ProviderMetadata;
       } = {};
       if ("providerOptions" in part) {
-        metadata.providerOptions = part.providerOptions;
+        metadata.providerOptions = withoutToolDetails(part.providerOptions);
       }
       if ("providerMetadata" in part) {
         metadata.providerMetadata = part.providerMetadata;
@@ -832,12 +1247,20 @@ export function toModelMessageContent(
         case "tool-call": {
           // Handle legacy data where only args field exists
           const input = part.input ?? (part as any)?.args ?? {};
+          const { providerOptions, ...call } = decodeToolJsonFields(
+            { input, ...metadata },
+            ["input"],
+          );
+          // The model's own input is only for a replay of its step.
+          const { inputSchemaInput: _, ...options } =
+            loadInputSchemaInput(providerOptions);
           return {
             type: part.type,
             toolCallId: part.toolCallId,
             toolName: part.toolName,
             providerExecuted: part.providerExecuted,
-            ...decodeToolJsonFields({ input, ...metadata }, ["input"]),
+            ...call,
+            ...options,
           } satisfies ToolCallPart;
         }
         case "tool-result": {
@@ -879,15 +1302,28 @@ export function toModelMessageContent(
           } satisfies ReasoningPart;
         case "source":
           return part satisfies SourcePart;
-        case "tool-approval-request":
+        case "tool-approval-request": {
+          const { inputSchemaInput, providerOptions } =
+            "inputSchemaInput" in part
+              ? {
+                  inputSchemaInput: part.inputSchemaInput,
+                  providerOptions: metadata.providerOptions,
+                }
+              : loadInputSchemaInput(metadata.providerOptions);
           return {
             type: part.type,
             approvalId: part.approvalId,
             toolCallId: part.toolCallId,
             isAutomatic: "isAutomatic" in part ? part.isAutomatic : undefined,
             signature: "signature" in part ? part.signature : undefined,
-            ...metadata,
-          } satisfies Infer<typeof vToolApprovalRequest>;
+            ...(metadata.providerMetadata
+              ? { providerMetadata: metadata.providerMetadata }
+              : {}),
+            ...(providerOptions ? { providerOptions } : {}),
+            ...(inputSchemaInput !== undefined ? { inputSchemaInput } : {}),
+          } satisfies Infer<typeof vToolApprovalRequest> &
+            Pick<ToolApprovalRequest, "inputSchemaInput">;
+        }
         case "tool-approval-response":
           return {
             type: part.type,
@@ -919,6 +1355,28 @@ export function normalizeToolOutput(
   return {
     type: "json",
     value: result ?? null,
+  };
+}
+
+function serializeApprovalRequest(
+  part: ToolApprovalRequest | Infer<typeof vToolApprovalRequest>,
+  metadata: {
+    providerOptions?: ProviderOptions;
+    providerMetadata?: ProviderMetadata;
+  },
+): Infer<typeof vToolApprovalRequest> {
+  const providerOptions = storeInputSchemaInput(
+    "inputSchemaInput" in part ? part.inputSchemaInput : undefined,
+    metadata.providerOptions,
+  );
+  return {
+    type: part.type,
+    approvalId: part.approvalId,
+    toolCallId: part.toolCallId,
+    isAutomatic: "isAutomatic" in part ? part.isAutomatic : undefined,
+    signature: "signature" in part ? part.signature : undefined,
+    ...metadata,
+    ...(providerOptions ? { providerOptions } : {}),
   };
 }
 

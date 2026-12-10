@@ -5,10 +5,8 @@ import {
   type StreamMessage,
   vMessageWithMetadataInternal,
 } from "../validators.js";
-import {
-  getPersistedUIMessageChunkParts,
-  projectPersistedUIMessageChunks,
-} from "./materializePersistedUIMessageChunks.js";
+import { projectPersistedUIMessageChunks } from "./materializePersistedUIMessageChunks.js";
+import { collectContiguousStreamParts } from "./persistedUIMessageChunks.js";
 
 const stream: StreamMessage = {
   streamId: "stream-1",
@@ -206,11 +204,11 @@ describe("projectPersistedUIMessageChunks", () => {
         parts: [{ type: "text-start", id: "text-1" }],
       },
     ];
-    expect(getPersistedUIMessageChunkParts(deltas)).toMatchObject({
+    expect(collectContiguousStreamParts(deltas)).toMatchObject({
       cursor: 2,
     });
     expect(() =>
-      getPersistedUIMessageChunkParts([
+      collectContiguousStreamParts([
         {
           streamId: stream.streamId,
           start: 0,
@@ -375,6 +373,27 @@ describe("projectPersistedUIMessageChunks", () => {
     ]);
   });
 
+  it("skips a tool output whose call is in an earlier stream and keeps later text", () => {
+    const actual = projectPersistedUIMessageChunks(
+      stream,
+      [
+        {
+          type: "tool-output-available",
+          toolCallId: "call-from-earlier-stream",
+          output: "approved result",
+        },
+        { type: "text-start", id: "text-1" },
+        { type: "text-delta", id: "text-1", delta: "kept" },
+        { type: "text-end", id: "text-1" },
+      ],
+      { status: "success" },
+    );
+
+    expect(actual.map((m) => m.message)).toEqual([
+      { role: "assistant", content: [{ type: "text", text: "kept" }] },
+    ]);
+  });
+
   it("round-trips extended UIMessageChunk parts through the same marker", () => {
     const actual = projectPersistedUIMessageChunks(
       stream,
@@ -492,16 +511,31 @@ describe("projectPersistedUIMessageChunks", () => {
               providerExecuted: true,
             },
             {
-              type: "tool-result",
-              toolCallId: "static-call",
-              output: { type: "execution-denied" },
-            },
-            {
               type: "tool-approval-response",
               approvalId: "approval-2",
               approved: false,
               reason: "denied",
             },
+          ],
+        },
+      },
+      // Each result is a tool message of its own, as a step's save makes them.
+      {
+        message: {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "static-call",
+              output: { type: "execution-denied" },
+            },
+          ],
+        },
+      },
+      {
+        message: {
+          role: "tool",
+          content: [
             {
               type: "tool-result",
               toolCallId: "dynamic-call",
@@ -517,7 +551,9 @@ describe("projectPersistedUIMessageChunks", () => {
     expect(
       actual.flatMap((message) =>
         Array.isArray(message.message.content)
-          ? message.message.content.filter((part) => part.type === "tool-result")
+          ? message.message.content.filter(
+              (part) => part.type === "tool-result",
+            )
           : [],
       ),
     ).toHaveLength(2);

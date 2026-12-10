@@ -50,6 +50,20 @@ const transferMoneyTool = createTool({
 Tools without `needsApproval` (or with `needsApproval` returning `false`)
 execute immediately as usual.
 
+An approved tool written as an `async function*` streams preliminary outputs as
+the AI SDK does; a plain function that returns an async iterable gets only its
+final output.
+
+An AI SDK call on `agent.start`'s args claims its approved calls only while
+`messages` is the array `agent.start` returned; with a copy, they run as plain
+calls, unclaimed. Only the first AI SDK call on the args runs the approved calls
+that had no saved result when `agent.start` ran: a later one throws, or, when
+your own `prepareStep` replaces the one in the args, gets that error as each
+such call's result. A later step whose `prepareStep` returns the AI SDK's
+`initialMessages` array itself, and whose model reuses the id of an approved
+call that had no saved result, gets that error as the new call's result instead
+of running it.
+
 ## Server-side flow
 
 The typical approval flow involves four server functions:
@@ -135,6 +149,16 @@ For example, an action can call `approveToolCall` and then immediately call
 `streamText` to resume — no separate scheduling step needed.
 
 </Admonition>
+
+An approved call runs at most once, even if its continuation is retried. If a
+plain continuation is retried while the first one is still running the call, the
+retry does not run it again, and its reply is built on a result saying the call
+"may have taken effect". For retries to get an approved `mutation` tool's actual
+result, continue approvals as a durable turn with `generateAction`: see
+[Durable generations](./durable-generations.mdx). An `execute` call's run is not
+recorded, so a durable turn's retry gets the same result for it. A call whose
+result another continuation saved first reports that saved, model-facing output
+in its tool-result event.
 
 ## Handling multiple tool calls
 

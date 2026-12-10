@@ -14,6 +14,7 @@ import type {
 } from "./types.js";
 import type { Message } from "../../validators.js";
 import { assert } from "convex-helpers";
+import { convertUint8ArrayToBase64 } from "@ai-sdk/provider-utils";
 import type { StorageReader } from "convex/server";
 
 export const MAX_FILE_SIZE = 1024 * 64;
@@ -32,9 +33,10 @@ type File = {
  * @param component The agent component.
  * @param blob The blob to store.
  * @param args.filename The filename to store.
- * @param args.sha256 The sha256 hash of the file. If not provided, it will be
- *   computed. However, to ensure no corruption during transfer, you can
- *   calculate this on the client to enforce integrity.
+ * @param args.sha256 The hex sha256 of the file, for example computed on the
+ *   client to catch corruption in transfer. The blob is always hashed, and a
+ *   mismatch throws before any existing file is reused. Either way, storage
+ *   verifies the bytes it writes against the blob's digest.
  * @returns The URL, fileId, and storageId of the stored file.
  */
 export async function storeFile(
@@ -45,6 +47,7 @@ export async function storeFile(
 ): Promise<{
   file: File;
   filePart: FilePart;
+  /** @deprecated Use `filePart`, which has the image `mediaType`. */
   imagePart: ImagePart | undefined;
 }> {
   if (!("runAction" in ctx) || !("storage" in ctx)) {
@@ -55,15 +58,56 @@ export async function storeFile(
         "Read more in the docs.",
     );
   }
-  const hash =
-    sha256 ||
-    Array.from(
-      new Uint8Array(
-        await crypto.subtle.digest("SHA-256", await blob.slice().arrayBuffer()),
-      ),
-    )
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", await blob.slice().arrayBuffer()),
+  );
+  const hash = Array.from(digest)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  // Checked before reuse: a digest alone must not hand back a stored file.
+  if (sha256 !== undefined && sha256.toLowerCase() !== hash) {
+    throw new Error(`sha256 mismatch: expected ${sha256}, got ${hash}`);
+  }
+  return oneAtATime(hash, () =>
+    storeHashedFile(ctx, component, blob, { filename, hash, digest }),
+  );
+}
+
+/**
+ * The `storeFile` calls in flight in this action, by the hash they store.
+ * `files.useExistingFile` patches the hash's one `files` row, so a step that
+ * saves forty identical tool results at once made forty writes to that row,
+ * and Convex's retries of the conflict ran out. Each call waits for the one
+ * before it with its hash, whether that one stored its file or threw.
+ */
+const storing = new Map<string, Promise<unknown>>();
+
+async function oneAtATime<T>(hash: string, store: () => Promise<T>) {
+  const earlier = storing.get(hash) ?? Promise.resolve();
+  const mine = earlier.then(store, store);
+  storing.set(hash, mine);
+  try {
+    return await mine;
+  } finally {
+    if (storing.get(hash) === mine) storing.delete(hash);
+  }
+}
+
+async function storeHashedFile(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  blob: Blob,
+  {
+    filename,
+    hash,
+    digest,
+  }: { filename: string | undefined; hash: string; digest: Uint8Array },
+): Promise<{
+  file: File;
+  filePart: FilePart;
+  /** @deprecated Use `filePart`, which has the image `mediaType`. */
+  imagePart: ImagePart | undefined;
+}> {
   const reused = await ctx.runMutation(component.files.useExistingFile, {
     hash,
     filename,
@@ -85,7 +129,10 @@ export async function storeFile(
       },
     };
   }
-  const newStorageId = await ctx.storage.store(blob);
+  // Storage takes the digest base64 encoded; file hashes are hex.
+  const newStorageId = await ctx.storage.store(blob, {
+    sha256: convertUint8ArrayToBase64(digest),
+  });
   let newStorageRegistered = false;
   let cleanupAttempted = false;
   const cleanupNewStorage = async () => {
@@ -94,12 +141,6 @@ export async function storeFile(
     await ctx.storage.delete(newStorageId);
   };
   try {
-    if (sha256) {
-      const metadata = await ctx.storage.getMetadata(newStorageId);
-      if (metadata?.sha256 !== sha256) {
-        throw new Error("Hash mismatch: " + metadata?.sha256 + " != " + sha256);
-      }
-    }
     const { fileId, storageId } = await ctx.runMutation(
       component.files.addFile,
       {
@@ -140,13 +181,12 @@ export async function storeFile(
 
 /**
  * Get file metadata from the component.
- * This also returns filePart (and imagePart if the file is an image),
- * which are useful to construct a ModelMessage like
+ * This also returns filePart, which is useful to construct a ModelMessage like
  * ```ts
- * const { filePart, imagePart } = await getFile(ctx, components.agent, fileId);
+ * const { filePart } = await getFile(ctx, components.agent, fileId);
  * const message: UserMessage = {
  *   role: "user",
- *   content: [imagePart ?? filePart],
+ *   content: [filePart],
  * };
  * ```
  * @param ctx A ctx object from an action or query.
@@ -185,7 +225,11 @@ function getParts(
   url: string,
   mediaType: string,
   filename: string | undefined,
-): { filePart: FilePart; imagePart: ImagePart | undefined } {
+): {
+  filePart: FilePart;
+  /** @deprecated Use `filePart`, which has the image `mediaType`. */
+  imagePart: ImagePart | undefined;
+} {
   const filePart: FilePart = {
     type: "file",
     data: new URL(url),

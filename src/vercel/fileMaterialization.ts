@@ -1,8 +1,36 @@
 import type { UIMessageChunk } from "ai";
 import { MAX_FILE_SIZE, storeFile } from "./client/files.js";
 import type { ActionCtx, AgentComponent, MutationCtx } from "./client/types.js";
+import { convexValueSize, MAX_INLINE_BYTES } from "../streaming/valueSize.js";
 
 export type MaterializedFileRef = { url: string; fileId: string };
+
+/**
+ * What a document still keeps inline of its files' data and its tool results'
+ * values, and what its step's one save still keeps inline across all of its
+ * documents.
+ */
+export type InlineBudget = { bytes: number; step?: { bytes: number } };
+
+export const inlineBudget = (step?: { bytes: number }): InlineBudget => ({
+  bytes: MAX_INLINE_BYTES,
+  ...(step ? { step } : {}),
+});
+
+/**
+ * Whether a value of `size` bytes stays inline: it does when it fits what its
+ * document's budget and its step's budget have left, and it is then counted
+ * against both. It checks and counts in one synchronous step, so parts
+ * serialized concurrently each see what the others kept.
+ */
+export function keepInline(budget: InlineBudget, size: number): boolean {
+  if (size > budget.bytes || (budget.step && size > budget.step.bytes)) {
+    return false;
+  }
+  budget.bytes -= size;
+  if (budget.step) budget.step.bytes -= size;
+  return true;
+}
 
 /**
  * Replaces oversized inline files in persisted UI chunks with storage URLs.
@@ -15,6 +43,7 @@ export async function materializeUIMessageChunkFiles(
   parts: readonly UIMessageChunk[],
 ): Promise<{ parts: UIMessageChunk[]; fileRefs: MaterializedFileRef[] }> {
   const fileRefs: MaterializedFileRef[] = [];
+  const budget = inlineBudget();
   const materialized = await Promise.all(
     parts.map(async (part): Promise<UIMessageChunk> => {
       if (part.type === "tool-output-available") {
@@ -22,6 +51,7 @@ export async function materializeUIMessageChunkFiles(
           ctx,
           component,
           part.output,
+          budget,
         );
         fileRefs.push(...result.fileRefs);
         return { ...part, output: result.output };
@@ -34,6 +64,7 @@ export async function materializeUIMessageChunkFiles(
         component,
         part.url,
         part.mediaType,
+        budget,
       );
       if (!file) {
         return { ...part };
@@ -53,6 +84,7 @@ export async function materializeCanonicalToolResultContentFiles(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   output: unknown,
+  budget: InlineBudget,
 ): Promise<{ output: unknown; fileRefs: MaterializedFileRef[] }> {
   if (!isCanonicalToolResultContent(output)) {
     return { output, fileRefs: [] };
@@ -60,6 +92,20 @@ export async function materializeCanonicalToolResultContentFiles(
   const fileRefs: MaterializedFileRef[] = [];
   const value = await Promise.all(
     output.value.map(async (part): Promise<unknown> => {
+      if (isDeprecatedInlineFile(part)) {
+        const file = await materializeInlineFile(
+          ctx,
+          component,
+          part.data,
+          part.mediaType,
+          budget,
+          typeof part.filename === "string" ? part.filename : undefined,
+        );
+        if (!file) return part;
+        fileRefs.push({ url: file.url, fileId: file.fileId });
+        const { type: _, data: __, ...rest } = part;
+        return { ...rest, type: "file", data: { type: "url", url: file.url } };
+      }
       if (!isCanonicalToolResultFile(part)) return part;
       const file = await materializeInlineFile(
         ctx,
@@ -70,6 +116,7 @@ export async function materializeCanonicalToolResultContentFiles(
             ? part.data.data
             : new TextEncoder().encode(part.data.text),
         part.mediaType,
+        budget,
         part.filename,
       );
       if (!file) return part;
@@ -83,16 +130,51 @@ export async function materializeCanonicalToolResultContentFiles(
   return { output: { ...output, value }, fileRefs };
 }
 
-async function materializeInlineFile(
+/**
+ * A file's inline data in file storage, if its document can't keep it: past
+ * 64 KiB, or past what the document has left inline. A mutation can't store
+ * a file, so there it stays inline, as only the document's size limits it.
+ */
+export async function materializeInlineFile(
   ctx: ActionCtx | MutationCtx,
   component: AgentComponent,
   data: unknown,
   mediaType: string,
+  budget: InlineBudget,
   filename?: string,
 ) {
+  const bytes = bytesToStore(ctx, data, budget);
+  return bytes && storeBytes(ctx, component, bytes, mediaType, filename);
+}
+
+/**
+ * The bytes of a file's inline data its document can't keep, as
+ * materializeInlineFile decides, or undefined after counting what it keeps.
+ */
+export function bytesToStore(
+  ctx: ActionCtx | MutationCtx,
+  data: unknown,
+  budget: InlineBudget,
+) {
+  if (!("runAction" in ctx && "storage" in ctx)) return undefined;
   const bytes = decodeInlineFileData(data);
   if (!bytes) return undefined;
-  if (bytes.byteLength <= MAX_FILE_SIZE) return undefined;
+  if (
+    bytes.byteLength <= MAX_FILE_SIZE &&
+    keepInline(budget, convexValueSize(data))
+  ) {
+    return undefined;
+  }
+  return bytes;
+}
+
+export async function storeBytes(
+  ctx: ActionCtx | MutationCtx,
+  component: AgentComponent,
+  bytes: Uint8Array,
+  mediaType: string,
+  filename?: string,
+) {
   const blobBytes = bytes.buffer.slice(
     bytes.byteOffset,
     bytes.byteOffset + bytes.byteLength,
@@ -133,6 +215,25 @@ function isCanonicalToolResultFile(value: unknown): value is {
     ((value.data.type === "url" && typeof value.data.url === "string") ||
       value.data.type === "data" ||
       (value.data.type === "text" && typeof value.data.text === "string"))
+  );
+}
+
+/**
+ * A `media`, `file-data` or `image-data` part of a tool result's content: the
+ * AI SDK deprecates each for a `file` part, and still accepts them. Its base64
+ * `data` is stored as a `file` part's is, and the part saved as a `file` part
+ * with the stored file's URL.
+ */
+function isDeprecatedInlineFile(
+  value: unknown,
+): value is Record<string, unknown> & { data: string; mediaType: string } {
+  return (
+    isRecord(value) &&
+    (value.type === "media" ||
+      value.type === "file-data" ||
+      value.type === "image-data") &&
+    typeof value.data === "string" &&
+    typeof value.mediaType === "string"
   );
 }
 

@@ -113,6 +113,20 @@ export type AgentPrompt = {
    */
   promptMessageId?: string | undefined;
   /**
+   * Replace the reply this call saved at `promptMessageId` with a new one. By
+   * default, a call made again returns the reply it saved, without calling the
+   * model, so an action can be retried safely. `agent.start` always generates,
+   * replacing its own earlier reply.
+   */
+  regenerate?: boolean;
+  /**
+   * Names this agent's reply among its replies to one `promptMessageId`. By
+   * default each agent has one reply for each output format, and one more for
+   * each new `prompt` or `messages`. Pass a key when an agent replies twice
+   * and only its `instructions` differ.
+   */
+  replyKey?: string;
+  /**
    * The model to use for the LLM calls. This will override the languageModel
    * specified in the Agent config.
    */
@@ -199,7 +213,8 @@ export type Config = {
    * `stepOrder` and `status`. If the Agent can't resolve this mutation, for
    * example after a deploy removed it, the call fails before it saves. Writes
    * made without this Agent, such as the standalone `saveMessage` or calls to
-   * the component, aren't reported.
+   * the component, aren't reported. Each time a durable turn ends, it gets a
+   * call with `messages: []` and `ended`.
    */
   onSaveMessages?: FunctionReference_future<
     "mutation",
@@ -257,6 +272,7 @@ export type ContextOptions = {
    * messages, and do not count against the search limit.
    * If the limit splits an order, additional messages are included to complete
    * that order. If it cannot be completed, the incomplete order is omitted.
+   * The order of a promptMessageId or targetMessageId is included even at 0.
    * Default: 100
    */
   recentMessages?: number;
@@ -662,6 +678,8 @@ export interface Thread<DefaultTools extends ToolSet> {
    * @param args The arguments to the generateObject function, along with extra controls
    * for the {@link ContextOptions} and {@link StorageOptions}.
    * @returns The result of the generateObject function.
+   * @deprecated Use {@link generateText} with `output`, such as
+   * `Output.object({ schema })`, as the AI SDK deprecated `generateObject`.
    */
   generateObject<
     SCHEMA extends FlexibleSchema<unknown> = FlexibleSchema<JSONValue>,
@@ -684,6 +702,8 @@ export interface Thread<DefaultTools extends ToolSet> {
    * @param args The arguments to the streamObject function, along with extra controls
    * for the {@link ContextOptions} and {@link StorageOptions}.
    * @returns The result of the streamObject function.
+   * @deprecated Use {@link streamText} with `output`, such as
+   * `Output.object({ schema })`, as the AI SDK deprecated `streamObject`.
    */
   streamObject<
     SCHEMA extends FlexibleSchema<unknown> = FlexibleSchema<JSONValue>,

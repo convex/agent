@@ -11,7 +11,10 @@
 import type * as apiKeys from "../apiKeys.js";
 import type * as decisions from "../decisions.js";
 import type * as files from "../files.js";
+import type * as generations from "../generations.js";
 import type * as messages from "../messages.js";
+import type * as saveArgs from "../saveArgs.js";
+import type * as stamps from "../stamps.js";
 import type * as streams from "../streams.js";
 import type * as threads from "../threads.js";
 import type * as users from "../users.js";
@@ -29,7 +32,10 @@ const fullApi: ApiFromModules<{
   apiKeys: typeof apiKeys;
   decisions: typeof decisions;
   files: typeof files;
+  generations: typeof generations;
   messages: typeof messages;
+  saveArgs: typeof saveArgs;
+  stamps: typeof stamps;
   streams: typeof streams;
   threads: typeof threads;
   users: typeof users;

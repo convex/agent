@@ -30,8 +30,13 @@ import type {
 } from "./types.js";
 import { inlineMessagesFiles } from "./files.js";
 import {
+  savedToolDetails,
+  type ToolDetails,
+} from "../../streaming/toolDetails.js";
+import {
   autoDenyUnresolvedApprovals,
   docsToModelMessages,
+  loadStoredToolOutputs,
   toModelMessage,
 } from "../mapping.js";
 import {
@@ -154,7 +159,10 @@ export async function fetchRecentAndSearchMessages(
   const threadId = args.threadId;
   const targetMessageId =
     args.targetMessageId ?? args.upToAndIncludingMessageId;
-  if (threadId && opts.recentMessages !== 0) {
+  const numItems = opts.recentMessages ?? DEFAULT_RECENT_MESSAGES;
+  // The target's order is the turn being continued, not history, so it is
+  // read even when no recent messages are.
+  if (threadId && (numItems > 0 || targetMessageId)) {
     const fetchRecentPage = (numItems: number, cursor: string | null) =>
       ctx.runQuery(component.messages.listMessagesByThreadId, {
         threadId,
@@ -164,17 +172,23 @@ export async function fetchRecentAndSearchMessages(
         order: "desc",
         statuses: ["success"],
       });
-    const firstPage = await fetchRecentPage(
-      opts.recentMessages ?? DEFAULT_RECENT_MESSAGES,
-      null,
-    );
-    const page = [...firstPage.page];
+    const windowSize = Math.max(numItems, 1);
+    let recent = await fetchRecentPage(windowSize, null);
+    const page = [...recent.page];
+    // The component cuts a page that reads too much short and asks for a split.
+    while (recent.pageStatus === "SplitRequired" && page.length < windowSize) {
+      recent = await fetchRecentPage(
+        windowSize - page.length,
+        recent.continueCursor,
+      );
+      page.push(...recent.page);
+    }
     const oldest = page.at(-1);
     if (
       oldest &&
       oldest.stepOrder > 0 &&
-      !firstPage.isDone &&
-      firstPage.continueCursor
+      !recent.isDone &&
+      recent.continueCursor
     ) {
       // The order being continued holds the prompt, so it is read whole. An
       // older order gets one page, and is trimmed below if still split.
@@ -186,10 +200,11 @@ export async function fetchRecentAndSearchMessages(
           (
             await ctx.runQuery(component.messages.getMessagesByIds, {
               messageIds: [targetMessageId],
+              threadId,
             })
           )[0]
         )?.order === oldest.order;
-      let next = firstPage;
+      let next = recent;
       do {
         next = await fetchRecentPage(
           Math.min(page.at(-1)!.stepOrder, MAX_ORDER_COMPLETION_MESSAGES),
@@ -203,9 +218,22 @@ export async function fetchRecentAndSearchMessages(
         page.at(-1)!.stepOrder > 0
       );
     }
-    const retained = trimIncompleteOldestOrder(sorted(page));
+    let retained = trimIncompleteOldestOrder(sorted(page));
+    if (numItems === 0 && !retained.some((m) => m._id === targetMessageId)) {
+      retained = [];
+    }
     included = new Set(retained.map((m) => m._id));
     recentMessages = filterOutOrphanedToolMessages(retained);
+  } else if (targetMessageId && args.userId) {
+    // Without a thread the target is read alone, in the user's scope.
+    const [target] = await ctx.runQuery(component.messages.getMessagesByIds, {
+      messageIds: [targetMessageId],
+      userId: args.userId,
+    });
+    if (target?.status === "success") {
+      included = new Set([target._id]);
+      recentMessages = [target];
+    }
   }
   if (
     (opts.searchOptions?.textSearch || opts.searchOptions?.vectorSearch) &&
@@ -214,6 +242,15 @@ export async function fetchRecentAndSearchMessages(
     if (!("runAction" in ctx)) {
       throw new Error("searchUserMessages only works in an action");
     }
+    const searchAllMessagesForUserId = opts?.searchOtherThreads
+      ? (args.userId ??
+        (args.threadId &&
+          (
+            await ctx.runQuery(component.threads.getThread, {
+              threadId: args.threadId,
+            })
+          )?.userId))
+      : undefined;
     let text = args.searchText;
     let embedding: number[] | undefined;
     let embeddingModel: string | undefined;
@@ -236,6 +273,12 @@ export async function fetchRecentAndSearchMessages(
             component.messages.getMessageSearchFields,
             {
               messageId: targetMessageId,
+              threadId,
+              // Without a thread, the target is the user's, so a foreign id
+              // reads as missing even when the search itself can't run.
+              searchAllMessagesForUserId: threadId
+                ? searchAllMessagesForUserId
+                : args.userId,
             },
           );
           text = targetSearchFields.text;
@@ -265,15 +308,7 @@ export async function fetchRecentAndSearchMessages(
     const searchResults = await ctx.runAction(
       component.messages.searchMessages,
       {
-        searchAllMessagesForUserId: opts?.searchOtherThreads
-          ? (args.userId ??
-            (args.threadId &&
-              (
-                await ctx.runQuery(component.threads.getThread, {
-                  threadId: args.threadId,
-                })
-              )?.userId))
-          : undefined,
+        searchAllMessagesForUserId,
         threadId: args.threadId,
         targetMessageId,
         limit: opts.searchOptions?.limit ?? 10,
@@ -297,7 +332,13 @@ export async function fetchRecentAndSearchMessages(
     );
   }
   // Ensure we don't include tool messages without a corresponding tool call
-  return { recentMessages, searchMessages };
+  // Only an action can read file storage: a query or mutation returns a
+  // stored tool result as saved, with its empty value and the reference.
+  if (!("runAction" in ctx)) return { recentMessages, searchMessages };
+  return {
+    recentMessages: await loadStoredToolOutputs(ctx, component, recentMessages),
+    searchMessages: await loadStoredToolOutputs(ctx, component, searchMessages),
+  };
 }
 
 /**
@@ -629,6 +670,39 @@ export async function fetchContextWithPrompt(
   order: number | undefined;
   stepOrder: number | undefined;
 }> {
+  const {
+    savedCalls: _,
+    decisions: __,
+    approvalRequestMessageId: ___,
+    ...context
+  } = await fetchPromptContext(ctx, component, args);
+  return context;
+}
+
+/** The row holding an approval's decision, which its result is put in. */
+export type ApprovalDecision = { approvalId: string; messageId: string };
+
+/**
+ * The context `fetchContextWithPrompt` returns, and the saved calls an
+ * approval continuation answers, whose results are saved on their parts, with
+ * their decisions by call.
+ */
+export async function fetchPromptContext(
+  ctx: ActionCtx,
+  component: AgentComponent,
+  args: Parameters<typeof fetchContextWithPrompt>[2],
+  /** Rows a retry's replay emits again as its own steps, left out here. */
+  skipped?: Set<string>,
+): Promise<{
+  messages: ModelMessage[];
+  messageIds: string[];
+  order: number | undefined;
+  stepOrder: number | undefined;
+  savedCalls?: Map<string, ToolDetails>;
+  decisions?: Map<string, ApprovalDecision>;
+  /** The request whose decisions this context continues. */
+  approvalRequestMessageId?: string;
+}> {
   const { threadId, userId, textEmbeddingModel, embeddingModel } = args;
   const effectiveEmbeddingModel = embeddingModel ?? textEmbeddingModel;
 
@@ -642,35 +716,35 @@ export async function fetchContextWithPrompt(
         ? extractText(args.messages.at(-1)!)
         : undefined;
   // If only a messageId is provided, this will add that message to the end.
-  const { recentMessages, searchMessages } = await fetchRecentAndSearchMessages(
-    ctx,
-    component,
-    {
-      userId,
-      threadId,
-      targetMessageId: args.promptMessageId,
-      searchText,
-      contextOptions: args.contextOptions ?? {},
-      getEmbedding: async (text) => {
-        assert(
-          effectiveEmbeddingModel,
-          "An embeddingModel (or textEmbeddingModel) is required to be set on the Agent that you're doing vector search with",
-        );
-        return {
-          embedding: (
-            await embedMany(ctx, {
-              ...args,
-              userId,
-              values: [text],
-              embeddingModel: effectiveEmbeddingModel,
-            })
-          ).embeddings[0],
-          embeddingModel: effectiveEmbeddingModel,
-        };
-      },
+  const fetched = await fetchRecentAndSearchMessages(ctx, component, {
+    userId,
+    threadId,
+    targetMessageId: args.promptMessageId,
+    searchText,
+    contextOptions: args.contextOptions ?? {},
+    getEmbedding: async (text) => {
+      assert(
+        effectiveEmbeddingModel,
+        "An embeddingModel (or textEmbeddingModel) is required to be set on the Agent that you're doing vector search with",
+      );
+      return {
+        embedding: (
+          await embedMany(ctx, {
+            ...args,
+            userId,
+            values: [text],
+            embeddingModel: effectiveEmbeddingModel,
+          })
+        ).embeddings[0],
+        embeddingModel: effectiveEmbeddingModel,
+      };
     },
-  );
+  });
 
+  const kept = (docs: MessageDoc[]) =>
+    skipped ? docs.filter((m) => !skipped.has(m._id)) : docs;
+  const recentMessages = kept(fetched.recentMessages);
+  const searchMessages = kept(fetched.searchMessages);
   const promptMessageIndex = args.promptMessageId
     ? recentMessages.findIndex((m) => m._id === args.promptMessageId)
     : -1;
@@ -708,8 +782,18 @@ export async function fetchContextWithPrompt(
   }
 
   const continuation =
-    args.prompt === undefined
-      ? approvalContinuation(promptMessage, searchMessages, recentMessages)
+    args.prompt === undefined && promptMessage?.message?.role === "tool"
+      ? approvalContinuation(
+          promptMessage,
+          threadId
+            ? await ctx.runQuery(component.messages.getRequestMessageId, {
+                threadId,
+                messageId: promptMessage._id,
+              })
+            : null,
+          searchMessages,
+          recentMessages,
+        )
       : undefined;
   const search = docsToModelMessages(searchMessages);
   const recent = docsToModelMessages(prePromptDocs);
@@ -737,10 +821,13 @@ export async function fetchContextWithPrompt(
       })
     : allMessages;
 
+  // A generation that saves nothing could not keep an approved call's result,
+  // so it leaves the approvals to one that does, as if still undecided.
+  const keepsResults = args.storageOptions?.saveMessages !== "none";
   if (continuation) {
     processedMessages = prepareApprovalContext(
       processedMessages,
-      continuation.approvalIds,
+      keepsResults ? continuation.approvalIds : new Set(),
       continuation.storedContext,
     );
   }
@@ -766,17 +853,29 @@ export async function fetchContextWithPrompt(
     ].map((doc) => doc._id),
     order: promptMessage?.order,
     stepOrder: promptMessage?.stepOrder,
+    savedCalls: continuation?.savedCalls,
+    decisions: keepsResults ? continuation?.decisions : undefined,
+    approvalRequestMessageId: continuation?.requestMessageId,
   };
 }
 
 // Read before the context handler runs and from copies, since the messages
 // it is given share nested objects with these docs.
 function approvalContinuation(
-  promptMessage: MessageDoc | undefined,
+  promptMessage: MessageDoc,
+  requestMessageId: string | null,
   searchMessages: MessageDoc[],
   recentMessages: MessageDoc[],
-): { approvalIds: Set<string>; storedContext: ModelMessage[] } | undefined {
-  if (promptMessage?.message?.role !== "tool") return undefined;
+):
+  | {
+      approvalIds: Set<string>;
+      decisions: Map<string, ApprovalDecision>;
+      storedContext: ModelMessage[];
+      savedCalls: Map<string, ToolDetails>;
+      requestMessageId: string;
+    }
+  | undefined {
+  if (promptMessage.message?.role !== "tool") return undefined;
   const responseIds = new Set(
     promptMessage.message.content.flatMap((part) =>
       part.type === "tool-approval-response" ? [part.approvalId] : [],
@@ -787,32 +886,45 @@ function approvalContinuation(
       part.type === "tool-result" ? [part.toolCallId] : [],
     ),
   );
-  // A client tool's result continues its step like a decision does when that
-  // step also requested approvals.
-  const requestContents = recentMessages.flatMap((doc) =>
-    doc.order === promptMessage.order &&
-    doc.message?.role === "assistant" &&
-    Array.isArray(doc.message.content) &&
-    doc.message.content.some((part) => part.type === "tool-approval-request") &&
-    doc.message.content.some(
-      (part) =>
-        (part.type === "tool-approval-request" &&
-          responseIds.has(part.approvalId)) ||
-        (part.type === "tool-call" && resultCallIds.has(part.toolCallId)),
-    )
-      ? [doc.message.content]
-      : [],
-  );
-  if (responseIds.size === 0 && requestContents.length === 0) {
-    return undefined;
-  }
-  if (requestContents.length !== 1) {
+  // The request is the row the decision was saved for, or, for a row with no
+  // parent (a copy's, or one the app saved itself), the row asking for its
+  // approvals or holding its results' calls. A client tool's result
+  // continues its step like a decision does when that step also requested
+  // approvals.
+  const request = recentMessages.find((doc) => {
+    const content = doc.message?.content;
+    return (
+      doc.order === promptMessage.order &&
+      doc.message?.role === "assistant" &&
+      Array.isArray(content) &&
+      (requestMessageId !== null
+        ? doc._id === requestMessageId
+        : content.some((part) =>
+            responseIds.size
+              ? part.type === "tool-approval-request" &&
+                responseIds.has(part.approvalId)
+              : part.type === "tool-call" && resultCallIds.has(part.toolCallId),
+          )) &&
+      content.some((part) => part.type === "tool-approval-request") &&
+      content.some(
+        (part) =>
+          (part.type === "tool-approval-request" &&
+            responseIds.has(part.approvalId)) ||
+          (part.type === "tool-call" && resultCallIds.has(part.toolCallId)),
+      )
+    );
+  });
+  const requestContent = Array.isArray(request?.message?.content)
+    ? request.message.content
+    : undefined;
+  if (!request || !requestContent) {
+    if (responseIds.size === 0) return undefined;
     throw new Error(
       "Approval continuation requires one complete request message",
     );
   }
   const approvalIds = new Set(
-    requestContents[0].flatMap((part) =>
+    requestContent.flatMap((part) =>
       part.type === "tool-approval-request" ? [part.approvalId] : [],
     ),
   );
@@ -821,10 +933,47 @@ function approvalContinuation(
       "Approval continuation requires one complete request message",
     );
   }
+  const decisions = new Map<string, string>();
+  for (const doc of recentMessages) {
+    if (doc.order !== promptMessage.order || doc.message?.role !== "tool") {
+      continue;
+    }
+    for (const part of doc.message.content) {
+      if (part.type === "tool-approval-response") {
+        decisions.set(part.approvalId, doc._id);
+      }
+    }
+  }
   return {
     approvalIds,
+    decisions: new Map(
+      requestContent.flatMap((part) =>
+        part.type === "tool-approval-request" &&
+        decisions.has(part.approvalId) &&
+        // The AI SDK runs no approved call with a result in the last message.
+        !resultCallIds.has(part.toolCallId)
+          ? [
+              [
+                part.toolCallId,
+                {
+                  approvalId: part.approvalId,
+                  messageId: decisions.get(part.approvalId)!,
+                },
+              ] as const,
+            ]
+          : [],
+      ),
+    ),
+    requestMessageId: request._id,
     storedContext: docsToModelMessages(
       structuredClone([...searchMessages, ...recentMessages]),
+    ),
+    savedCalls: new Map(
+      requestContent.flatMap((part) =>
+        part.type === "tool-call"
+          ? [[part.toolCallId, savedToolDetails(part)] as const]
+          : [],
+      ),
     ),
   };
 }

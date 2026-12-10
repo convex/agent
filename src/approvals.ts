@@ -1,5 +1,12 @@
 import type { Infer } from "convex/values";
 import type { Message, MessageDoc, vToolResultOutput } from "./validators.js";
+import {
+  resultDetails,
+  savedToolDetails,
+  withToolDetails,
+  type ToolDetails,
+} from "./streaming/toolDetails.js";
+import { stepWaits } from "./shared.js";
 
 export type ToolCallApprovalDecision = {
   approvalId: string;
@@ -52,90 +59,105 @@ export async function planToolCallResponses(
     requestMessageId = doc._id;
   };
   const providerExecuted = new Set<string>();
-  const answeredApprovals = new Set<string>();
-  const answeredCalls = new Set<string>();
+  const callDetails = new Map<string, ToolDetails>();
   const continuedOrders = new Set<number>();
+  const read: MessageDoc[] = [];
 
-  // Newest first, so a call's answers are seen before the call itself.
+  // Newest first, so a step's later rows, its answers, are read before it.
   for await (const doc of messages) {
+    read.push(doc);
+    if (doc.message?.role === "tool") continue;
     const content = Array.isArray(doc.message?.content)
       ? doc.message.content
       : [];
-    // A failed message is never in a prompt: its calls take no output, and it
-    // does not continue its step.
-    const failed = doc.status === "failed";
-    for (const part of content) {
-      if (part.type === "tool-approval-response") {
-        answeredApprovals.add(part.approvalId);
-      } else if (part.type === "tool-result" && !failed) {
-        answeredCalls.add(part.toolCallId);
+    if (doc.status === "success") {
+      const waits = stepWaits(read.filter((row) => row.order === doc.order));
+      const providerCalls = new Set(
+        content.flatMap((part) =>
+          part.type === "tool-call" && part.providerExecuted
+            ? [part.toolCallId]
+            : [],
+        ),
+      );
+      for (const part of content) {
+        if (
+          part.type === "tool-approval-request" &&
+          pendingApprovals.has(part.approvalId)
+        ) {
+          if (
+            waits.kind !== "awaitsApproval" ||
+            !waits.approvals.has(part.approvalId)
+          ) {
+            throw new Error(`Approval ${part.approvalId} was already handled`);
+          }
+          claim(doc);
+          if (providerCalls.has(part.toolCallId)) {
+            providerExecuted.add(part.approvalId);
+          }
+          pendingApprovals.delete(part.approvalId);
+        } else if (
+          part.type === "tool-call" &&
+          pendingCalls.has(part.toolCallId)
+        ) {
+          if (
+            waits.kind === "answered" ||
+            !waits.outputs.has(part.toolCallId)
+          ) {
+            if (
+              waits.kind === "awaitsApproval" &&
+              [...waits.approvals.values()].includes(part.toolCallId)
+            ) {
+              throw new Error(
+                `Tool call ${part.toolCallId} is awaiting approval`,
+              );
+            }
+            if (part.providerExecuted) {
+              throw new Error(
+                `Tool call ${part.toolCallId} is provider-executed`,
+              );
+            }
+            throw new Error(`Tool call ${part.toolCallId} was already handled`);
+          }
+          const { toolName } = outputs.find(
+            ({ toolCallId }) => toolCallId === part.toolCallId,
+          )!;
+          if (part.toolName !== toolName) {
+            throw new Error(
+              `Tool call ${part.toolCallId} is a call to ${part.toolName}, not ${toolName}`,
+            );
+          }
+          // The result would be saved after the step's continuation, away from
+          // the call: a generation that continued before every client call had
+          // an output, a message saved by hand, or a race moved past it.
+          if (continuedOrders.has(doc.order)) {
+            throw new Error(
+              `Tool call ${part.toolCallId} was not answered before its step continued`,
+            );
+          }
+          claim(doc);
+          callDetails.set(
+            part.toolCallId,
+            resultDetails(savedToolDetails(part)),
+          );
+          pendingCalls.delete(part.toolCallId);
+        }
       }
     }
-    if (doc.message?.role === "tool") continue;
-    const providerCalls = new Set<string>();
-    const approvalRequests = new Map<string, string>();
-    for (const part of content) {
-      if (part.type === "tool-call" && part.providerExecuted) {
-        providerCalls.add(part.toolCallId);
-      } else if (part.type === "tool-approval-request") {
-        approvalRequests.set(part.toolCallId, part.approvalId);
-      }
-    }
-    for (const part of content) {
-      if (
-        part.type === "tool-approval-request" &&
-        pendingApprovals.has(part.approvalId)
-      ) {
+    if (doc.status === "failed") {
+      for (const part of content) {
         if (
-          answeredApprovals.has(part.approvalId) ||
-          answeredCalls.has(part.toolCallId)
+          (part.type === "tool-approval-request" &&
+            pendingApprovals.has(part.approvalId)) ||
+          (part.type === "tool-call" && pendingCalls.has(part.toolCallId))
         ) {
-          throw new Error(`Approval ${part.approvalId} was already handled`);
-        }
-        claim(doc);
-        if (providerCalls.has(part.toolCallId)) {
-          providerExecuted.add(part.approvalId);
-        }
-        pendingApprovals.delete(part.approvalId);
-      } else if (
-        part.type === "tool-call" &&
-        !failed &&
-        pendingCalls.has(part.toolCallId)
-      ) {
-        const approvalId = approvalRequests.get(part.toolCallId);
-        if (
-          answeredCalls.has(part.toolCallId) ||
-          (approvalId && answeredApprovals.has(approvalId))
-        ) {
-          throw new Error(`Tool call ${part.toolCallId} was already handled`);
-        }
-        if (approvalId) {
-          throw new Error(`Tool call ${part.toolCallId} is awaiting approval`);
-        }
-        if (part.providerExecuted) {
-          throw new Error(`Tool call ${part.toolCallId} is provider-executed`);
-        }
-        const { toolName } = outputs.find(
-          ({ toolCallId }) => toolCallId === part.toolCallId,
-        )!;
-        if (part.toolName !== toolName) {
           throw new Error(
-            `Tool call ${part.toolCallId} is a call to ${part.toolName}, not ${toolName}`,
+            `${part.type === "tool-call" ? `Tool call ${part.toolCallId}` : `Approval request ${part.approvalId}`} is in a failed step: the model will never see its answer`,
           );
         }
-        // The result would be saved after the step's continuation, away from
-        // the call: a generation that continued before every client call had
-        // an output, a message saved by hand, or a race moved past it.
-        if (continuedOrders.has(doc.order)) {
-          throw new Error(
-            `Tool call ${part.toolCallId} was not answered before its step continued`,
-          );
-        }
-        claim(doc);
-        pendingCalls.delete(part.toolCallId);
       }
+    } else {
+      continuedOrders.add(doc.order);
     }
-    if (!failed) continuedOrders.add(doc.order);
     if (pendingApprovals.size === 0 && pendingCalls.size === 0) break;
   }
 
@@ -164,12 +186,12 @@ export async function planToolCallResponses(
             ? { providerExecuted: true }
             : {}),
         })),
-        ...outputs.map(({ toolCallId, toolName, output }) => ({
-          type: "tool-result" as const,
-          toolCallId,
-          toolName,
-          output,
-        })),
+        ...outputs.map(({ toolCallId, toolName, output }) =>
+          withToolDetails(
+            { type: "tool-result" as const, toolCallId, toolName, output },
+            callDetails.get(toolCallId) ?? {},
+          ),
+        ),
       ],
     },
   };

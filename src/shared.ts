@@ -3,6 +3,11 @@ import type { MessageDoc } from "./validators.js";
 type MessagePartLike = {
   type: string;
   text?: string;
+  providerExecuted?: boolean;
+  toolCallId?: string;
+  approvalId?: string;
+  approved?: boolean;
+  isAutomatic?: boolean;
 };
 
 type MessageLike =
@@ -21,6 +26,86 @@ export function isTool(message: MessageLike) {
     (message.role === "assistant" &&
       Array.isArray(message.content) &&
       message.content.some((c) => c.type === "tool-call"))
+  );
+}
+
+/**
+ * What a step's saved rows leave for the app to send: decisions on approval
+ * requests, by approval id with the call each names, and outputs of client
+ * calls, by call id. A step answered needs neither.
+ */
+export type StepWaits =
+  | { kind: "answered" }
+  | {
+      kind: "awaitsApproval";
+      approvals: Map<string, string>;
+      outputs: Set<string>;
+    }
+  | { kind: "awaitsOutput"; outputs: Set<string> };
+
+/**
+ * What a step waits on, over all of its rows: the step's own and those saved
+ * after it, its decisions and outputs. Only a `success` row holds a request,
+ * a call, or an answer: a pending or failed one is in no prompt. A request a
+ * policy decided is saved with its response in the step's tool row. A call
+ * without a tool result waits for the client's output when it asked nothing,
+ * or a policy approved it: the AI SDK ran no execute for it. A call a user
+ * approved gets its result from the next generation.
+ */
+export function stepWaits(
+  rows: readonly { status: string; message?: MessageLike }[],
+): StepWaits {
+  const parts = partsOf(
+    rows.filter((row) => row.status === "success").map((row) => row.message),
+  );
+  const results = new Set<string | undefined>();
+  const responses = new Map<string | undefined, boolean | undefined>();
+  const requests = new Map<string | undefined, MessagePartLike>();
+  for (const part of parts) {
+    if (part.type === "tool-result") results.add(part.toolCallId);
+    if (part.type === "tool-approval-response") {
+      responses.set(part.approvalId, part.approved);
+    }
+    if (part.type === "tool-approval-request") {
+      requests.set(part.toolCallId, part);
+    }
+  }
+  const approvals = new Map<string, string>();
+  for (const part of parts) {
+    if (
+      part.type === "tool-approval-request" &&
+      !responses.has(part.approvalId) &&
+      !results.has(part.toolCallId)
+    ) {
+      approvals.set(part.approvalId!, part.toolCallId!);
+    }
+  }
+  const outputs = new Set<string>();
+  for (const part of parts) {
+    if (
+      part.type !== "tool-call" ||
+      part.providerExecuted === true ||
+      results.has(part.toolCallId)
+    ) {
+      continue;
+    }
+    const request = requests.get(part.toolCallId);
+    if (
+      request === undefined ||
+      (request.isAutomatic === true &&
+        responses.get(request.approvalId) === true)
+    ) {
+      outputs.add(part.toolCallId!);
+    }
+  }
+  if (approvals.size > 0) return { kind: "awaitsApproval", approvals, outputs };
+  if (outputs.size > 0) return { kind: "awaitsOutput", outputs };
+  return { kind: "answered" };
+}
+
+function partsOf(messages: readonly (MessageLike | undefined)[]) {
+  return messages.flatMap((message) =>
+    Array.isArray(message?.content) ? message.content : [],
   );
 }
 

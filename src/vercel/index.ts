@@ -15,9 +15,11 @@ import type {
   InferSchema,
 } from "@ai-sdk/provider-utils";
 import type {
+  AsyncIterableStream,
   EmbeddingModel,
   GenerateObjectResult,
   GenerateTextResult,
+  InferGenerateOutput,
   LanguageModel,
   Instructions,
   ModelMessage,
@@ -42,6 +44,7 @@ function warnDeprecation(key: string, message: string) {
 import { assert, omit, pick } from "convex-helpers";
 import {
   createFunctionHandle,
+  type FunctionReference,
   internalActionGeneric,
   internalMutationGeneric,
   type GenericActionCtx,
@@ -90,7 +93,8 @@ import {
   fetchContextMessages,
   generateAndSaveEmbeddings,
 } from "./client/search.js";
-import { startGeneration } from "./client/start.js";
+import { runTurnJob, TURN } from "./client/durable.js";
+import { startGeneration, startTurnGeneration } from "./client/start.js";
 import { syncStreams, type StreamingOptions } from "./client/streaming.js";
 import { createThread, getThreadMetadata } from "../client/threads.js";
 import { runMutation } from "../client/run.js";
@@ -236,6 +240,81 @@ export type {
   Thread,
   UsageHandler,
 };
+
+declare const generateActionBrand: unique symbol;
+// Not exported: only Agent.generateAction makes a job of this return type.
+type GenerateActionReturn = {
+  readonly [generateActionBrand]: "generateAction";
+};
+// Not exported: the args the component schedules a turn's job with.
+type GenerateActionArgs = {
+  threadId: string;
+  promptMessageId: string;
+  turn: string;
+  /** The user the turn runs as: its send's userId, else the thread's. */
+  userId?: string;
+};
+// Not exported: the streamText args a turn's job takes.
+type JobTextArgs<
+  AgentTools extends ToolSet,
+  TOOLS extends ToolSet | undefined,
+> = Omit<
+  StreamingTextArgs<AgentTools, TOOLS>,
+  "prompt" | "messages" | "promptMessageId" | "abortSignal"
+>;
+// Not exported: the shape of generateAction's argument.
+type GenerateActionSpec<
+  CustomCtx,
+  DataModel extends GenericDataModel,
+  AgentTools extends ToolSet,
+  TOOLS extends ToolSet | undefined,
+> = MaybeCustomCtx<CustomCtx, DataModel, AgentTools> &
+  JobTextArgs<AgentTools, TOOLS> & {
+    /**
+     * Whether a failed job runs again by itself, after 2 and then 10 seconds.
+     * Default: true. Only a failure that ran no `execute` tool in the step it
+     * cut off runs again, and never a `ConvexError` or an abort. Pass false
+     * to leave every failure to `retryGeneration`.
+     */
+    retryFailures?: boolean;
+    /**
+     * Returns `streamText` args that need `ctx`, such as tools built for the
+     * turn's user, over the others. It runs on each of the job's attempts,
+     * and a retry answers the turn's saved tool calls with their recorded
+     * results, by the names it returns, without running them again.
+     * The Agent's `prepareStep(ctx, step)` can pick a step's model or
+     * instructions instead.
+     */
+    prepareCall?: (
+      ctx: GenericActionCtx<DataModel>,
+      target: { threadId: string; promptMessageId: string; userId?: string },
+    ) =>
+      | JobTextArgs<AgentTools, TOOLS>
+      | Promise<JobTextArgs<AgentTools, TOOLS>>;
+  };
+/**
+ * A turn's job: only an action made with {@link Agent.generateAction}, which
+ * is internal.
+ */
+export type GenerateAction = FunctionReference<
+  "action",
+  "internal",
+  GenerateActionArgs,
+  GenerateActionReturn
+>;
+
+/** An action's ctx with what its customCtx adds, if it has one. */
+function withCustomCtx<Ctx extends object>(
+  ctx: Ctx,
+  customCtx: ((ctx: any, target: any, llmArgs: any) => object) | undefined,
+  targetArgs: unknown,
+  llmArgs: unknown,
+) {
+  return customCtx ? { ...ctx, ...customCtx(ctx, targetArgs, llmArgs) } : ctx;
+}
+
+const jobHandle = async (generate: GenerateAction | undefined) =>
+  generate && (await createFunctionHandle(generate));
 
 /** Configuration for an Agent, with a required language model. */
 export interface AgentOptions<
@@ -486,6 +565,15 @@ export class Agent<
                 RUNTIME_CONTEXT
               >
             >;
+        /**
+         * Called before each step, as the AI SDK's `prepareStep`, in place of
+         * the Agent's. Pass it here rather than wrapping the one in the args
+         * this returns.
+         */
+        prepareStep?: PrepareStepFunction<
+          TOOLS extends undefined ? AgentTools : TOOLS,
+          RUNTIME_CONTEXT
+        >;
       },
     options?: Options & { userId?: string | null; threadId?: string },
     operation?:
@@ -523,13 +611,7 @@ export class Agent<
     return startGeneration<T, Tools, CustomCtx, RUNTIME_CONTEXT>(
       ctx,
       this.component,
-      {
-        ...args,
-        tools: (args.tools ?? this.options.tools) as Tools,
-        instructions:
-          args.instructions ?? args.system ?? this.options.instructions,
-        stopWhen: (args.stopWhen ?? this.options.stopWhen) as any,
-      },
+      this.withDefaults<typeof args, Tools>(args),
       {
         ...this.options,
         ...options,
@@ -538,6 +620,24 @@ export class Agent<
       },
       operation,
     );
+  }
+
+  /** A call's args over the Agent's tools, instructions and stopWhen. */
+  private withDefaults<A extends object, Tools>(
+    args: A & {
+      tools?: unknown;
+      instructions?: Instructions;
+      system?: Instructions;
+      stopWhen?: unknown;
+    },
+  ) {
+    return {
+      ...args,
+      tools: (args.tools ?? this.options.tools) as Tools,
+      instructions:
+        args.instructions ?? args.system ?? this.options.instructions,
+      stopWhen: (args.stopWhen ?? this.options.stopWhen) as any,
+    };
   }
 
   /**
@@ -578,7 +678,7 @@ export class Agent<
       GenerationOutputMetadata
   > {
     type Tools = TOOLS extends undefined ? AgentTools : TOOLS;
-    const { args, promptMessageId, order, ...call } = await startGeneration<
+    const { args, promptMessageId, order, ...call } = await startTurnGeneration<
       typeof generateTextArgs,
       Tools,
       CustomCtx,
@@ -586,15 +686,7 @@ export class Agent<
     >(
       ctx,
       this.component,
-      {
-        ...generateTextArgs,
-        tools: (generateTextArgs.tools ?? this.options.tools) as Tools,
-        instructions:
-          generateTextArgs.instructions ??
-          generateTextArgs.system ??
-          this.options.instructions,
-        stopWhen: (generateTextArgs.stopWhen ?? this.options.stopWhen) as any,
-      },
+      this.withDefaults<typeof generateTextArgs, Tools>(generateTextArgs),
       {
         ...this.options,
         ...threadOpts,
@@ -634,7 +726,7 @@ export class Agent<
       };
       return Object.assign(result, metadata);
     } catch (error) {
-      await call.fail(errorToString(error));
+      await call.fail(errorToString(error), error);
       throw error;
     }
   }
@@ -697,14 +789,8 @@ export class Agent<
       ctx,
       this.component,
       {
-        ...streamTextArgs,
+        ...this.withDefaults<typeof streamTextArgs, Tools>(streamTextArgs),
         model: streamTextArgs.model ?? this.options.languageModel,
-        tools: (streamTextArgs.tools ?? this.options.tools) as Tools,
-        instructions:
-          streamTextArgs.instructions ??
-          streamTextArgs.system ??
-          this.options.instructions,
-        stopWhen: (streamTextArgs.stopWhen ?? this.options.stopWhen) as any,
       },
       {
         ...threadOpts,
@@ -722,6 +808,8 @@ export class Agent<
    * resulting messages to the thread, if specified.
    * Use {@link continueThread} to get a version of this function already scoped
    * to a thread (and optionally userId).
+   * @deprecated Use {@link generateText} with `output`, such as
+   * `Output.object({ schema })`, as the AI SDK deprecated `generateObject`.
    */
   async generateObject<
     SCHEMA extends FlexibleSchema<unknown> = FlexibleSchema<JSONValue>,
@@ -746,10 +834,23 @@ export class Agent<
     options?: Options,
   ): Promise<GenerateObjectResult<RESULT> & GenerationOutputMetadata> {
     const { args, promptMessageId, order, fail, save, getSavedMessages } =
-      await this.start(
+      await startTurnGeneration<
+        typeof generateObjectArgs,
+        AgentTools,
+        CustomCtx
+      >(
         ctx,
-        generateObjectArgs,
-        { ...threadOpts, ...options },
+        this.component,
+        this.withDefaults<typeof generateObjectArgs, AgentTools>(
+          generateObjectArgs,
+        ),
+        {
+          ...this.options,
+          ...threadOpts,
+          ...options,
+          agentName: this.options.name,
+          agentForToolCtx: this,
+        },
         "generateObject",
       );
 
@@ -767,7 +868,7 @@ export class Agent<
       };
       return Object.assign(result, metadata);
     } catch (error) {
-      await fail(errorToString(error));
+      await fail(errorToString(error), error);
       throw error;
     }
   }
@@ -778,6 +879,8 @@ export class Agent<
    * resulting messages to the thread, if specified.
    * Use {@link continueThread} to get a version of this function already scoped
    * to a thread (and optionally userId).
+   * @deprecated Use {@link streamText} with `output`, such as
+   * `Output.object({ schema })`, as the AI SDK deprecated `streamObject`.
    */
   async streamObject<
     SCHEMA extends FlexibleSchema<unknown> = FlexibleSchema<JSONValue>,
@@ -805,10 +908,19 @@ export class Agent<
       GenerationOutputMetadata
   > {
     const { args, promptMessageId, order, fail, save, getSavedMessages } =
-      await this.start(
+      await startTurnGeneration<typeof streamObjectArgs, AgentTools, CustomCtx>(
         ctx,
-        streamObjectArgs,
-        { ...threadOpts, ...options },
+        this.component,
+        this.withDefaults<typeof streamObjectArgs, AgentTools>(
+          streamObjectArgs,
+        ),
+        {
+          ...this.options,
+          ...threadOpts,
+          ...options,
+          agentName: this.options.name,
+          agentForToolCtx: this,
+        },
         "streamObject",
       );
 
@@ -818,7 +930,7 @@ export class Agent<
         console.error(" streamObject onError", error);
         // TODO: content that we have so far
         // content: stream.fullStream.
-        await fail(errorToString(error.error));
+        await fail(errorToString(error.error), error.error);
         return args.onError?.(error);
       },
       onFinish: async (result) => {
@@ -845,11 +957,89 @@ export class Agent<
           // the save above still reports usage; with it, the save throws.
           // The AI SDK drops what onFinish throws, so a failed save is only
           // seen through the message it fails.
-          if (failure !== undefined) await fail(errorToString(failure));
+          if (failure !== undefined) {
+            await fail(errorToString(failure), failure);
+          }
         }
         return args.onFinish?.(result);
       },
     });
+    // The AI SDK rejects these and errors its streams as the error arrives,
+    // before onError's fail can end the reply: an action that returns then
+    // would drop that ending.
+    const failFirst = async (error: unknown): Promise<never> => {
+      await fail(errorToString(error), error);
+      throw error;
+    };
+    // A reader that stops rejects every promise the AI SDK would leave open.
+    let stop!: (reason: unknown) => void;
+    const stopped = new Promise<never>((_, reject) => {
+      stop = reject;
+    });
+    stopped.catch(() => {});
+    for (const key of [
+      "object",
+      "usage",
+      "providerMetadata",
+      "warnings",
+      "request",
+      "response",
+      "finishReason",
+    ] as const) {
+      const ended = Promise.race([
+        (stream[key] as Promise<unknown>).catch(failFirst),
+        stopped,
+      ]);
+      ended.catch(() => {});
+      Object.defineProperty(stream, key, { value: ended });
+    }
+    for (const key of [
+      "partialObjectStream",
+      "elementStream",
+      "textStream",
+      "fullStream",
+    ] as const) {
+      Object.defineProperty(stream, key, {
+        get: () => {
+          const source: AsyncIterableStream<unknown> = Reflect.get(
+            Object.getPrototypeOf(stream),
+            key,
+            stream,
+          );
+          const reader = source.getReader();
+          return Object.assign(
+            new ReadableStream({
+              async pull(controller) {
+                let next;
+                try {
+                  next = await reader.read();
+                } catch (error) {
+                  await failFirst(error).catch((e) => controller.error(e));
+                  return;
+                }
+                if (next.done) controller.close();
+                else controller.enqueue(next.value);
+              },
+              // A reader that stops leaves nothing to end the reply.
+              cancel: async (reason) => {
+                const error = reason ?? new Error("The stream was cancelled");
+                try {
+                  await reader.cancel(reason);
+                } finally {
+                  try {
+                    await fail(errorToString(error));
+                  } finally {
+                    stop(error);
+                  }
+                }
+              },
+            }),
+            // The AI SDK's own iterator, for runtimes without a native one.
+            { [Symbol.asyncIterator]: source[Symbol.asyncIterator] },
+          );
+        },
+      });
+    }
     const metadata: GenerationOutputMetadata = {
       promptMessageId,
       order,
@@ -876,9 +1066,16 @@ export class Agent<
        * action later that calls `agent.generateAndSaveEmbeddings`.
        */
       skipEmbeddings?: boolean;
+      /**
+       * Generates the reply durably: this job, made with
+       * {@link generateAction}, is scheduled in the same transaction as the
+       * save, and a retry replays what its generation did.
+       */
+      generate?: GenerateAction;
     },
   ) {
-    const { messages } = await this.saveMessages(ctx, {
+    const { messages, repeated } = await this.saveMessages(ctx, {
+      generate: args.generate,
       threadId: args.threadId,
       userId: args.userId,
       embeddings: args.embedding
@@ -892,10 +1089,29 @@ export class Agent<
       skipEmbeddings: args.skipEmbeddings,
       promptMessageId: args.promptMessageId,
       order: args.order,
+      idempotencyKey: args.idempotencyKey,
       pendingMessageId: args.pendingMessageId,
     });
     const message = messages.at(-1)!;
-    return { messageId: message._id, message };
+    return { messageId: message._id, message, repeated };
+  }
+
+  /**
+   * Runs the job of the thread's newest durable turn (or the prompt's) again
+   * when it threw or crashed, up to four times. True when the turn's job runs
+   * after the call: scheduled again, or still running. The step the crashed
+   * attempt left open runs again: its recorded mutation calls replay, and its
+   * execute tools run again.
+   */
+  async retryGeneration(
+    ctx: MutationCtx,
+    args: { threadId: string; promptMessageId?: string },
+  ): Promise<boolean> {
+    return ctx.runMutation(this.component.messages.retryGeneration, {
+      threadId: args.threadId,
+      promptMessageId: args.promptMessageId,
+      onSaveMessages: await this.onSaveMessagesHandle(),
+    });
   }
 
   /**
@@ -916,10 +1132,16 @@ export class Agent<
        * action later that calls `agent.generateAndSaveEmbeddings`.
        */
       skipEmbeddings?: boolean;
+      /**
+       * Generates the reply durably: this job, made with
+       * {@link generateAction}, is scheduled in the same transaction as the
+       * save, and a retry replays what its generation did.
+       */
+      generate?: GenerateAction;
     },
-  ): Promise<{ messages: MessageDoc[] }> {
+  ): Promise<{ messages: MessageDoc[]; repeated: boolean }> {
     let embeddings: { vectors: (number[] | null)[]; model: string } | undefined;
-    const { skipEmbeddings, ...rest } = args;
+    const { skipEmbeddings, generate, ...rest } = args;
     if (args.embeddings) {
       embeddings = args.embeddings;
     } else if (!skipEmbeddings && this.getEmbeddingModel()) {
@@ -938,6 +1160,20 @@ export class Agent<
             "You can explicitly generate them asynchronously by using the scheduler to run an action later that calls `agent.generateAndSaveEmbeddings`.",
         );
       } else {
+        // A repeat returns before it embeds: the save would discard them. A
+        // keyed save of no messages goes on to the save, which refuses it.
+        if (args.idempotencyKey !== undefined && args.messages.length > 0) {
+          const saved = await ctx.runQuery(
+            this.component.messages.getSavedMessages,
+            {
+              threadId: args.threadId,
+              userId: args.userId ?? undefined,
+              idempotencyKey: args.idempotencyKey,
+              pendingMessageId: args.pendingMessageId,
+            },
+          );
+          if (saved) return { messages: saved, repeated: true };
+        }
         embeddings = await this.generateEmbeddings(
           ctx,
           { userId: args.userId ?? undefined, threadId: args.threadId },
@@ -945,12 +1181,18 @@ export class Agent<
         );
       }
     }
-    return saveAgentMessages(ctx, this.component, {
-      ...rest,
-      agentName: this.options.name,
-      embeddings,
-      onSaveMessages: await this.onSaveMessagesHandle(),
-    });
+    const { messages, repeated } = await saveAgentMessages(
+      ctx,
+      this.component,
+      {
+        ...rest,
+        generate: await jobHandle(generate),
+        agentName: this.options.name,
+        embeddings,
+        onSaveMessages: await this.onSaveMessagesHandle(),
+      },
+    );
+    return { messages, repeated: !!repeated };
   }
 
   /**
@@ -988,7 +1230,8 @@ export class Agent<
     args: {
       threadId: string;
       streamArgs: StreamArgs | undefined;
-      // By default, only streaming messages are included.
+      // By default, only streaming ones. "streaming" also includes a stopped
+      // stream awaiting its reply's fill, reported as "aborted".
       includeStatuses?: ("streaming" | "finished" | "aborted")[];
     },
   ): Promise<SyncStreamsReturnValue | undefined> {
@@ -1200,9 +1443,11 @@ export class Agent<
   /**
    * Approve a tool call that requires human approval.
    * Saves a `tool-approval-response` message to the thread.
-   * After calling this, call `agent.streamText` or `agent.generateText`
+   * Without `generate`, call `agent.streamText` or `agent.generateText`
    * with `promptMessageId` set to the returned `messageId` to continue
    * generation — the AI SDK will automatically execute the approved tool.
+   * With `generate`, the generation continues on its own: don't also
+   * continue it.
    *
    * The approval response is attached to the same generation order as the
    * original approval request, preserving tool_call/tool_result adjacency in
@@ -1212,11 +1457,19 @@ export class Agent<
    * @param args.threadId The thread containing the tool call.
    * @param args.approvalId The approval ID from the tool-approval-request part.
    * @param args.reason Optional reason for approval.
+   * @param args.generate Continues durably with this job once every decision
+   * of the step is in: a waiting turn continues, and a plain generation's
+   * step starts a turn at its last decision, so pass it with that one.
    * @returns The messageId of the saved approval response message.
    */
   async approveToolCall(
     ctx: MutationCtx,
-    args: { threadId: string; approvalId: string; reason?: string },
+    args: {
+      threadId: string;
+      approvalId: string;
+      reason?: string;
+      generate?: GenerateAction;
+    },
   ): Promise<{ messageId: string }> {
     return this.respondToToolCallApproval(ctx, { ...args, approved: true });
   }
@@ -1224,20 +1477,30 @@ export class Agent<
   /**
    * Deny a tool call that requires human approval.
    * Saves a `tool-approval-response` message to the thread.
-   * After calling this, call `agent.streamText` or `agent.generateText`
+   * Without `generate`, call `agent.streamText` or `agent.generateText`
    * with `promptMessageId` set to the returned `messageId` to continue
    * generation — the AI SDK will automatically create an `execution-denied`
    * result and let the model respond accordingly.
+   * With `generate`, the generation continues on its own: don't also
+   * continue it.
    *
    * @param ctx A ctx object from a mutation.
    * @param args.threadId The thread containing the tool call.
    * @param args.approvalId The approval ID from the tool-approval-request part.
    * @param args.reason Optional reason for denial.
+   * @param args.generate Continues durably with this job once every decision
+   * of the step is in: a waiting turn continues, and a plain generation's
+   * step starts a turn at its last decision, so pass it with that one.
    * @returns The messageId of the saved denial response message.
    */
   async denyToolCall(
     ctx: MutationCtx,
-    args: { threadId: string; approvalId: string; reason?: string },
+    args: {
+      threadId: string;
+      approvalId: string;
+      reason?: string;
+      generate?: GenerateAction;
+    },
   ): Promise<{ messageId: string }> {
     return this.respondToToolCallApproval(ctx, { ...args, approved: false });
   }
@@ -1246,29 +1509,41 @@ export class Agent<
     ctx: MutationCtx,
     {
       threadId,
+      generate,
       ...decision
     }: {
       threadId: string;
       approvalId: string;
       approved: boolean;
       reason?: string;
+      generate?: GenerateAction;
     },
   ): Promise<{ messageId: string }> {
     return this.respondToToolCallApprovals(ctx, {
       threadId,
       decisions: [decision],
+      generate,
     });
   }
 
   /**
    * Save approval decisions from one assistant request message atomically.
-   * Continue generation explicitly with the returned messageId.
+   * Without `generate`, continue generation explicitly with the returned
+   * messageId.
    */
   async respondToToolCallApprovals(
     ctx: MutationCtx,
     args: {
       threadId: string;
       decisions: ToolCallApprovalDecision[];
+      /**
+       * Continues durably once every decision the step asked for is in,
+       * scheduling this action in the same transaction. A waiting turn
+       * continues if any one decision of its step carried it; a plain
+       * generation's step starts a turn at its last decision, so pass it
+       * with that one.
+       */
+      generate?: GenerateAction;
     },
   ): Promise<{ messageId: string }> {
     return ctx.runMutation(this.component.messages.respondToToolCallApprovals, {
@@ -1276,6 +1551,7 @@ export class Agent<
       agentName: this.options.name,
       decisions: args.decisions,
       onSaveMessages: await this.onSaveMessagesHandle(),
+      generate: await jobHandle(args.generate),
     });
   }
 
@@ -1284,7 +1560,8 @@ export class Agent<
    * Saves a `tool-result` message on the call's generation order, so it stays
    * next to its call even if newer thread messages exist. Once every client
    * call in the step has an output, continue generation with
-   * `promptMessageId` set to the returned `messageId`. Continuing earlier
+   * `promptMessageId` set to the returned `messageId`, or pass `generate` with
+   * the last output instead of continuing it yourself. Continuing earlier
    * leaves the calls without outputs out of the step, and rejects their
    * outputs afterwards.
    *
@@ -1311,12 +1588,15 @@ export class Agent<
       tool,
       toolCallId,
       tools,
+      generate,
       ...result
     }: {
       threadId: string;
       tool: string;
       toolCallId: string;
       tools?: ToolSet;
+      /** Starts a durable turn at this output: this action is its job. */
+      generate?: GenerateAction;
     } & (
       | { state?: "output-available"; output: unknown; errorText?: never }
       | { state: "output-error"; errorText: string; output?: never }
@@ -1352,6 +1632,7 @@ export class Agent<
         },
       ],
       onSaveMessages: await this.onSaveMessagesHandle(),
+      generate: await jobHandle(generate),
     });
   }
 
@@ -1426,6 +1707,8 @@ export class Agent<
    * from the `thread` object created by {@link continueThread} or {@link createThread}.
    * @param ctx The context passed from the mutation or action function calling this.
    * @param args The arguments to the saveObject function.
+   * @deprecated Use {@link generateText} or {@link streamText} with `output`,
+   * which save their own messages.
    */
   async saveObject(
     ctx: ActionCtx,
@@ -1495,7 +1778,9 @@ export class Agent<
   }
 
   /**
-   * Update a message by its id.
+   * Update a message by its id. It throws for a pending message, as it always
+   * sets a status: a pending reply is its generation's until it ends, so end
+   * it with `finalizeMessage` first.
    * @param ctx The ctx argument to your mutation or action.
    * @param args The message fields to update.
    */
@@ -1724,7 +2009,10 @@ export class Agent<
    * @param spec Configuration for the agent acting as an action, including
    *   {@link ContextOptions}, {@link StorageOptions}, and {@link stopWhen}.
    */
-  asTextAction<DataModel extends GenericDataModel>(
+  asTextAction<
+    DataModel extends GenericDataModel,
+    OUTPUT extends AISDKOutput.Output = never,
+  >(
     spec: MaybeCustomCtx<CustomCtx, DataModel, AgentTools> & {
       /**
        * Whether to stream the text.
@@ -1739,6 +2027,11 @@ export class Agent<
        * Defaults to the {@link Agent["options"].stopWhen} option.
        */
       stopWhen?: StopCondition<AgentTools> | Array<StopCondition<AgentTools>>;
+      /**
+       * Structured output, such as `Output.object({ schema })`, which the
+       * action returns as `output`.
+       */
+      output?: OUTPUT;
     } & Options,
     overrides?: AgentCallSettings,
   ) {
@@ -1759,6 +2052,7 @@ export class Agent<
         const targetArgs = { userId, threadId };
         const llmArgs = {
           stopWhen: spec?.stopWhen,
+          output: spec?.output,
           ...overrides,
           ...omit(rest, ["storageOptions", "contextOptions", "stream"]),
           instructions: system,
@@ -1774,11 +2068,18 @@ export class Agent<
           ...pick(args, ["contextOptions", "storageOptions"]),
           saveStreamDeltas: stream,
         };
-        const ctx = (
-          spec?.customCtx
-            ? { ...ctx_, ...spec.customCtx(ctx_, targetArgs, llmArgs) }
-            : ctx_
+        const ctx = withCustomCtx(
+          ctx_,
+          spec?.customCtx,
+          targetArgs,
+          llmArgs,
         ) as GenericActionCtx<GenericDataModel> & CustomCtx;
+        const readOutput = async (output: () => unknown) =>
+          (spec?.output
+            ? convexToJson((await output()) as Value)
+            : undefined) as [OUTPUT] extends [never]
+            ? undefined
+            : InferGenerateOutput<OUTPUT>;
         if (stream) {
           const result = await this.streamText<any>(
             ctx,
@@ -1789,6 +2090,7 @@ export class Agent<
           await result.consumeStream();
           return {
             text: await result.text,
+            output: await readOutput(() => result.output),
             promptMessageId: result.promptMessageId,
             order: result.order,
             finishReason: await result.finishReason,
@@ -1804,6 +2106,7 @@ export class Agent<
           );
           return {
             text: res.text,
+            output: await readOutput(() => res.output),
             promptMessageId: res.promptMessageId,
             order: res.order,
             finishReason: res.finishReason,
@@ -1815,11 +2118,85 @@ export class Agent<
     });
   }
   /**
+   * A turn's job, to pass as `generate`. It answers the turn's prompt with
+   * `streamText`, saving deltas with the default streaming options, as the
+   * turn's `userId`. The spec takes `streamText`'s args, such as `model`,
+   * `tools` or `stopWhen`, over this Agent's config, and `prepareCall` returns
+   * those that need `ctx`. The job records its own return, so a job that
+   * crashed is one that never recorded it. An Agent with a custom ctx passes
+   * `customCtx`, as with {@link asTextAction}. It throws for an Agent whose
+   * `storageOptions.saveMessages` is `"none"`.
+   */
+  generateAction<
+    Ctx extends object,
+    DataModel extends GenericDataModel = GenericDataModel,
+    TOOLS extends ToolSet | undefined = undefined,
+  >(
+    this: Agent<Ctx, AgentTools>,
+    ...[spec]: Ctx extends Record<string, unknown>
+      ? [spec: GenerateActionSpec<Ctx, DataModel, AgentTools, TOOLS>]
+      : [spec?: GenerateActionSpec<Ctx, DataModel, AgentTools, TOOLS>]
+  ) {
+    if (this.options.storageOptions?.saveMessages === "none") {
+      throw new Error(
+        'A durable turn saves its prompt and reply, so it can\'t use saveMessages "none"',
+      );
+    }
+    const {
+      customCtx,
+      retryFailures = true,
+      prepareCall,
+      ...streamTextArgs
+    } = (spec ?? {}) as GenerateActionSpec<Ctx, DataModel, AgentTools, TOOLS>;
+    return internalActionGeneric({
+      args: {
+        threadId: v.string(),
+        promptMessageId: v.string(),
+        turn: v.string(),
+        userId: v.optional(v.string()),
+      },
+      handler: async (ctx_, args): Promise<GenerateActionReturn> => {
+        const targetArgs = { threadId: args.threadId, userId: args.userId };
+        await runTurnJob(
+          ctx_,
+          this.component,
+          args,
+          retryFailures,
+          async () => {
+            const prepared = await prepareCall?.(
+              ctx_ as unknown as GenericActionCtx<DataModel>,
+              { ...targetArgs, promptMessageId: args.promptMessageId },
+            );
+            const llmArgs = {
+              ...streamTextArgs,
+              ...prepared,
+              promptMessageId: args.promptMessageId,
+              [TURN]: args.turn,
+            } as unknown as StreamingTextArgs<AgentTools, TOOLS>;
+            const ctx = withCustomCtx(
+              ctx_,
+              customCtx,
+              targetArgs,
+              llmArgs,
+            ) as GenericActionCtx<GenericDataModel> & Ctx;
+            const result = await this.streamText(ctx, targetArgs, llmArgs, {
+              saveStreamDeltas: true,
+            });
+            await result.consumeStream();
+          },
+        );
+        return null as unknown as GenerateActionReturn;
+      },
+    });
+  }
+
+  /**
    * Create an action that generates an object out of this agent so you can call
    * it from workflows or other actions without a wrapping function.
    * @param spec Configuration for the agent acting as an action, including
    * the normal parameters to {@link generateObject}, plus {@link ContextOptions}
    * and stopWhen.
+   * @deprecated Use {@link asTextAction} with `output`.
    */
   asObjectAction<T, DataModel extends GenericDataModel>(
     objectArgs: GenerateObjectArgs<FlexibleSchema<T>> & Partial<AgentPrompt>,
@@ -1846,13 +2223,11 @@ export class Agent<
             ? args.prompt.map(toModelMessage)
             : args.prompt,
         } as GenerateObjectArgs<FlexibleSchema<T>>;
-        const ctx = (
-          options?.customCtx
-            ? {
-                ...ctx_,
-                ...options.customCtx(ctx_, targetArgs, llmArgs as any),
-              }
-            : ctx_
+        const ctx = withCustomCtx(
+          ctx_,
+          options?.customCtx,
+          targetArgs,
+          llmArgs,
         ) as GenericActionCtx<GenericDataModel> & CustomCtx;
         const value = await this.generateObject(ctx, targetArgs, llmArgs, {
           ...this.options,

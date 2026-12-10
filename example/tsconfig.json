@@ -5,7 +5,8 @@
       "@/*": ["./ui/*"]
     },
     "lib": ["DOM", "DOM.Iterable", "ESNext"],
-    "skipLibCheck": false,
+    // Remove once https://github.com/convex/convex/pull/62393 ships.
+    "skipLibCheck": true,
     "allowSyntheticDefaultImports": true,
     "strict": true,
     "forceConsistentCasingInFileNames": true,

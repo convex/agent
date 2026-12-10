@@ -1,8 +1,15 @@
 /// <reference types="vite/client" />
 
-import { convexTest } from "convex-test";
-import { describe, expect, test, vi } from "vitest";
-import { api } from "./_generated/api.js";
+import { convexTest, defineTestApp } from "convex-test";
+import {
+  createFunctionHandle,
+  defineSchema,
+  defineTable,
+  type FunctionArgs,
+} from "convex/server";
+import { getConvexSize, v, type GenericId } from "convex/values";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { api, internal } from "./_generated/api.js";
 import type { Id } from "./_generated/dataModel.js";
 import { getMaxMessage } from "./messages.js";
 import {
@@ -13,6 +20,8 @@ import {
 } from "./streams.js";
 import schema from "./schema.js";
 import { initConvexTest, modules } from "./setup.test.js";
+import agentTest from "../test.js";
+import { vOnSaveMessagesArgs } from "../validators.js";
 
 describe("agent", () => {
   test("getMaxMessage works for threads", async () => {
@@ -617,21 +626,48 @@ describe("agent", () => {
     const { messages } = await t.mutation(api.messages.addMessages, {
       threadId: thread._id as Id<"threads">,
       messages: [
-        { message: { role: "assistant", content: "hello" }, status: "pending" },
+        { message: { role: "assistant", content: "hello" }, status: "failed" },
       ],
     });
     const messageId = messages[0]._id as Id<"messages">;
 
-    // Initial status should be pending
-    expect(messages[0].status).toBe("pending");
-
-    // Update to success
     const updatedMessage = await t.mutation(api.messages.updateMessage, {
       messageId,
       patch: { status: "success" },
     });
 
     expect(updatedMessage.status).toBe("success");
+  });
+
+  test("updateMessage leaves a pending row's status to its writer", async () => {
+    const t = convexTest(schema, modules);
+    const thread = await t.mutation(api.threads.createThread, {});
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId: thread._id as Id<"threads">,
+      messages: [
+        { message: { role: "user", content: "Go." } },
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+    });
+    const [prompt, reply] = messages.map((m) => m._id as Id<"messages">);
+    await expect(
+      t.mutation(api.messages.updateMessage, {
+        messageId: reply!,
+        patch: { status: "success" },
+      }),
+    ).rejects.toThrow("is pending");
+    const edited = await t.mutation(api.messages.updateMessage, {
+      messageId: reply!,
+      patch: { message: { role: "assistant", content: "Edited." } },
+    });
+    expect(edited).toMatchObject({ status: "pending", text: "Edited." });
+    await expect(
+      t.mutation(api.messages.updateMessage, {
+        messageId: prompt!,
+        // @ts-expect-error Nothing but a save or a turn's begin makes a row pending.
+        patch: { status: "pending" },
+      }),
+    ).rejects.toThrow();
   });
 
   test("updateMessage updates error field", async () => {
@@ -641,9 +677,7 @@ describe("agent", () => {
     });
     const { messages } = await t.mutation(api.messages.addMessages, {
       threadId: thread._id as Id<"threads">,
-      messages: [
-        { message: { role: "assistant", content: "hello" }, status: "pending" },
-      ],
+      messages: [{ message: { role: "assistant", content: "hello" } }],
     });
     const messageId = messages[0]._id as Id<"messages">;
 
@@ -904,6 +938,53 @@ describe("agent", () => {
     expect(result.lastStepOrder).toBe(1);
   });
 
+  test("deleteByOrder pages through an order whose rows are larger than one transaction reads", async () => {
+    const t = convexTest({ schema, modules, transactionLimits: true });
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const [prompt] = (
+      await t.mutation(api.messages.addMessages, {
+        threadId,
+        messages: [{ message: { role: "user", content: "Go." } }],
+      })
+    ).messages;
+    for (let i = 0; i < 20; i++) {
+      await t.mutation(api.messages.addMessages, {
+        threadId,
+        promptMessageId: prompt._id as Id<"messages">,
+        messages: [
+          {
+            message: {
+              role: "tool",
+              content: [
+                {
+                  type: "tool-result",
+                  toolCallId: `c${i}`,
+                  toolName: "big",
+                  output: { type: "text", value: "x".repeat(500_000) },
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }
+    let calls = 0;
+    for (let done = false; !done; calls++) {
+      ({ isDone: done } = await t.mutation(api.messages.deleteByOrder, {
+        threadId,
+        startOrder: 0,
+        endOrder: 1,
+      }));
+    }
+    expect(calls).toBeGreaterThan(1);
+    const left = await t.query(api.messages.listMessagesByThreadId, {
+      threadId,
+      order: "asc",
+    });
+    expect(left.page).toEqual([]);
+  });
+
   test("deleteByOrder handles empty result set", async () => {
     const t = convexTest(schema, modules);
     const thread = await t.mutation(api.threads.createThread, {
@@ -1144,8 +1225,98 @@ describe("agent", () => {
         .filter((m) => m.order === pending.order)
         .map((m) => m.text ?? "");
     };
-    return { streamIds, addText, finalize, recoveredTexts };
+    return { t, streamIds, addText, finalize, recoveredTexts };
   }
+
+  test.each([
+    ["an earlier client's stream, whose step saved one tool row", undefined],
+    ["this client's stream, whose step saved a row per result", "perResult"],
+  ] as const)(
+    "recovering %s saves no tool result twice",
+    async (_, toolResultRows) => {
+      const t = convexTest({ schema, modules });
+      const thread = await t.mutation(api.threads.createThread, {});
+      const threadId = thread._id as Id<"threads">;
+      const call = (toolCallId: string) => ({
+        type: "tool-call" as const,
+        toolCallId,
+        toolName: "t",
+        input: {},
+      });
+      const result = (toolCallId: string) => ({
+        type: "tool-result" as const,
+        toolCallId,
+        toolName: "t",
+        output: { type: "text" as const, value: toolCallId },
+      });
+      const tool = (...ids: string[]) => ({
+        message: { role: "tool" as const, content: ids.map(result) },
+      });
+      // The first step is saved, in the layout its client uses, and the
+      // second is still pending when its stream is recovered.
+      const { messages } = await t.mutation(api.messages.addMessages, {
+        threadId,
+        messages: [
+          { message: { role: "user", content: "Go." } },
+          { message: { role: "assistant", content: [call("a"), call("b")] } },
+          ...(toolResultRows ? [tool("a"), tool("b")] : [tool("a", "b")]),
+          { message: { role: "assistant", content: [] }, status: "pending" },
+        ],
+      });
+      const pending = messages.at(-1)!;
+      await t.run(async (ctx) => {
+        const streamId = await ctx.db.insert("streamingMessages", {
+          threadId,
+          order: pending.order,
+          stepOrder: messages[1].stepOrder,
+          format: "UIMessageChunk",
+          ...(toolResultRows ? { toolResultRows } : {}),
+          state: { kind: "aborted", reason: "interrupted" },
+        });
+        await ctx.db.insert("streamDeltas", {
+          streamId,
+          start: 0,
+          end: 1,
+          parts: [
+            { type: "start" },
+            { type: "start-step" },
+            ...["a", "b"].flatMap((toolCallId) => [
+              {
+                type: "tool-input-available",
+                toolCallId,
+                toolName: "t",
+                input: {},
+              },
+              { type: "tool-output-available", toolCallId, output: toolCallId },
+            ]),
+            { type: "finish-step" },
+            { type: "start-step" },
+            { type: "text-start", id: "text" },
+            { type: "text-delta", id: "text", delta: "Half an answer" },
+          ],
+        });
+      });
+      await t.mutation(api.messages.finalizeMessage, {
+        messageId: pending._id as Id<"messages">,
+        result: { status: "failed", error: "cut off" },
+      });
+      const { page } = await t.query(api.messages.listMessagesByThreadId, {
+        threadId,
+        order: "asc",
+      });
+      const results = page.flatMap((m) =>
+        Array.isArray(m.message?.content)
+          ? m.message.content.flatMap((p) =>
+              p.type === "tool-result" ? [p.toolCallId] : [],
+            )
+          : [],
+      );
+      expect({ results, text: page.at(-1)?.text }).toEqual({
+        results: ["a", "b"],
+        text: "Half an answer",
+      });
+    },
+  );
 
   const fill = (count: number, size: number) =>
     Array.from({ length: count }, () => "x".repeat(size));
@@ -1158,7 +1329,10 @@ describe("agent", () => {
     },
     {
       name: "several streams recovered in order",
-      streams: [fill(2, largeDelta), fill(2, largeDelta)],
+      streams: [
+        fill(2, Math.floor(largeDelta / 2)),
+        fill(2, Math.floor(largeDelta / 2)),
+      ],
     },
   ])("recovers every accepted delta: $name", async ({ streams }) => {
     const { streamIds, addText, finalize, recoveredTexts } =
@@ -1227,6 +1401,31 @@ describe("agent", () => {
       expect(await recoveredTexts()).toEqual([""]);
     },
   );
+
+  test("fails explicitly without a partial write when releasing the streams' files throws", async () => {
+    const { t, streamIds, addText, finalize, recoveredTexts } =
+      await pendingWithStreams();
+    await addText(streamIds[0]!, ["Recovered."]);
+    await t.run(async (ctx) => {
+      // A refcount the stream's own hold should keep above zero, so the
+      // release underflows.
+      const fileId = await ctx.db.insert("files", {
+        storageId: "storage",
+        hash: "hash",
+        refcount: 0,
+        lastTouchedAt: 0,
+      });
+      await ctx.db.patch("streamingMessages", streamIds[0]!, {
+        fileRefs: [{ url: "https://files.example/a", fileId }],
+      });
+    });
+    const finalized = await finalize({ status: "success" });
+    expect(finalized).toMatchObject({
+      status: "failed",
+      error: "Failed to recover persisted assistant stream output",
+    });
+    expect(await recoveredTexts()).toEqual([""]);
+  });
 
   test("finalizeMessage commits a failed pending message when stream recovery is malformed", async () => {
     const t = initConvexTest();
@@ -1470,6 +1669,529 @@ describe("agent", () => {
       refcount: 0,
     });
   });
+
+  test("a pending message's files are released when it is filled without files", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const { fileId } = await t.mutation(api.files.addFile, {
+      storageId: "pending-storage",
+      hash: "pending-hash",
+      filename: "photo.png",
+    });
+    const {
+      messages: [pending],
+    } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [
+        {
+          message: { role: "user", content: "uploading" },
+          fileIds: [fileId],
+          status: "pending",
+        },
+      ],
+    });
+    await expect(t.query(api.files.get, { fileId })).resolves.toMatchObject({
+      refcount: 1,
+    });
+
+    const {
+      messages: [filled],
+    } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      pendingMessageId: pending._id as Id<"messages">,
+      messages: [{ message: { role: "user", content: "never mind" } }],
+    });
+    expect(filled).toMatchObject({ _id: pending._id, status: "success" });
+    expect(filled.fileIds).toBeUndefined();
+    await expect(t.query(api.files.get, { fileId })).resolves.toMatchObject({
+      refcount: 0,
+    });
+  });
+});
+
+describe("recovering an ended reply's streamed text", () => {
+  afterEach(() => vi.useRealTimers());
+  const app = defineTestApp({
+    schema: defineSchema({
+      reports: defineTable({
+        by: v.optional(v.literal("app")),
+        messages: v.array(
+          v.object({
+            messageId: v.string(),
+            kind: v.string(),
+            status: v.string(),
+            text: v.number(),
+          }),
+        ),
+      }),
+      ballast: defineTable({ blob: v.string() }),
+    }),
+    components: { agent: agentTest },
+  });
+  const agent = app.components.agent;
+  // Records each onSaveMessages call with the text its messages hold then.
+  const recorder = (by?: "app") =>
+    app.internalMutation({
+      args: vOnSaveMessagesArgs,
+      handler: async (ctx, { messages }) => {
+        const docs = await ctx.runQuery(agent.messages.getMessagesByIds, {
+          messageIds: messages.map((m) => m.messageId),
+        });
+        await ctx.db.insert("reports", {
+          by,
+          messages: messages.map((m, i) => ({
+            messageId: m.messageId,
+            kind: m.kind,
+            status: m.status,
+            text: docs[i]?.text?.length ?? 0,
+          })),
+        });
+        return null;
+      },
+    });
+  const { internal: hooks, createTest } = app.defineModules({
+    hook: { record: recorder(), recordApp: recorder("app") },
+  });
+
+  async function pendingReplies(sizes: number[]) {
+    vi.useFakeTimers();
+    const t = createTest({ transactionLimits: true });
+    const thread = await t.mutation((ctx) =>
+      ctx.runMutation(agent.threads.createThread, {}),
+    );
+    const ids: string[] = [];
+    const streamIds: string[] = [];
+    for (const size of sizes) {
+      const { messages } = await t.mutation((ctx) =>
+        ctx.runMutation(agent.messages.addMessages, {
+          threadId: thread._id,
+          messages: [
+            { message: { role: "user", content: "Go." } },
+            { message: { role: "assistant", content: [] }, status: "pending" },
+          ],
+        }),
+      );
+      const reply = messages[1]!;
+      ids.push(reply._id);
+      const streamId = await t.mutation((ctx) =>
+        ctx.runMutation(agent.streams.create, {
+          threadId: thread._id,
+          order: reply.order,
+          stepOrder: reply.stepOrder,
+          format: "UIMessageChunk",
+        }),
+      );
+      streamIds.push(streamId);
+      // Steps of up to 500 KB, as one row holds at most 1 MiB.
+      for (let j = 0; j * 500_000 < size; j++) {
+        const step = Math.min(500_000, size - j * 500_000);
+        await t.mutation((ctx) =>
+          ctx.runMutation(agent.streams.addDelta, {
+            streamId,
+            start: j,
+            end: j + 1,
+            parts: [
+              { type: "start-step" },
+              { type: "text-start", id: `t${j}` },
+              { type: "text-delta", id: `t${j}`, delta: "x".repeat(step) },
+              { type: "text-end", id: `t${j}` },
+              { type: "finish-step" },
+            ],
+          }),
+        );
+      }
+    }
+    const replies = async () => {
+      const byOrder = new Map<
+        number,
+        [string | undefined, string | undefined, number][]
+      >();
+      let cursor: string | null = null;
+      for (;;) {
+        const { page, isDone, continueCursor } = await t.query((ctx) =>
+          ctx.runQuery(agent.messages.listMessagesByThreadId, {
+            threadId: thread._id,
+            order: "asc",
+            paginationOpts: { cursor, numItems: 100 },
+          }),
+        );
+        for (const m of page.filter((m) => m.message?.role === "assistant")) {
+          byOrder.set(m.order, [
+            ...(byOrder.get(m.order) ?? []),
+            [m.status, m.error, m.text?.length ?? 0],
+          ]);
+        }
+        if (isDone) return [...byOrder.values()];
+        cursor = continueCursor;
+      }
+    };
+    // Each onSaveMessages call that names the message, as [kind, status, text].
+    const reportsOf = async (messageId: string) =>
+      (await t.run((ctx) => ctx.db.query("reports").collect()))
+        .filter((r) => r.messages.some((m) => m.messageId === messageId))
+        .map((r) => r.messages.map((m) => [m.kind, m.status, m.text]));
+    // Ends every reply in one app mutation, which then reads `readAfter`.
+    const endTogether = (
+      result: { status: "success" } | { status: "failed"; error: string },
+      readAfter?: GenericId<"ballast">,
+    ) =>
+      t.mutation(async (ctx) => {
+        const onSaveMessages = await createFunctionHandle(hooks.hook.record);
+        for (const messageId of ids) {
+          await ctx.runMutation(agent.messages.finalizeMessage, {
+            messageId,
+            result,
+            onSaveMessages,
+          });
+        }
+        if (readAfter) await ctx.db.get("ballast", readAfter);
+      });
+    return {
+      t,
+      threadId: thread._id,
+      ids,
+      streamIds,
+      replies,
+      reportsOf,
+      endTogether,
+    };
+  }
+
+  const steps = (n: number) => Array(n).fill(["success", undefined, 500_000]);
+
+  const endAlone = (
+    t: Awaited<ReturnType<typeof pendingReplies>>["t"],
+    messageId: string,
+    result: { status: "success" } | { status: "failed"; error: string } = {
+      status: "success",
+    },
+  ) =>
+    t.action(async (ctx) =>
+      ctx.runMutation(agent.messages.finalizeMessage, {
+        messageId,
+        result,
+        onSaveMessages: await createFunctionHandle(hooks.hook.record),
+      }),
+    );
+
+  test("recovers a reply ended in a transaction of its own whose text fits one", async () => {
+    const { t, ids, replies, reportsOf } = await pendingReplies([3_000_000]);
+    await endAlone(t, ids[0]!);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await replies()).toEqual([steps(6)]);
+    expect(await reportsOf(ids[0]!)).toEqual([
+      [
+        ["update", "success", 500_000],
+        ...Array(5).fill(["insert", "success", 500_000]),
+      ],
+    ]);
+  });
+
+  // String content is stored as "" with its text in the row's text, so the
+  // write must survive however the reply's streamed text is recovered. A
+  // 7.5 MB reply doesn't fit half a transaction, so every ending fails it.
+  test.each([
+    { ending: { status: "success" as const }, write: "updateMessage" },
+    {
+      ending: { status: "failed" as const, error: "Ended." },
+      write: "updateMessage",
+    },
+    {
+      ending: { status: "failed" as const, error: "Ended." },
+      write: "addMessages",
+    },
+  ])(
+    "keeps the text an app writes with $write into a $ending.status reply whose streamed text is still unsaved",
+    async ({ ending, write }) => {
+      const { t, threadId, ids } = await pendingReplies([7_500_000]);
+      const messageId = ids[0]!;
+      await endAlone(t, messageId, ending);
+      const text = "Rewritten by the app. ".repeat(10);
+      const message = { role: "assistant" as const, content: text };
+      await t.mutation(async (ctx) => {
+        const onSaveMessages = await createFunctionHandle(hooks.hook.recordApp);
+        if (write === "updateMessage") {
+          await ctx.runMutation(agent.messages.updateMessage, {
+            messageId,
+            patch: { message },
+            onSaveMessages,
+          });
+        } else {
+          await ctx.runMutation(agent.messages.addMessages, {
+            threadId,
+            pendingMessageId: messageId,
+            messages: [{ message }],
+            onSaveMessages,
+          });
+        }
+      });
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      const [reply] = await t.query((ctx) =>
+        ctx.runQuery(agent.messages.getMessagesByIds, {
+          messageIds: [messageId],
+        }),
+      );
+      expect(reply).toMatchObject({ status: "failed", message, text });
+      const named = (
+        await t.run((ctx) => ctx.db.query("reports").collect())
+      ).filter((r) => r.messages.some((m) => m.messageId === messageId));
+      expect(named.filter((r) => r.by === "app")).toHaveLength(1);
+      expect(named.at(-1)).toMatchObject({
+        by: "app",
+        messages: [
+          {
+            messageId,
+            kind: "update",
+            status: "failed",
+            text: text.length,
+          },
+        ],
+      });
+    },
+  );
+
+  const RECOVERY_FAILURE =
+    "Failed to recover persisted assistant stream output";
+  const failedEmpty = (error = RECOVERY_FAILURE) => [["failed", error, 0]];
+
+  test("ends several large replies failed in one mutation, each with its own error (issue #552)", async () => {
+    const { t, ids, replies, reportsOf, endTogether } = await pendingReplies([
+      3_000_000, 3_000_000, 3_000_000,
+    ]);
+    await endTogether({ status: "failed", error: "Ended." });
+    expect(await replies()).toEqual([
+      Array(6).fill(["failed", "Ended.", 500_000]),
+      failedEmpty("Ended."),
+      failedEmpty("Ended."),
+    ]);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await Promise.all(ids.map(reportsOf))).toEqual([
+      [
+        [
+          ["update", "failed", 500_000],
+          ...Array(5).fill(["insert", "failed", 500_000]),
+        ],
+      ],
+      [[["update", "failed", 0]]],
+      [[["update", "failed", 0]]],
+    ]);
+  });
+
+  test("ends several large replies in one mutation, recovering those that fit", async () => {
+    const { t, ids, replies, reportsOf, endTogether } = await pendingReplies(
+      Array(6).fill(3_000_000),
+    );
+    await endTogether({ status: "success" });
+    expect(await replies()).toEqual([
+      steps(6),
+      ...Array(5).fill(failedEmpty()),
+    ]);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await Promise.all(ids.map(reportsOf))).toEqual([
+      [
+        [
+          ["update", "success", 500_000],
+          ...Array(5).fill(["insert", "success", 500_000]),
+        ],
+      ],
+      ...Array(5).fill([[["update", "failed", 0]]]),
+    ]);
+  });
+
+  test("leaves the app half of its transaction after a reply that would nearly fill it", async () => {
+    const { t, ids, replies, reportsOf, endTogether } = await pendingReplies([
+      8_000_000, 3_000_000, 3_000_000,
+    ]);
+    const ballast = await t.run((ctx) =>
+      ctx.db.insert("ballast", { blob: "x".repeat(1_000_000) }),
+    );
+    await endTogether({ status: "success" }, ballast);
+    expect(await replies()).toEqual(Array(3).fill(failedEmpty()));
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    for (const id of ids) {
+      expect(await reportsOf(id)).toEqual([[["update", "failed", 0]]]);
+    }
+  });
+
+  test.each([
+    {
+      name: "the first one's save throws",
+      first: [["failed", RECOVERY_FAILURE, 0]],
+      breakFirst: async ({
+        t,
+        streamIds,
+      }: Awaited<ReturnType<typeof pendingReplies>>) => {
+        const url = "https://files.example/deleted";
+        await t.mutation(async (ctx) => {
+          const { fileId } = await ctx.runMutation(agent.files.addFile, {
+            storageId: "storage",
+            hash: "hash",
+          });
+          await ctx.runMutation(agent.streams.addDelta, {
+            streamId: streamIds[0]!,
+            start: 2,
+            end: 3,
+            parts: [
+              { type: "start-step" },
+              { type: "file", url, mediaType: "text/plain" },
+              { type: "finish-step" },
+            ],
+            fileRefs: [{ url, fileId }],
+          });
+          await ctx.runMutation(agent.files.deleteFiles, {
+            fileIds: [fileId],
+            force: true,
+          });
+        });
+      },
+    },
+    {
+      name: "the first one's stream was deleted",
+      first: [["success", undefined, 0]],
+      breakFirst: async ({
+        t,
+        streamIds,
+      }: Awaited<ReturnType<typeof pendingReplies>>) => {
+        await t.mutation((ctx) =>
+          ctx.runMutation(agent.streams.deleteStreamSync, {
+            streamId: streamIds[0]!,
+          }),
+        );
+      },
+    },
+  ])(
+    "ends several large replies in one mutation when $name",
+    async ({ first, breakFirst }) => {
+      const replied = await pendingReplies([
+        1_000_000, 3_000_000, 3_000_000, 3_000_000,
+      ]);
+      const { t, ids, replies, reportsOf, endTogether } = replied;
+      await breakFirst(replied);
+      await endTogether({ status: "success" });
+      expect(await replies()).toEqual([
+        first,
+        steps(6),
+        failedEmpty(),
+        failedEmpty(),
+      ]);
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      for (const id of ids) expect(await reportsOf(id)).toHaveLength(1);
+    },
+  );
+
+  test("ending replies again reports nothing, and a later message follows every recovered step", async () => {
+    const { t, threadId, ids, replies, reportsOf, endTogether } =
+      await pendingReplies([3_000_000, 3_000_000, 3_000_000]);
+    await endTogether({ status: "failed", error: "Ended." });
+    const ended = await replies();
+    await endTogether({ status: "success" });
+    expect(await replies()).toEqual(ended);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    for (const id of ids) expect(await reportsOf(id)).toHaveLength(1);
+    await t.mutation((ctx) =>
+      ctx.runMutation(agent.messages.addMessages, {
+        threadId,
+        messages: [{ message: { role: "user", content: "Next." } }],
+      }),
+    );
+    const { page } = await t.query((ctx) =>
+      ctx.runQuery(agent.messages.listMessagesByThreadId, {
+        threadId,
+        order: "desc",
+        paginationOpts: { cursor: null, numItems: 1 },
+      }),
+    );
+    expect(page[0]?.message).toEqual({ role: "user", content: "Next." });
+  });
+
+  test.each([
+    {
+      name: "no streams",
+      streamed: false,
+      ended: [["success", undefined, 0]],
+      reported: [["update", "success", 0]],
+    },
+    {
+      name: "streams",
+      streamed: true,
+      ended: failedEmpty(),
+      reported: [["update", "failed", 0]],
+    },
+  ])(
+    "ends a reply with $name in a mutation that has read nearly all it can",
+    async ({ streamed, ended, reported }) => {
+      const { t, ids, streamIds, replies, reportsOf } = await pendingReplies([
+        500_000,
+      ]);
+      if (!streamed) {
+        await t.mutation((ctx) =>
+          ctx.runMutation(agent.streams.deleteStreamSync, {
+            streamId: streamIds[0]!,
+          }),
+        );
+      }
+      const ballast: GenericId<"ballast">[] = [];
+      for (let i = 0; i < 15; i++) {
+        ballast.push(
+          await t.run((ctx) =>
+            ctx.db.insert("ballast", { blob: "x".repeat(1_000_000) }),
+          ),
+        );
+      }
+      await t.mutation(async (ctx) => {
+        for (const id of ballast) await ctx.db.get("ballast", id);
+        await ctx.runMutation(agent.messages.finalizeMessage, {
+          messageId: ids[0]!,
+          result: { status: "success" },
+          onSaveMessages: await createFunctionHandle(hooks.hook.record),
+        });
+      });
+      expect(await replies()).toEqual([ended]);
+      await t.finishAllScheduledFunctions(vi.runAllTimers);
+      expect(await reportsOf(ids[0]!)).toEqual([reported]);
+    },
+  );
+
+  test("ends a generation's reply with no stream in a mutation that has read nearly all it can", async () => {
+    vi.useFakeTimers();
+    const t = createTest({ transactionLimits: true });
+    const thread = await t.mutation((ctx) =>
+      ctx.runMutation(agent.threads.createThread, {}),
+    );
+    const { messages } = await t.mutation((ctx) =>
+      ctx.runMutation(agent.messages.addMessages, {
+        threadId: thread._id,
+        generationId: "g",
+        messages: [
+          { message: { role: "user", content: "Go." } },
+          { message: { role: "assistant", content: [] }, status: "pending" },
+        ],
+      }),
+    );
+    const ballast: GenericId<"ballast">[] = [];
+    for (let i = 0; i < 15; i++) {
+      ballast.push(
+        await t.run((ctx) =>
+          ctx.db.insert("ballast", { blob: "x".repeat(1_000_000) }),
+        ),
+      );
+    }
+    await t.mutation(async (ctx) => {
+      for (const id of ballast) await ctx.db.get("ballast", id);
+      await ctx.runMutation(agent.messages.finalizeMessage, {
+        messageId: messages[1]!._id,
+        result: { status: "success" },
+      });
+    });
+    const [reply] = await t.query((ctx) =>
+      ctx.runQuery(agent.messages.getMessagesByIds, {
+        messageIds: [messages[1]!._id],
+      }),
+    );
+    expect(reply?.status).toBe("success");
+    vi.useRealTimers();
+  });
 });
 
 describe("late saves racing a failed pending message (issue #320)", () => {
@@ -1536,7 +2258,131 @@ describe("late saves racing a failed pending message (issue #320)", () => {
     const stream = await t.run((ctx) =>
       ctx.db.get("streamingMessages", streamId),
     );
-    expect(stream?.state.kind).toBe("aborted");
+    expect(stream?.state.kind).toBe("awaitingFill");
+  });
+});
+
+describe("filling a pending message with another message's stream (issue #543)", () => {
+  async function pendingWithStream(
+    t: ReturnType<typeof initConvexTest>,
+    threadId: Id<"threads">,
+    order = 0,
+  ) {
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      order,
+      messages: [
+        { message: { role: "assistant", content: "" }, status: "pending" },
+      ],
+    });
+    const streamId = await t.mutation(api.streams.create, {
+      threadId,
+      order: messages[0].order,
+      stepOrder: messages[0].stepOrder,
+      format: "UIMessageChunk",
+    });
+    return { messageId: messages[0]._id as Id<"messages">, streamId };
+  }
+
+  async function states(
+    t: ReturnType<typeof initConvexTest>,
+    ids: { messageId: Id<"messages">; streamId: Id<"streamingMessages"> }[],
+  ) {
+    return t.run(async (ctx) =>
+      Promise.all(
+        ids.map(async ({ messageId, streamId }) => [
+          (await ctx.db.get("messages", messageId))?.status,
+          (await ctx.db.get("streamingMessages", streamId))?.state.kind,
+        ]),
+      ),
+    );
+  }
+
+  test("refuses a stream from another order", async () => {
+    const t = initConvexTest();
+    const threadId = (await t.mutation(api.threads.createThread, {}))
+      ._id as Id<"threads">;
+    const first = await pendingWithStream(t, threadId, 0);
+    const second = await pendingWithStream(t, threadId, 1);
+
+    await expect(
+      t.mutation(api.messages.addMessages, {
+        threadId,
+        pendingMessageId: second.messageId,
+        finishStreamId: first.streamId,
+        messages: [{ message: { role: "assistant", content: "Second." } }],
+      }),
+    ).rejects.toThrow(
+      `Stream ${first.streamId} does not belong to message ${second.messageId}`,
+    );
+    expect(await states(t, [first, second])).toEqual([
+      ["pending", "streaming"],
+      ["pending", "streaming"],
+    ]);
+  });
+
+  test("treats a stream from another thread like a missing one", async () => {
+    const t = initConvexTest();
+    const threadId = (await t.mutation(api.threads.createThread, {}))
+      ._id as Id<"threads">;
+    const otherThreadId = (await t.mutation(api.threads.createThread, {}))
+      ._id as Id<"threads">;
+    const own = await pendingWithStream(t, threadId);
+    const other = await pendingWithStream(t, otherThreadId);
+
+    await expect(
+      t.mutation(api.messages.addMessages, {
+        threadId,
+        pendingMessageId: own.messageId,
+        finishStreamId: other.streamId,
+        messages: [{ message: { role: "assistant", content: "Mine." } }],
+      }),
+    ).rejects.toThrow(`Stream not found: ${other.streamId}`);
+    expect(await states(t, [own, other])).toEqual([
+      ["pending", "streaming"],
+      ["pending", "streaming"],
+    ]);
+  });
+
+  test("treats a pending message from another thread like a missing one", async () => {
+    const t = initConvexTest();
+    const threadId = (await t.mutation(api.threads.createThread, {}))
+      ._id as Id<"threads">;
+    const otherThreadId = (await t.mutation(api.threads.createThread, {}))
+      ._id as Id<"threads">;
+    const other = await pendingWithStream(t, otherThreadId);
+
+    await expect(
+      t.mutation(api.messages.addMessages, {
+        threadId,
+        pendingMessageId: other.messageId,
+        messages: [{ message: { role: "assistant", content: "Mine." } }],
+      }),
+    ).rejects.toThrow(`Pending msg ${other.messageId} not found`);
+    expect(await states(t, [other])).toEqual([["pending", "streaming"]]);
+  });
+
+  test("treats a pending message from another thread like a missing one, at its caller's own prompt", async () => {
+    const t = initConvexTest();
+    const threadId = (await t.mutation(api.threads.createThread, {}))
+      ._id as Id<"threads">;
+    const otherThreadId = (await t.mutation(api.threads.createThread, {}))
+      ._id as Id<"threads">;
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "Go." } }],
+    });
+    const other = await pendingWithStream(t, otherThreadId);
+
+    await expect(
+      t.mutation(api.messages.addMessages, {
+        threadId,
+        promptMessageId: messages[0]._id as Id<"messages">,
+        pendingMessageId: other.messageId,
+        messages: [{ message: { role: "assistant", content: "Mine." } }],
+      }),
+    ).rejects.toThrow(`Pending msg ${other.messageId} not found`);
+    expect(await states(t, [other])).toEqual([["pending", "streaming"]]);
   });
 });
 
@@ -1805,6 +2651,53 @@ describe("deleting a message aborts generation writing to it (issue #300)", () =
     expect(streaming).toHaveLength(0);
     expect(aborted).toHaveLength(1);
   });
+
+  test.each(["deleteByIds", "deleteByOrder"] as const)(
+    "a pending message at the deleted order fails, other turns' stay pending: %s",
+    async (via) => {
+      const t = initConvexTest();
+      const thread = await t.mutation(api.threads.createThread, {
+        userId: "u",
+      });
+      const threadId = thread._id as Id<"threads">;
+      const turn = async (text: string) => {
+        const { messages } = await t.mutation(api.messages.addMessages, {
+          threadId,
+          messages: [
+            { message: { role: "user", content: text } },
+            { message: { role: "assistant", content: [] }, status: "pending" },
+          ],
+        });
+        return messages;
+      };
+      const [prompt, reply] = await turn("deleted");
+      const [, other] = await turn("in flight");
+
+      if (via === "deleteByIds") {
+        await t.mutation(api.messages.deleteByIds, {
+          messageIds: [prompt!._id as Id<"messages">],
+        });
+      } else {
+        await t.mutation(api.messages.deleteByOrder, {
+          threadId,
+          startOrder: prompt!.order,
+          endOrder: reply!.order,
+          endStepOrder: reply!.stepOrder,
+        });
+      }
+
+      const read = (id: string) =>
+        t.run(async (ctx) => {
+          const message = await ctx.db.get("messages", id as Id<"messages">);
+          return { status: message?.status, error: message?.error };
+        });
+      expect(await read(reply!._id)).toEqual({
+        status: "failed",
+        error: "Message deleted",
+      });
+      expect(await read(other!._id)).toMatchObject({ status: "pending" });
+    },
+  );
 });
 
 describe("abandoning a save whose prompt was deleted (issue #300)", () => {
@@ -1840,6 +2733,87 @@ describe("abandoning a save whose prompt was deleted (issue #300)", () => {
     expect(all.page).toHaveLength(0);
   });
 
+  test("abandons when the whole thread was deleted", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, { userId: "u" });
+    const threadId = thread._id as Id<"threads">;
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "hello" } }],
+    });
+    await t.action(api.threads.deleteAllForThreadIdSync, { threadId });
+
+    const saved = await t.mutation(api.messages.addMessages, {
+      threadId,
+      userId: "u",
+      promptMessageId: messages[0]._id as Id<"messages">,
+      abandonIfPromptMissing: true,
+      messages: [{ message: { role: "assistant", content: "answer" } }],
+    });
+    expect(saved.messages).toEqual([]);
+  });
+
+  test("a keyed save abandoned with its thread keeps no key", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, { userId: "u" });
+    const threadId = thread._id as Id<"threads">;
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "hello" } }],
+    });
+    await t.action(api.threads.deleteAllForThreadIdSync, { threadId });
+
+    const saved = await t.mutation(api.messages.addMessages, {
+      threadId,
+      userId: "u",
+      promptMessageId: messages[0]._id as Id<"messages">,
+      abandonIfPromptMissing: true,
+      idempotencyKey: "evt1",
+      messages: [{ message: { role: "assistant", content: "answer" } }],
+    });
+    expect(saved.messages).toEqual([]);
+    expect(await t.run((ctx) => ctx.db.query("savedKeys").collect())).toEqual(
+      [],
+    );
+  });
+
+  test("a keyed save with no userId repeats a key 0.7.12-beta.0 kept under the thread's owner", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {
+      userId: "alice",
+    });
+    const threadId = thread._id as Id<"threads">;
+    const save = () =>
+      t.mutation(api.messages.addMessages, {
+        threadId,
+        idempotencyKey: "evt1",
+        messages: [{ message: { role: "user", content: "hello" } }],
+      });
+    const first = await save();
+    // As beta.0 kept it: under the owner the save's messages got.
+    await t.run(async (ctx) => {
+      const { _id, threadId, key, messageIds } = (await ctx.db
+        .query("savedKeys")
+        .first())!;
+      await ctx.db.replace("savedKeys", _id, {
+        threadId,
+        userId: "alice",
+        key,
+        messageIds,
+      });
+    });
+    const again = await save();
+    const { page } = await t.query(api.messages.listMessagesByThreadId, {
+      threadId,
+      order: "asc",
+    });
+    expect({
+      repeated: again.repeated,
+      same: again.messages[0]._id === first.messages[0]._id,
+      rows: page.length,
+    }).toEqual({ repeated: true, same: true, rows: 1 });
+  });
+
   test("still throws for a caller that did not opt in", async () => {
     const t = initConvexTest();
     const thread = await t.mutation(api.threads.createThread, { userId: "u" });
@@ -1861,6 +2835,30 @@ describe("abandoning a save whose prompt was deleted (issue #300)", () => {
         messages: [{ message: { role: "assistant", content: "answer" } }],
       }),
     ).rejects.toThrow("not found");
+  });
+
+  test("treats a prompt from another thread like a deleted one", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, { userId: "u" });
+    const threadId = thread._id as Id<"threads">;
+    const other = await t.mutation(api.threads.createThread, { userId: "u" });
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId: other._id as Id<"threads">,
+      messages: [{ message: { role: "user", content: "hello" } }],
+    });
+    const promptMessageId = messages[0]._id as Id<"messages">;
+    const save = (abandonIfPromptMissing?: boolean) =>
+      t.mutation(api.messages.addMessages, {
+        threadId,
+        promptMessageId,
+        abandonIfPromptMissing,
+        messages: [{ message: { role: "assistant", content: "answer" } }],
+      });
+
+    await expect(save()).rejects.toThrow(
+      `Parent message ${promptMessageId} not found`,
+    );
+    expect((await save(true)).messages).toEqual([]);
   });
 });
 
@@ -1924,6 +2922,37 @@ describe("cloneThread", () => {
     expect(await targetRows()).toHaveLength(copied);
   });
 
+  test("cloning again, or at an offset, copies each source row to its own place once", async () => {
+    const { t, sourceThreadId, targetThreadId, targetRows } = await seed();
+    const place = async () =>
+      (await targetRows())
+        .map((m) => `${m.order}.${m.stepOrder} ${m.text}`)
+        .sort();
+    const clone = (options: { limit?: number; insertAtOrder?: number }) =>
+      t.action(api.messages.cloneThread, {
+        sourceThreadId,
+        targetThreadId,
+        batchSize: 3,
+        ...options,
+      });
+    expect(await clone({ limit: 1 })).toBe(1);
+    expect(await clone({})).toBe(4);
+    expect(await clone({})).toBe(0);
+    const copy = [
+      "0.0 one",
+      "0.1 one answer",
+      "1.0 two",
+      "1.1 two answer",
+      "2.0 three",
+    ];
+    expect(await place()).toEqual(copy);
+    expect(await clone({ insertAtOrder: 3 })).toBe(5);
+    expect(await place()).toEqual([
+      ...copy,
+      ...copy.map((row) => `${Number(row[0]) + 3}${row.slice(1)}`),
+    ]);
+  });
+
   test("a cloned message never references a row outside its thread", async () => {
     const { t, sourceThreadId, targetThreadId, targetRows } = await seed();
     await t.action(api.messages.cloneThread, {
@@ -1981,5 +3010,828 @@ describe("cloneThread", () => {
       upToAndIncludingMessageId: messages.at(-1)!._id as Id<"messages">,
     });
     expect((await targetRows()).filter((m) => m.tool)).toEqual([]);
+  });
+});
+
+describe("restarting a generation", () => {
+  test("fails its prompt's pending steps however many other turns are pending", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, { userId: "u" });
+    const threadId = thread._id as Id<"threads">;
+    const pendingTurn = (text: string) =>
+      t.mutation(api.messages.addMessages, {
+        threadId,
+        messages: [
+          { message: { role: "user", content: text } },
+          { message: { role: "assistant", content: [] }, status: "pending" },
+        ],
+      });
+    const { messages: first } = await pendingTurn("restarted");
+    for (let i = 0; i < 100; i++) await pendingTurn(`in flight ${i}`);
+
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      promptMessageId: first[0]!._id as Id<"messages">,
+      failPendingSteps: true,
+      messages: [
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+    });
+
+    const stale = await t.run((ctx) =>
+      ctx.db.get("messages", first[1]!._id as Id<"messages">),
+    );
+    expect(stale).toMatchObject({ status: "failed", error: "Restarting" });
+  });
+
+  test("with a missing prompt leaves other turns' pending steps alone", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, { userId: "u" });
+    const threadId = thread._id as Id<"threads">;
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [
+        { message: { role: "user", content: "gone" } },
+        { message: { role: "user", content: "in flight" } },
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+    });
+    const goneId = messages[0]!._id as Id<"messages">;
+    await t.mutation(api.messages.deleteByIds, { messageIds: [goneId] });
+
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      promptMessageId: goneId,
+      abandonIfPromptMissing: true,
+      failPendingSteps: true,
+      messages: [
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+    });
+
+    const inFlight = await t.run((ctx) =>
+      ctx.db.get("messages", messages[2]!._id as Id<"messages">),
+    );
+    expect(inFlight?.status).toBe("pending");
+  });
+});
+
+describe("a new turn's order (issue #557)", () => {
+  type T = ReturnType<typeof initConvexTest>;
+
+  async function newThread(t: T) {
+    const thread = await t.mutation(api.threads.createThread, { userId: "u" });
+    return thread._id as Id<"threads">;
+  }
+
+  async function send(t: T, threadId: Id<"threads">, text: string) {
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [
+        { message: { role: "user", content: text } },
+        { message: { role: "assistant", content: `re ${text}` } },
+      ],
+    });
+    return messages[0]!.order;
+  }
+
+  // Convex retries a mutation when another one commits a write into a range
+  // it read. convex-test runs one transaction at a time, so this records the
+  // lowest order each read of the messages table can see.
+  async function messageReads(run: () => Promise<unknown>) {
+    type Bound = { fieldPath: string; type: string; value: any };
+    type Syscalls = Record<"syscall" | "asyncSyscall" | "jsSyscall", any>;
+    const global = globalThis as unknown as { Convex: Syscalls };
+    const inner = global.Convex;
+    const reads: { read: string; from: number }[] = [];
+    const rangeRead = (range: Bound[]) => {
+      const bound = range.find((r) => r.fieldPath === "order");
+      return {
+        read: range
+          .filter((r) => r.fieldPath !== "threadId")
+          .map((r) => `${r.fieldPath} ${r.type} ${r.value}`)
+          .join(", "),
+        from: !bound
+          ? -Infinity
+          : bound.type === "Gt"
+            ? bound.value + 1
+            : bound.value,
+      };
+    };
+    global.Convex = {
+      get syscall() {
+        return (op: string, json: string) => {
+          const source =
+            op === "1.0/queryStream" && JSON.parse(json).query.source;
+          if (source?.indexName?.startsWith("messages.")) {
+            reads.push(rangeRead(source.range));
+          }
+          return inner.syscall(op, json);
+        };
+      },
+      get asyncSyscall() {
+        return async (op: string, json: string) => {
+          const out = await inner.asyncSyscall(op, json);
+          if (op === "1.0/get" && JSON.parse(json).table === "messages") {
+            const doc = JSON.parse(out);
+            reads.push({ read: `get ${doc?._id}`, from: doc?.order });
+          }
+          return out;
+        };
+      },
+      get jsSyscall() {
+        return inner.jsSyscall;
+      },
+    };
+    try {
+      await run();
+    } finally {
+      global.Convex = inner;
+    }
+    return reads;
+  }
+
+  test.each([
+    { name: "a prompt", order: undefined },
+    { name: 'order "next"', order: "next" as const },
+  ])(
+    "saving $name reads nothing in the orders other turns are saving to",
+    async ({ order }) => {
+      const t = initConvexTest();
+      const threadId = await newThread(t);
+      await send(t, threadId, "done");
+      const { messages: underWay } = await t.mutation(
+        api.messages.addMessages,
+        {
+          threadId,
+          messages: [
+            { message: { role: "user", content: "under way" } },
+            { message: { role: "assistant", content: [] }, status: "pending" },
+          ],
+        },
+      );
+      const reads = await messageReads(() =>
+        t.mutation(api.messages.addMessages, {
+          threadId,
+          order,
+          messages: [{ message: { role: "user", content: "new" } }],
+        }),
+      );
+      expect(reads.filter((r) => r.from <= underWay[0]!.order)).toEqual([]);
+    },
+  );
+
+  test("prompts saved around other turns' saves never share an order", async () => {
+    const t = initConvexTest();
+    const threadId = await newThread(t);
+    const add = (
+      args: Omit<FunctionArgs<typeof api.messages.addMessages>, "threadId">,
+    ) => t.mutation(api.messages.addMessages, { threadId, ...args });
+    const user = (text: string) => ({
+      message: { role: "user" as const, content: text },
+    });
+    const answer = {
+      message: { role: "assistant" as const, content: "answer" },
+    };
+    const { messages: first } = await add({
+      messages: [
+        user("first"),
+        { message: { role: "assistant", content: [] }, status: "pending" },
+      ],
+    });
+    await add({ messages: [user("second")] });
+    await add({
+      promptMessageId: first[0]!._id as Id<"messages">,
+      messages: [answer, user("after a step")],
+    });
+    await add({
+      pendingMessageId: first[1]!._id as Id<"messages">,
+      messages: [answer, user("after a fill")],
+    });
+    await add({ order: "next", messages: [user("next")] });
+    await add({
+      order: 1,
+      messages: [answer, user("after an explicit order")],
+    });
+
+    const { page } = await t.query(api.messages.listMessagesByThreadId, {
+      threadId,
+      order: "asc",
+    });
+    const prompts = page.filter((m) => m.message?.role === "user");
+    expect(prompts.map((m) => m.text)).toEqual([
+      "first",
+      "second",
+      "after a step",
+      "after a fill",
+      "next",
+      "after an explicit order",
+    ]);
+    expect(new Set(prompts.map((m) => m.order)).size).toBe(prompts.length);
+    const positions = page.map((m) => `${m.order}.${m.stepOrder}`);
+    expect(new Set(positions).size).toBe(positions.length);
+  });
+
+  test("goes above a turn saved at an explicit order", async () => {
+    const t = initConvexTest();
+    const threadId = await newThread(t);
+    await send(t, threadId, "a");
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      order: 3,
+      messages: [{ message: { role: "user", content: "explicit" } }],
+    });
+    expect(await send(t, threadId, "b")).toBe(4);
+  });
+
+  test("goes above messages copied into the thread", async () => {
+    const t = initConvexTest();
+    const source = await newThread(t);
+    for (const text of ["s0", "s1", "s2"]) await send(t, source, text);
+    const target = await newThread(t);
+    await send(t, target, "a");
+    await t.mutation(internal.messages.cloneMessageBatch, {
+      sourceThreadId: source,
+      targetThreadId: target,
+      insertAtOrder: 1,
+      paginationOpts: { cursor: null, numItems: 100 },
+    });
+    expect(await send(t, target, "b")).toBe(4);
+  });
+
+  test.each(
+    (["pending", "success", "failed"] as const).flatMap((status) =>
+      [true, false].map((tool) => ({ status, tool })),
+    ),
+  )(
+    "goes above a $status tool=$tool message written without a new order",
+    async ({ status, tool }) => {
+      const t = initConvexTest();
+      const threadId = await newThread(t);
+      await send(t, threadId, "a");
+      await t.run(async (ctx) => {
+        await ctx.db.insert("messages", {
+          threadId,
+          userId: "u",
+          order: 4,
+          stepOrder: 0,
+          status,
+          tool,
+          message: tool
+            ? {
+                role: "tool",
+                content: [
+                  {
+                    type: "tool-result",
+                    toolCallId: "x",
+                    toolName: "x",
+                    output: { type: "text", value: "x" },
+                  },
+                ],
+              }
+            : { role: "assistant", content: "x" },
+        });
+      });
+      expect(await send(t, threadId, "b")).toBe(5);
+    },
+  );
+
+  test("a deleted newest turn's order isn't reused", async () => {
+    const t = initConvexTest();
+    const threadId = await newThread(t);
+    await send(t, threadId, "a");
+    const deleted = await send(t, threadId, "b");
+    await t.mutation(api.messages.deleteByOrder, {
+      threadId,
+      startOrder: deleted,
+      endOrder: deleted + 1,
+    });
+    expect(await send(t, threadId, "c")).toBe(deleted + 1);
+  });
+});
+
+describe("listing a thread's messages", () => {
+  test("splits a page that reads too much, bound by endCursor or not", async () => {
+    const t = convexTest({ schema, modules, transactionLimits: true });
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const big = "x".repeat(400_000);
+    let added = 0;
+    const add = async (count: number) => {
+      for (let batch = 0; batch < count / 5; batch++) {
+        await t.mutation(api.messages.addMessages, {
+          threadId,
+          messages: Array.from({ length: 5 }, () => ({
+            message: { role: "user" as const, content: `${added++} ${big}` },
+          })),
+        });
+      }
+    };
+    // convex-test checks the read limit but not the 16 MiB return limit.
+    const list = async (cursor: string | null, endCursor?: string) => {
+      const page = await t.query(api.messages.listMessagesByThreadId, {
+        threadId,
+        order: "desc",
+        paginationOpts: { numItems: 100, cursor, endCursor },
+      });
+      expect(getConvexSize(page)).toBeLessThanOrEqual(16 * 1024 * 1024);
+      return page;
+    };
+    // What usePaginatedQuery does: split a page at splitCursor while it reads
+    // too much, and load the next page from the last one's continueCursor.
+    const read = async (
+      cursor: string | null,
+      endCursor?: string,
+    ): Promise<number[]> => {
+      const page = await list(cursor, endCursor);
+      const listed =
+        page.pageStatus === "SplitRequired"
+          ? [
+              ...(await read(cursor, page.splitCursor!)),
+              ...(await read(page.splitCursor!, page.continueCursor)),
+            ]
+          : page.page.map((m) => Number(m.text!.split(" ", 1)[0]));
+      return endCursor !== undefined || page.isDone
+        ? listed
+        : [...listed, ...(await read(page.continueCursor))];
+    };
+    const newestFirst = () =>
+      Array.from({ length: added }, (_, i) => added - 1 - i);
+
+    await add(50);
+    expect(await read(null)).toEqual(newestFirst());
+
+    const first = await list(null);
+    expect(first).toMatchObject({
+      pageStatus: "SplitRequired",
+      splitCursor: expect.any(String),
+    });
+    await add(40);
+    expect(await list(null, first.continueCursor)).toMatchObject({
+      pageStatus: "SplitRequired",
+      splitCursor: expect.any(String),
+      continueCursor: first.continueCursor,
+    });
+    expect([
+      ...(await read(null, first.continueCursor)),
+      ...(await read(first.continueCursor)),
+    ]).toEqual(newestFirst());
+  });
+
+  test("a bound page that comes back empty is not the end of the thread", async () => {
+    const t = convexTest({ schema, modules });
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const text = (status: "success" | "failed" | "pending") => ({
+      message: { role: "assistant" as const, content: "x".repeat(880_000) },
+      status,
+    });
+    const toolResult = (status: "success" | "failed" | "pending") => ({
+      message: {
+        role: "tool" as const,
+        content: [
+          {
+            type: "tool-result" as const,
+            toolCallId: "call",
+            toolName: "tool",
+            output: { type: "text" as const, value: "x".repeat(880_000) },
+          },
+        ],
+      },
+      status,
+    });
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [
+        { message: { role: "user", content: "older" } },
+        text("failed"),
+        text("pending"),
+        toolResult("success"),
+        toolResult("failed"),
+        toolResult("pending"),
+      ],
+    });
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "newest" } }],
+    });
+    const list = (cursor: string | null, endCursor?: string) =>
+      t.query(api.messages.listMessagesByThreadId, {
+        threadId,
+        order: "desc",
+        paginationOpts: { numItems: 100, cursor, endCursor },
+      });
+
+    // Each status and tool lane is read ahead, so the first message reads
+    // past the cap and the split's second half is empty.
+    const first = await list(null);
+    expect(first).toMatchObject({
+      page: [{ text: "newest" }],
+      pageStatus: "SplitRequired",
+      splitCursor: first.continueCursor,
+    });
+    expect(await list(first.splitCursor!, first.continueCursor)).toMatchObject({
+      page: [],
+      isDone: false,
+      continueCursor: first.continueCursor,
+    });
+  });
+});
+
+describe("context reads treat another thread's message like a missing one", () => {
+  const vector = Array.from({ length: 128 }, (_, i) => (i === 0 ? 1 : 0));
+  async function setup() {
+    const t = initConvexTest();
+    const userId = "u";
+    const newThread = async () =>
+      (await t.mutation(api.threads.createThread, { userId }))
+        ._id as Id<"threads">;
+    const add = async (threadId: Id<"threads">, content: string) =>
+      (
+        await t.mutation(api.messages.addMessages, {
+          threadId,
+          userId,
+          messages: [{ message: { role: "user", content } }],
+          embeddings: { model: "m", dimension: 128, vectors: [vector] },
+        })
+      ).messages[0]._id as Id<"messages">;
+    const threadId = await newThread();
+    const otherThreadId = await newThread();
+    const own = await add(threadId, "apples one");
+    const ownLater = await add(threadId, "apples two");
+    const foreign = await add(otherThreadId, "apples secret");
+    await add(otherThreadId, "apples later");
+    const missing = await add(threadId, "gone");
+    await t.mutation(api.messages.deleteByIds, { messageIds: [missing] });
+    const strangerThread = await t.mutation(api.threads.createThread, {
+      userId: "stranger",
+    });
+    const { messages } = await t.mutation(api.messages.addMessages, {
+      threadId: strangerThread._id as Id<"threads">,
+      messages: [{ message: { role: "user", content: "apples stranger" } }],
+      embeddings: { model: "m", dimension: 128, vectors: [vector] },
+    });
+    const stranger = messages[0]._id as Id<"messages">;
+    return {
+      t,
+      userId,
+      threadId,
+      newThread,
+      own,
+      ownLater,
+      foreign,
+      stranger,
+      missing,
+    };
+  }
+  const outcome = <T>(result: Promise<T>) =>
+    result.catch((e: Error) => `throws: ${e.message}`);
+
+  test("listMessagesByThreadId and cloneThread", async () => {
+    const { t, threadId, newThread, own, foreign, missing } = await setup();
+    const list = (upToAndIncludingMessageId: Id<"messages">) =>
+      outcome(
+        t.query(api.messages.listMessagesByThreadId, {
+          threadId,
+          order: "asc",
+          upToAndIncludingMessageId,
+        }),
+      );
+    const clone = async (upToAndIncludingMessageId: Id<"messages">) =>
+      outcome(
+        t.action(api.messages.cloneThread, {
+          sourceThreadId: threadId,
+          targetThreadId: await newThread(),
+          upToAndIncludingMessageId,
+        }),
+      );
+
+    expect(await list(own)).toMatchObject({ page: [{ text: "apples one" }] });
+    expect(await list(foreign)).toEqual(await list(missing));
+    expect(await clone(own)).toBe(1);
+    expect(await clone(foreign)).toEqual(await clone(missing));
+  });
+
+  test("textSearch", async () => {
+    const { t, threadId, ownLater, foreign, missing } = await setup();
+    const search = (targetMessageId: Id<"messages">, text?: string) =>
+      outcome(
+        t.query(api.messages.textSearch, {
+          threadId,
+          targetMessageId,
+          text,
+          limit: 10,
+        }),
+      );
+
+    expect(await search(ownLater)).toMatchObject([{ text: "apples one" }]);
+    expect(await search(foreign)).toEqual(await search(missing));
+    expect(await search(ownLater, "apples")).toMatchObject([
+      { text: "apples one" },
+    ]);
+    expect(await search(foreign, "apples")).toEqual(
+      await search(missing, "apples"),
+    );
+  });
+
+  test("searchMessages", async () => {
+    const { t, userId, threadId, ownLater, foreign, stranger, missing } =
+      await setup();
+    const byTarget = (targetMessageId: Id<"messages">) =>
+      outcome(
+        t.action(api.messages.searchMessages, {
+          threadId,
+          targetMessageId,
+          vectorSearch: true,
+          limit: 10,
+        }),
+      );
+    const acrossThreads = (targetMessageId: Id<"messages">) =>
+      outcome(
+        t.action(api.messages.searchMessages, {
+          threadId,
+          searchAllMessagesForUserId: userId,
+          targetMessageId,
+          embedding: vector,
+          embeddingModel: "m",
+          vectorSearch: true,
+          limit: 10,
+          messageRange: { before: 0, after: 0 },
+        }),
+      );
+
+    expect(await byTarget(ownLater)).toMatchObject([
+      { text: "apples one" },
+      { text: "apples two" },
+    ]);
+    expect(await byTarget(foreign)).toEqual(await byTarget(missing));
+    expect(await acrossThreads(ownLater)).toMatchObject([
+      { text: "apples one" },
+      { text: "apples secret" },
+      { text: "apples later" },
+    ]);
+    expect(await acrossThreads(stranger)).toEqual(await acrossThreads(missing));
+  });
+
+  test("textSearch and searchMessages across a user's threads", async () => {
+    const { t, userId, ownLater, stranger, missing } = await setup();
+    const textSearch = (targetMessageId: Id<"messages">) =>
+      outcome(
+        t.query(api.messages.textSearch, {
+          searchAllMessagesForUserId: userId,
+          targetMessageId,
+          limit: 10,
+        }),
+      );
+    const vectorSearch = (targetMessageId: Id<"messages">) =>
+      outcome(
+        t.action(api.messages.searchMessages, {
+          searchAllMessagesForUserId: userId,
+          targetMessageId,
+          vectorSearch: true,
+          limit: 10,
+        }),
+      );
+
+    expect(await textSearch(stranger)).toEqual(await textSearch(missing));
+    expect(await vectorSearch(ownLater)).toMatchObject([
+      { text: "apples one" },
+      { text: "apples secret" },
+      { text: "apples later" },
+    ]);
+    expect(await vectorSearch(stranger)).toEqual(await vectorSearch(missing));
+  });
+
+  test("searchMessages across a user's threads, bounded by another user's message", async () => {
+    const { t, userId, missing } = await setup();
+    const sharedThreadId = (
+      await t.mutation(api.threads.createThread, { userId: "stranger" })
+    )._id as Id<"threads">;
+    const add = async (userId: string, content: string) =>
+      (
+        await t.mutation(api.messages.addMessages, {
+          threadId: sharedThreadId,
+          userId,
+          messages: [{ message: { role: "user", content } }],
+          embeddings: { model: "m", dimension: 128, vectors: [vector] },
+        })
+      ).messages[0]._id as Id<"messages">;
+    const stranger = await add("stranger", "apples stranger");
+    const own = await add(userId, "apples after the stranger");
+    const search = (targetMessageId: Id<"messages">) =>
+      outcome(
+        t.action(api.messages.searchMessages, {
+          searchAllMessagesForUserId: userId,
+          targetMessageId,
+          embedding: vector,
+          embeddingModel: "m",
+          vectorSearch: true,
+          limit: 10,
+          messageRange: { before: 0, after: 0 },
+        }),
+      );
+
+    expect(await search(own)).toMatchObject([
+      { text: "apples one" },
+      { text: "apples secret" },
+      { text: "apples two" },
+      { text: "apples later" },
+    ]);
+    expect(await search(stranger)).toEqual(await search(missing));
+  });
+
+  test("getMessageSearchFields and getMessagesByIds", async () => {
+    const { t, threadId, own, foreign, missing } = await setup();
+    const fields = (messageId: Id<"messages">) =>
+      outcome(
+        t.query(api.messages.getMessageSearchFields, { messageId, threadId }),
+      );
+    const byIds = (messageId: Id<"messages">) =>
+      outcome(
+        t.query(api.messages.getMessagesByIds, {
+          messageIds: [messageId],
+          threadId,
+        }),
+      );
+
+    expect(await fields(own)).toMatchObject({ text: "apples one" });
+    expect(await fields(foreign)).toEqual(await fields(missing));
+    expect(await byIds(own)).toMatchObject([{ _id: own }]);
+    expect(await byIds(foreign)).toEqual(await byIds(missing));
+  });
+
+  test("getMessageSearchFields scoped to an empty userId", async () => {
+    const { t, stranger, missing } = await setup();
+    const fields = (messageId: Id<"messages">) =>
+      outcome(
+        t.query(api.messages.getMessageSearchFields, {
+          messageId,
+          searchAllMessagesForUserId: "",
+        }),
+      );
+
+    expect(await fields(stranger)).toEqual(await fields(missing));
+  });
+});
+
+describe("a plain generation's pending messages", () => {
+  const pending = {
+    message: { role: "assistant" as const, content: [] },
+    status: "pending" as const,
+  };
+
+  test("a save stamps its generation only on the pending message it adds, which drops it when it settles", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const first = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "Go." } }, pending],
+      generationId: "g",
+    });
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      pendingMessageId: first.messages[1]._id as Id<"messages">,
+      messages: [
+        { message: { role: "assistant", content: "Step one." } },
+        { message: { role: "assistant", content: "Step two." } },
+        pending,
+      ],
+      generationId: "g",
+    });
+    const rows = await t.run((ctx) => ctx.db.query("messages").collect());
+    expect(rows.map((m) => [m.status, m.generationId ?? null]).sort()).toEqual([
+      ["pending", "g"],
+      ["success", null],
+      ["success", null],
+      ["success", null],
+    ]);
+  });
+  test("finalizeGeneration ends the generation's own pending message at its order, and no other", async () => {
+    const t = initConvexTest();
+    const thread = await t.mutation(api.threads.createThread, {});
+    const threadId = thread._id as Id<"threads">;
+    const first = await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [{ message: { role: "user", content: "Go." } }, pending],
+      generationId: "g",
+    });
+    // A step save that committed and then failed: its pending message is new.
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      pendingMessageId: first.messages[1]._id as Id<"messages">,
+      messages: [
+        { message: { role: "assistant", content: "Step one." } },
+        pending,
+      ],
+      generationId: "g",
+    });
+    await t.mutation(api.messages.addMessages, {
+      threadId,
+      messages: [pending],
+      order: first.messages[0].order,
+      generationId: "other",
+    });
+    await t.mutation(api.messages.finalizeGeneration, {
+      threadId,
+      order: first.messages[0].order,
+      generationId: "g",
+      result: { status: "failed", error: "Lost save." },
+    });
+    const rows = await t.run((ctx) => ctx.db.query("messages").collect());
+    expect(
+      rows
+        .map((m) => [m.status, m.error ?? null, m.generationId ?? null])
+        .sort(),
+    ).toEqual([
+      ["failed", "Lost save.", null],
+      ["pending", null, "other"],
+      ["success", null, null],
+      ["success", null, null],
+    ]);
+  });
+
+  test("copying a thread copies a reply still in progress without its vector, as a failed row keeps none", async () => {
+    const t = initConvexTest();
+    const source = await t.mutation(api.threads.createThread, {});
+    const target = await t.mutation(api.threads.createThread, {});
+    await t.mutation(api.messages.addMessages, {
+      threadId: source._id as Id<"threads">,
+      messages: [{ message: { role: "user", content: "Go." } }, pending],
+      embeddings: {
+        model: "m",
+        dimension: 128,
+        vectors: [null, Array.from({ length: 128 }, () => 0.5)],
+      },
+    });
+    await t.action(api.messages.cloneThread, {
+      sourceThreadId: source._id as Id<"threads">,
+      targetThreadId: target._id as Id<"threads">,
+    });
+    const copied = await t.run(async (ctx) => ({
+      rows: (
+        await ctx.db
+          .query("messages")
+          .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+            q.eq("threadId", target._id as Id<"threads">),
+          )
+          .collect()
+      )
+        .map((m) => [m.status, m.embeddingId ?? null])
+        .sort(),
+      vectors: (
+        await ctx.db
+          .query("embeddings_128")
+          .withIndex("model_table_threadId", (q) =>
+            q
+              .eq("model", "m")
+              .eq("table", "messages")
+              .eq("threadId", target._id),
+          )
+          .collect()
+      ).length,
+    }));
+    expect(copied).toEqual({
+      rows: [
+        ["failed", null],
+        ["success", null],
+      ],
+      vectors: 0,
+    });
+  });
+
+  test("copying a thread copies a reply still in progress as failed", async () => {
+    const t = initConvexTest();
+    const source = await t.mutation(api.threads.createThread, {});
+    const target = await t.mutation(api.threads.createThread, {});
+    await t.mutation(api.messages.addMessages, {
+      threadId: source._id as Id<"threads">,
+      messages: [{ message: { role: "user", content: "Go." } }, pending],
+      createStream: { format: "UIMessageChunk" },
+      generationId: "g",
+    });
+    await t.action(api.messages.cloneThread, {
+      sourceThreadId: source._id as Id<"threads">,
+      targetThreadId: target._id as Id<"threads">,
+    });
+    const copied = await t.run((ctx) =>
+      ctx.db
+        .query("messages")
+        .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+          q.eq("threadId", target._id as Id<"threads">),
+        )
+        .collect(),
+    );
+    expect(
+      copied.map((m) => [m.status, m.error, m.streamId, m.generationId]).sort(),
+    ).toEqual([
+      [
+        "failed",
+        "The reply was still in progress when its thread was copied",
+        undefined,
+        undefined,
+      ],
+      ["success", undefined, undefined, undefined],
+    ]);
   });
 });

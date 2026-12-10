@@ -56,6 +56,19 @@ const renameFileTool = createTool({
     `Renamed: ${input.oldName} → ${input.newName}`,
 });
 
+// Validation rewrites `note`, so validating the approved input again would
+// rewrite it twice.
+const wireTool = createTool({
+  description: "Wire money",
+  inputSchema: z.object({
+    amount: z.number(),
+    note: z.string().transform((s) => `NOTE:${s.trim().toUpperCase()}`),
+    currency: z.string().default("USD"),
+  }),
+  needsApproval: true,
+  execute: async (_ctx, input) => ({ wired: input }),
+});
+
 // --- Agents (separate mock model instances to avoid shared callIndex) ---
 
 const approvalAgent = new Agent(components.agent, {
@@ -102,12 +115,33 @@ const denialAgent = new Agent(components.agent, {
   usageHandler: testUsageHandler,
 });
 
+const transformAgent = new Agent(components.agent, {
+  name: "transform-test",
+  instructions: "You wire money when asked.",
+  tools: { wire: wireTool },
+  languageModel: mockModel({
+    contentSteps: [
+      [
+        {
+          type: "tool-call",
+          toolCallId: "tc-wire",
+          toolName: "wire",
+          input: JSON.stringify({ amount: 7, note: "  rent  " }),
+        },
+      ],
+      [{ type: "text", text: "Wired." }],
+    ],
+  }),
+  stopWhen: stepCountIs(5),
+});
+
 // --- Test helpers ---
 
 const testApproveFlow = app.action({
-  args: {},
+  args: { recentMessages: v.optional(v.number()) },
   handler: async (
     ctx,
+    { recentMessages },
   ): Promise<{
     approvalId: string;
     firstText: string;
@@ -136,9 +170,10 @@ const testApproveFlow = app.action({
     );
 
     // Step 3: Continue generation — SDK executes tool, model responds
-    const result2 = await thread.generateText({
-      promptMessageId: messageId,
-    });
+    const result2 = await thread.generateText(
+      { promptMessageId: messageId },
+      { contextOptions: { recentMessages } },
+    );
 
     // Verify thread has all messages persisted
     const allMessages = await approvalAgent.listMessages(ctx, {
@@ -410,6 +445,43 @@ const testMultiToolApproveFlow = app.action({
   },
 });
 
+const testTransformApproveFlow = app.action({
+  args: {},
+  handler: async (ctx): Promise<{ secondText: string; outputs: unknown[] }> => {
+    const { thread } = await transformAgent.createThread(ctx, {
+      userId: "u-transform",
+    });
+    const result1 = await thread.generateText({ prompt: "Wire 7 for rent" });
+    const approvalId = getApprovalIdFromSavedMessages(result1.savedMessages);
+    const { messageId } = await ctx.runMutation(
+      api.approval.submitApprovalForTransformAgent,
+      { threadId: thread.threadId, approvalId },
+    );
+    const result2 = await thread.generateText({ promptMessageId: messageId });
+    const allMessages = await transformAgent.listMessages(ctx, {
+      threadId: thread.threadId,
+      paginationOpts: { cursor: null, numItems: 20 },
+    });
+    return {
+      secondText: result2.text,
+      outputs: allMessages.page.flatMap((message) =>
+        message.message?.role === "tool"
+          ? message.message.content.flatMap((part) =>
+              part.type === "tool-result" ? [part.output] : [],
+            )
+          : [],
+      ),
+    };
+  },
+});
+
+const submitApprovalForTransformAgent = app.mutation({
+  args: { threadId: v.string(), approvalId: v.string() },
+  handler: async (ctx, { threadId, approvalId }) => {
+    return transformAgent.approveToolCall(ctx, { threadId, approvalId });
+  },
+});
+
 const submitApprovalForMultiToolAgent = app.mutation({
   args: {
     threadId: v.string(),
@@ -448,6 +520,8 @@ const { api, createTest } = app.defineModules({
     testDenyFlow,
     testApproveFlowWithInterveningMessage,
     testMultiToolApproveFlow,
+    testTransformApproveFlow,
+    submitApprovalForTransformAgent,
     submitApprovalForMultiToolAgent,
     submitApprovalForApprovalAgent,
     submitDenialForDenialAgent,
@@ -467,13 +541,12 @@ describe("Tool Approval Workflow", () => {
     expect(result.secondText).toBe("Done! I deleted test.txt.");
     // First call: user message + assistant (tool-call + approval-request)
     expect(result.firstSavedCount).toBeGreaterThanOrEqual(2);
-    // Second call: tool-result + assistant text
+    // Second call: assistant text
     expect(result.secondSavedCount).toBeGreaterThanOrEqual(1);
     // listMessages returns descending order:
     expect(result.threadMessageRoles).toEqual([
       "assistant", // final text
-      "tool", // tool-result
-      "tool", // approval-response
+      "tool", // approval-response and tool-result
       "assistant", // tool-call + approval-request
       "user", // prompt
     ]);
@@ -504,7 +577,6 @@ describe("Tool Approval Workflow", () => {
     // Same message ordering as approve flow.
     expect(result.threadMessageRoles).toEqual([
       "assistant",
-      "tool",
       "tool",
       "assistant",
       "user",
@@ -541,5 +613,35 @@ describe("Tool Approval Workflow", () => {
     expect(result.interveningOrder).toBeGreaterThan(
       result.approvalResponseOrder,
     );
+  });
+
+  test("approve continues its turn when recentMessages is 0 (#559)", async () => {
+    const t = createTest();
+    const result = await t.action(api.approval.testApproveFlow, {
+      recentMessages: 0,
+    });
+
+    expect(result.secondText).toBe("Done! I deleted test.txt.");
+    expect(result.toolResults).toEqual([
+      {
+        type: "tool-result",
+        toolCallId: "tc-approve",
+        toolName: "deleteFile",
+        output: { type: "text", value: "Deleted: test.txt" },
+      },
+    ]);
+  });
+
+  test("approve runs a tool whose input schema transforms its input", async () => {
+    const t = createTest();
+    const result = await t.action(api.approval.testTransformApproveFlow, {});
+
+    expect(result.outputs).toEqual([
+      {
+        type: "json",
+        value: { wired: { amount: 7, note: "NOTE:RENT", currency: "USD" } },
+      },
+    ]);
+    expect(result.secondText).toBe("Wired.");
   });
 });
