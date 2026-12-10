@@ -2928,18 +2928,16 @@ describe("cloneThread", () => {
       (await targetRows())
         .map((m) => `${m.order}.${m.stepOrder} ${m.text}`)
         .sort();
-    await t.action(api.messages.cloneThread, {
-      sourceThreadId,
-      targetThreadId,
-      limit: 1,
-    });
-    for (let i = 0; i < 2; i++) {
-      await t.action(api.messages.cloneThread, {
+    const clone = (options: { limit?: number; insertAtOrder?: number }) =>
+      t.action(api.messages.cloneThread, {
         sourceThreadId,
         targetThreadId,
         batchSize: 3,
+        ...options,
       });
-    }
+    expect(await clone({ limit: 1 })).toBe(1);
+    expect(await clone({})).toBe(4);
+    expect(await clone({})).toBe(0);
     const copy = [
       "0.0 one",
       "0.1 one answer",
@@ -2948,11 +2946,7 @@ describe("cloneThread", () => {
       "2.0 three",
     ];
     expect(await place()).toEqual(copy);
-    await t.action(api.messages.cloneThread, {
-      sourceThreadId,
-      targetThreadId,
-      insertAtOrder: 3,
-    });
+    expect(await clone({ insertAtOrder: 3 })).toBe(5);
     expect(await place()).toEqual([
       ...copy,
       ...copy.map((row) => `${Number(row[0]) + 3}${row.slice(1)}`),
