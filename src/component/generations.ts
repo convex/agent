@@ -373,7 +373,9 @@ async function jobOver(
       ? prior
       : job;
   const delayMs =
-    !writing && kind === "transient" ? RETRY_DELAYS_MS[turn.retries] : undefined;
+    !writing && kind === "transient"
+      ? RETRY_DELAYS_MS[turn.retries]
+      : undefined;
   if (delayMs === undefined) await endReturned(ctx, turn, error);
   else await runAgain(ctx, turn, delayMs);
 }
