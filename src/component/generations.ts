@@ -567,7 +567,7 @@ type Failure = { kind: Infer<typeof vFailureKind>; reason: string };
 
 /**
  * An attempt's failures rank transient < retryable < final, and the attempt
- * keeps its worst: a later report that doesn't outrank it never replaces it.
+ * keeps its worst: a later report replaces it unless it is strictly milder.
  */
 const RANK = { transient: 0, retryable: 1, final: 2 } as const;
 const outranks = (a: Failure["kind"], b: Failure["kind"]) => RANK[a] > RANK[b];
