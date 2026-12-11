@@ -311,8 +311,10 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
   again.
 - Mutation calls committed in the step a turn ends with unsaved (out of retries,
   stopped or refused) stay out of the thread's history.
-- A turn's start, and each retry's, reads every message at its prompt's order,
-  plain messages saved there included, in one transaction. Once those messages
+- The mutation that begins each attempt of a turn, its first and every retry,
+  reads every message at its prompt's order, plain messages saved there
+  included, to replay the turn's saved steps. The model's context is read in
+  pages and isn't limited this way, but this one read is: once those messages
   pass Convex's 16 MiB read limit, about four steps with 4 MiB of tool results
   inline each, every retry of the turn fails with "Read too much data".
 - A tool result saved from an action keeps its value in file storage when its
