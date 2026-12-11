@@ -1,5 +1,385 @@
 # Changelog
 
+## 0.7.12
+
+### Patch Changes
+
+- A call's `contextOptions` and `storageOptions` no longer erase the Agent's. A
+  key a call passes as `undefined` keeps the Agent's value, and
+  `contextOptions`, its `searchOptions` and `storageOptions` merge field by
+  field. Before, passing `storageOptions: undefined` to an Agent set up with
+  `saveMessages: "none"` saved the messages anyway, and a call's
+  `{ recentMessages: 5 }` dropped the Agent's search options. `generateText`,
+  `streamText`, `generateObject`, `streamObject`, `start` and
+  `fetchContextMessages` all follow this one rule
+  ([#677](https://github.com/convex/agent/issues/677)).
+
+- `cloneThread` copies each source message once: running it again into the same
+  thread no longer duplicates messages, and `insertAtOrder` into a thread that
+  already has messages copies them at the shifted orders instead of skipping
+  them. A source message is skipped only when the target already has a message
+  at the place it would be copied to.
+
+  `cloneThread` now returns how many messages it inserted, so a run that finds
+  every message already copied returns 0. It used to return how many source
+  messages it read, even when it inserted none. `limit` still counts the
+  source's newest messages.
+
+- `agent.deleteMessageRange` deletes a range of large messages, such as big tool
+  results, a page at a time: each call deletes up to 64 messages or about 1 MiB
+  and returns `isDone: false` until the range is empty, so call it until
+  `isDone`. It used to fail with "Read too much data".
+
+- A `DeltaStreamer` stops once it is finished. Parts added after `finish()` are
+  dropped instead of calling `onAsyncAbort` and failing the finished stream, a
+  second `finish()` doesn't finish the stream again, and a streamer finished
+  before it wrote anything no longer creates a stream that stays `streaming`
+  until it times out. `getStreamId()` on a streamer finished before it wrote
+  throws "Cannot create a stream after it has finished", and `streamId` stays
+  undefined.
+
+- `generateObject` and a `save` from `agent.start` now reject when the
+  generation was already stopped, by its `abortSignal` or by another generation
+  at the same prompt that failed its reply, as `generateText` and `streamText`
+  do. Before, they resolved with the output while the thread showed that reply
+  as failed. The output's usage is still reported. The deprecated `streamObject`
+  still resolves its `object` in this case, because the AI SDK ignores errors
+  thrown from `onFinish`, but the thread shows the reply as failed.
+
+- An `image` part is now saved the way a `file` part is. An image over 64 KiB,
+  or one that no longer fits what its message keeps inline, moves to file
+  storage and the message gets its `fileId`, whether the image is bytes, a
+  base64 string (standard or URL-safe) or a `data:` URL. Saving a large base64
+  image used to fail with `Value is too large`, and many small images in one
+  message could do the same.
+
+  A stored file with no media type now takes the one its `data:` URL declares,
+  or else one guessed from its bytes as `guessMimeType` does, instead of
+  `application/octet-stream`.
+
+  `guessMimeType` now returns `image/svg+xml` only for SVG, whose `<svg` root
+  may follow an XML declaration, comments or a doctype. Other documents that
+  start with an XML declaration get `application/xml`.
+
+- A durable job that dies without recording its return, such as one that runs
+  out of memory, is noticed within about a minute by a scheduled check of the
+  job, at the thread's next send with `generate`, or when its reply's stream
+  times out. Its turn then runs again by itself while it has automatic retries
+  left, unless the job set `retryFailures: false` or the crash came after an
+  `execute` tool in the unfinished step started; those wait for
+  `retryGeneration`. A job that returns with its step still open ends the turn
+  failed.
+
+- A `toolApproval` that sends a call to a tool without `execute` (a client tool)
+  to `"user-approval"` fails the generation with an error that names the tool,
+  as `createTool` refuses `needsApproval` on such a tool: nothing could answer
+  that request. Ask the user in the client before calling `addToolOutput`
+  instead.
+
+- `useUIMessages` shows a failed reply and its retry at the same prompt as two
+  messages, as `toUIMessages` does, instead of one message holding both
+  attempts' text. `toUIMessages` also shows a retry after a failed tool call as
+  its own message.
+
+- When a step asks approval for several tool calls and you approve only some of
+  them and continue, a later step that reuses an undecided call's id (as
+  providers that number calls `call_0`, `call_1`, … per response do) no longer
+  counts its own result as the answer to that call. The undecided approval can
+  still be approved or denied, and continuing from that decision runs the call
+  once. Before, `approveToolCall` and `respondToToolCallApprovals` threw
+  "Approval … was already handled" for it.
+
+- Text search no longer returns failed or stopped replies. Since failed and
+  stopped streamed replies keep the partial text the user saw, text search used
+  to hand that abandoned text to the model as history. Text hits, vector hits
+  and the messages around them now all return only successful messages, the
+  status rule the recent window uses, and leave out tool messages. Text search
+  filters by status in its index, so failed rows no longer use up its `limit`.
+
+  A message saved with an embedding but no text, such as an image with a stored
+  embedding, is still found by vector search.
+
+  A prompt with no text, such as an image alone, no longer fails the generation
+  with `No text to search` when text or vector search is on. Vector search still
+  runs when the prompt message has a stored embedding; with neither text nor an
+  embedding, nothing is searched and the generation runs with the recent
+  messages.
+
+  Search results from `searchOtherThreads` keep each thread's messages together
+  and in order, with threads ordered by their best hit, instead of interleaving
+  turns from different threads by order. When there are more hits than `limit`,
+  the best-ranked hits are kept rather than the oldest.
+
+- When saving a generation's last step fails, the step is no longer saved a
+  second time as part of failing the generation. The reply ends `failed` with
+  the save's error, as before, without the extra save attempt.
+
+- A file that several messages share keeps its correct reference count when
+  those messages are copied or deleted together. Before, `cloneThread`,
+  `deleteMessages`, `deleteMessageRange`, and thread or user deletion counted
+  such a file once per batch instead of once per message. After a thread copy,
+  deleting messages could drop the count to zero while a copied message still
+  used the file, so the file cleanup deleted it and the copy's file URL stopped
+  working. Deleting several messages that share a file at once left it counted,
+  so it was never cleaned up.
+
+- A decided tool approval stays decided after a reload. `useUIMessages` used to
+  show it as `approval-requested` again, with its Approve and Deny buttons back,
+  when a page boundary fell between the approval request and its decision. Each
+  page of `listUIMessages` now keeps the decision as a tool part that names only
+  its approval id, and `useUIMessages` joins it to the request's part, so a
+  thread shows the same whether it is converted whole or a page at a time.
+
+  When a model reuses a tool call id (such as `call_0`) in a later step of the
+  same reply, `toUIMessages` puts the approval request and the result on that
+  step's own tool part. They used to go on the first part with the id, so the
+  approval card showed an earlier call's tool and input, and the later call
+  stayed `input-available`.
+
+- Behavior change: `agent.updateMessage` throws for a message that is still
+  pending, such as a reply that is streaming, since it always sets a status. To
+  end such a reply from your app, call
+  `agent.finalizeMessage(ctx, { messageId, result: { status: "failed", error } })`
+  first, then `updateMessage`. The component's `messages.updateMessage` throws
+  when given a status for a pending message and no longer accepts
+  `status: "pending"`; it still edits a pending message's content when no status
+  is given.
+
+- Add a `prepareStep(ctx, step)` agent option, with the ctx tools get
+  ([#535](https://github.com/convex/agent/issues/535)).
+
+- Stored images reach the model as file parts, and output-error tool parts keep
+  their input in `input` instead of `rawInput`.
+  ([#519](https://github.com/convex/agent/issues/519))
+
+- Approving a tool whose input schema transforms its input no longer fails with
+  `AI_InvalidToolInputError`: approval requests keep the AI SDK's
+  `inputSchemaInput` ([#556](https://github.com/convex/agent/issues/556)).
+
+- Context and search reads treat a message id from another thread, or from
+  another user in a user-wide search, like a missing one
+  ([#566](https://github.com/convex/agent/issues/566)).
+
+- A reply ended for a writer that is gone keeps the text it streamed when its
+  step also streamed a tool result, and keeps that result unless a retry's rows
+  follow it.
+
+- Deleting a thread or a user also deletes messages saved while it runs, aborts
+  every stream still streaming, including one started while it runs, instead of
+  deleting its deltas under its writer, and saving or starting a stream on a
+  deleted thread throws, even with a `userId`
+  ([#544](https://github.com/convex/agent/issues/544)).
+
+- Deleting a message fails the pending reply at its order, so a generation whose
+  prompt was deleted no longer leaves its reply pending
+  ([#564](https://github.com/convex/agent/issues/564)).
+
+- `DeltaStreamer`'s `metadata.format` type no longer accepts `"TextStreamPart"`,
+  which nothing wrote ([#590](https://github.com/convex/agent/issues/590)).
+
+- Durable generations: pass `generate: internal.x.respond` (made with
+  `agent.generateAction()`) to `saveMessage`, `saveMessages`, the approval
+  methods or `addToolOutput`, and the reply is generated by a job scheduled in
+  the same transaction. A turn that fails transiently runs again by itself after
+  2 and then 10 seconds, and `agent.retryGeneration` runs it again by hand; a
+  turn runs again at most four times, and four more after each approval that
+  continues it. Retries replay saved steps without calling the model or running
+  tools again; `createTool({ mutation })` runs a side effect exactly once per
+  call, an approved tool call runs at most once, and `execute` tools get
+  `idempotencyKey()` for external APIs. `generateAction` takes
+  `prepareCall(ctx, target)` and `retryFailures: false` to leave failures to
+  `retryGeneration`. `onSaveMessages` hears `ended` with the outcome when a turn
+  ends. See docs/durable-generations.mdx.
+
+  Deploying 0.7.12 over 0.7.12-beta.0 while durable jobs run fails their current
+  step; run `retryGeneration` on those turns.
+
+- Ending a reply with no streams no longer fails it when the mutation has little
+  room left ([#584](https://github.com/convex/agent/issues/584)).
+
+- A generation's first save reads only its own turn's pending messages, so
+  concurrent generations on one thread no longer give up and lose their reply.
+  ([#524](https://github.com/convex/agent/issues/524))
+
+- A generation with a `promptMessageId` and `recentMessages: 0` sends the prompt
+  and the rest of its turn ([#572](https://github.com/convex/agent/issues/572)).
+
+- `addMessages` treats a `finishStreamId`, `pendingMessageId` or
+  `promptMessageId` from another thread like a missing one.
+
+- A system or assistant message saved with `generate` gets its own order, so it
+  no longer fails the reply in progress.
+
+- File and reasoning-file data over 64 KiB saved from an action, base64
+  included, now goes to file storage, as a model's generated files do, so a
+  reply or durable step with files past 1 MiB saves, runs its tools and replays.
+
+- A failed or stopped stream keeps the text it had streamed, in its deltas and
+  its failed message. A stream that fails to start now stops the generation and
+  calls `onAbort`, with or without `returnImmediately`.
+  `DeltaStreamer.consumeStream` ends a stream that has an error part as aborted,
+  so drop `streamer.fail` from `onError`. `DeltaStreamer.handOver` is deprecated
+  ([#531](https://github.com/convex/agent/issues/531)).
+
+- Requires `convex` 1.48 or newer. A step's tool results are saved as one tool
+  message each, so a step whose tool results total more than 1 MiB saves,
+  streams and retries. A message keeps at most 512 KiB of files and tool result
+  values inline, and a step's messages at most 4 MiB of them; a result past that
+  is kept in file storage, as are results past 128 KiB per step in stream
+  deltas, and a mutation tool's recorded result over 32 KiB. Approved calls
+  answered in one decision share one message's budget.
+
+  A tool result kept in file storage reaches UIMessages with an empty `output`
+  (or `errorText`) and its URL in
+  `resultProviderMetadata.convexAgent.storedValue`. Before, a result up to 1 MiB
+  stayed inline in `output`. The model reads the whole value, and gets an error
+  result if a stored value's file was deleted.
+
+- `listDeltas` treats a stream from another thread like a deleted one and
+  returns no deltas for it, instead of throwing
+  ([#526](https://github.com/convex/agent/issues/526)).
+
+- Streaming messages now show partial tool input as it arrives and deep-merge
+  message metadata, as the AI SDK does
+  ([#591](https://github.com/convex/agent/issues/591)).
+
+- A thread's message pages stop before the 16 MiB read and return limits and ask
+  the paginated hook to split them, so a thread with large messages lists
+  instead of failing ([#533](https://github.com/convex/agent/issues/533)).
+
+- `asTextAction` takes an `output` and returns it as `output`. `generateObject`,
+  `streamObject`, `saveObject`, `asObjectAction` and the `imagePart` from
+  `storeFile`/`getFile` are deprecated in favour of `generateText`, `streamText`
+  or `asTextAction` with `output`, and file parts
+  ([#530](https://github.com/convex/agent/issues/530)).
+
+- Add `onSaveMessages`, an internal mutation an Agent schedules with each save
+  to a thread's messages ([#147](https://github.com/convex/agent/issues/147)).
+
+- Filling a pending message without files releases the files it held
+  ([#597](https://github.com/convex/agent/issues/597)).
+
+- `regenerate: true` on a plain `generateText` or `streamText` at an answered
+  prompt replaces that call's reply, like the AI SDK's regenerate, and keeps
+  other agents' replies and follow-ups
+  (https://github.com/convex/agent/issues/562,
+  https://github.com/convex/agent/issues/573).
+
+- Every plain reply ends: its stream starts with its pending message, and a
+  reply that times out, is stopped or is deleted ends failed with the text it
+  streamed ([#568](https://github.com/convex/agent/issues/568)).
+
+- Ending several large replies in one mutation no longer aborts it: each
+  recovers its streamed text within half of what the transaction has left (about
+  3.5 MB alone, was 8 MB), or ends failed
+  ([#579](https://github.com/convex/agent/issues/579)).
+
+- A save that fills a pending message continues in that message's turn, so a
+  stopped generation's recovered steps no longer land after a newer message.
+  ([#516](https://github.com/convex/agent/issues/516))
+
+- Recovering a stream skips a tool output whose call is in an earlier stream and
+  keeps the text after it, instead of dropping the rest
+  ([#591](https://github.com/convex/agent/issues/591)).
+
+- A thread stream delete ends a pending reply failed, a failed reply keeps no
+  vector, and a successful `finalizeMessage` finishes its stream
+  ([#599](https://github.com/convex/agent/issues/599)).
+
+- `streamText` with `output` keeps a reply waiting on a tool call, and a retried
+  reply never runs a tool that is waiting for approval.
+
+  A tool result saved by hand with `saveMessage` continues the reply that called
+  the tool.
+
+- Behavior change: `generateText` or `streamText` called again with a
+  `promptMessageId` the agent already answered returns the saved reply without
+  calling the model or tools; pass `regenerate: true` to replace it. `replyKey`
+  names a reply when one agent answers a message twice
+  (https://github.com/convex/agent/pull/625).
+
+- `saveMessage` and `saveMessages` take an `idempotencyKey`: a repeat save by
+  the same user in the thread adds no message and starts no reply. Both now also
+  return `repeated`, true when the save was a repeat. A function that returns
+  their result under a strict `returns` validator needs `repeated: v.boolean()`
+  in it.
+
+- A stream whose reply a save finished is listed as `saved`, with the status of
+  the reply the save wrote, even if a stop or timeout ended the stream first,
+  and the React hooks skip it when their query lists that status. A query that
+  lists only some statuses passes the same `statuses` to the hook.
+  `useUIMessages` no longer shows a reply twice when it was saved with citations
+  or streamed data parts, and no longer drops a finished stream because a saved
+  message happens to have the same text.
+
+- `useSmoothText` no longer goes blank when a text is replaced in the same
+  millisecond as its last update, or cut back to a shorter text that starts with
+  what it shows. Characters that arrive in the same millisecond now count toward
+  the next rate measurement.
+
+- `agent.start` keeps a model the AI SDK call passes over `args.model`, such as
+  one wrapped in middleware, unless the agent's `prepareStep` picks one. A
+  resumed durable turn still uses its replay plan's model.
+
+- A stopped or failed step's tool results reload as they streamed: finished
+  results stay `output-available` and a failed tool keeps its own `errorText`.
+
+- `storeFile` checks `sha256` against the blob's own digest before reusing a
+  stored file, instead of trusting it
+  ([#520](https://github.com/convex/agent/issues/520)).
+
+- `streams.deleteAllStreamsForThreadIdAsync` deletes only the thread's streams
+  and no longer deletes the thread row; use `threads.deleteAllForThreadIdAsync`
+  to delete a thread ([#539](https://github.com/convex/agent/issues/539)).
+
+- `streams.finish`, `streams.abort` and `addMessages`' `finishStreamId` refuse a
+  final delta or stream that isn't theirs, and add no delta to a stream that
+  already ended ([#545](https://github.com/convex/agent/issues/545)).
+
+- A stop shows what the reply streamed right away and a late save by its writer
+  replaces it, an ended stream stops showing as streaming, `useSmoothText` shows
+  a replaced text, and stream sources show once.
+
+- Store a message's text only in `text` when that makes the row smaller
+  (one-way: older component versions reject these rows); responses no longer
+  save empty `sources` or `warnings`.
+  ([#453](https://github.com/convex/agent/issues/453))
+
+- Concurrent sends on one thread no longer fail their prompt save after OCC
+  retries as often: new turns take their order from a per-thread counter, and a
+  deleted newest turn's order isn't reused
+  ([#561](https://github.com/convex/agent/issues/561)).
+
+- A tool value or `toolMetadata` that Convex can't hold as a field, such as one
+  with a `$ref` key, is kept as text in Convex's JSON encoding, as a tool result
+  in file storage already is. NaN, the infinities and -0 in it read back
+  unchanged, where they read back as `null`, and a bigint or bytes no longer
+  make the save throw. `listUIMessages` flags such text `"convex"` in
+  `toolJson`, and `useUIMessages` decodes it. Rows that 0.7.12-beta.0 saved as
+  plain JSON text still decode.
+
+- Reloaded tool parts match the stream: they keep the tool's `title` and
+  `toolMetadata`, including metadata Convex refuses such as `$ref` keys, and a
+  dynamic tool's part is `dynamic-tool`. A stopped step's parts no longer show
+  internal metadata ([#527](https://github.com/convex/agent/issues/527)).
+
+- `ToolCtx` types the `promptMessageId` tools get, in place of `messageId`,
+  which the agent hasn't set since 0.2.0
+  ([#534](https://github.com/convex/agent/issues/534)).
+
+- `useUIMessages` no longer shows a finished stream twice when a later
+  generation in the turn saved it.
+
+- `usageHandler` and `rawRequestResponseHandler` get the generation's
+  `promptMessageId`. ([#510](https://github.com/convex/agent/issues/510))
+
+- Deleting a user or thread no longer gets stuck on a thread whose first
+  messages are large ([#598](https://github.com/convex/agent/issues/598)).
+
+- A generation with a `promptMessageId` and only a `userId` sends the prompt,
+  read in the user's scope ([#587](https://github.com/convex/agent/issues/587)):
+  - `messages.getMessagesByIds` takes an optional `userId` scope.
+
 ## 0.7.12-beta.1
 
 ### Patch Changes
