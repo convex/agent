@@ -349,12 +349,14 @@ const run = app.action({
           Array.isArray(m.message.content) &&
           m.message.content.some((p) => p.type === part),
       ) ?? false;
+    let failedSaveAttempts = 0;
     const intercepted: ActionCtx = {
       ...ctx,
       runMutation: (async (reference, mutationArgs) => {
         const failsSave =
           args.failSave &&
           saves(mutationArgs, args.failSave === "first" ? "tool-call" : "text");
+        if (failsSave) failedSaveAttempts++;
         if (failsSave && !args.failSaveAfterCommit) {
           throw new Error(`${args.failSave} save failed`);
         }
@@ -461,6 +463,7 @@ const run = app.action({
       endCalls,
       aborts,
       modelCalls: m.calls(),
+      failedSaveAttempts,
       duringSecondStep: duringSecondStep ?? null,
       saved: await readThread(ctx, args.threadId),
       savedAtEnd: savedAtEnd ?? null,
@@ -574,6 +577,7 @@ describe.each(["generateText", "streamText"] as const)(
     test("a failed final save fails the generation (#419)", async () => {
       const r = await go({ runner, failSave: "final" });
       expect(r.error).toBe("final save failed");
+      expect(r.failedSaveAttempts).toBe(1);
       expect(r.saved).toEqual([
         USER,
         ...LOOKUP,

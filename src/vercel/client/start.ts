@@ -973,13 +973,16 @@ export async function startTurnGeneration<
       // A save that failed the generation is what its end throws.
       const saved = await from.saving;
       let own = from.kind === "failing" ? from.failure : saved;
-      const held = from.kind === "running" ? from.held : undefined;
+      // The held step is saved once: by the answer, or else by the failure.
+      let unsaved = from.kind === "running" ? from.held : undefined;
       let ended: Failure;
       if (own !== undefined) {
         ended = failed ?? own;
       } else if (failed !== undefined) {
         ended = failed;
       } else {
+        const held = unsaved;
+        unsaved = undefined;
         try {
           await saveHeld(held, false, finishStreamId);
           move({ type: "answered", lastSaved });
@@ -992,7 +995,7 @@ export async function startTurnGeneration<
       let failedBy: string | undefined;
       try {
         // A step that ended keeps its messages, ahead of the failed one.
-        await saveHeld(held, held?.error === undefined);
+        await saveHeld(unsaved, unsaved?.error === undefined);
       } finally {
         move({ type: "failed", error: ended.error });
         const now = await pendingMessageNow();
