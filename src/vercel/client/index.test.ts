@@ -260,6 +260,60 @@ const generateWithoutRecentMessages = app.action({
   },
 });
 
+const defaultsModel = new MockLanguageModel({
+  content: [{ type: "text", text: "ok" }],
+});
+const defaultsAgent = new Agent(components.agent, {
+  name: "defaults",
+  languageModel: defaultsModel,
+  storageOptions: { saveMessages: "none" },
+  contextOptions: {
+    recentMessages: 0,
+    searchOptions: {
+      textSearch: true,
+      limit: 10,
+      messageRange: { before: 0, after: 0 },
+    },
+  },
+});
+
+const generateOverAgentDefaults = app.action({
+  args: {
+    contextOptions: v.optional(v.any()),
+    storageOptions: v.optional(v.any()),
+  },
+  handler: async (ctx, args) => {
+    const { threadId } = await defaultsAgent.createThread(ctx, {
+      userId: "defaults",
+    });
+    await defaultsAgent.saveMessages(ctx, {
+      threadId,
+      messages: [
+        { role: "user", content: "banana bread" },
+        { role: "user", content: "apple pie" },
+      ],
+    });
+    const calls = defaultsModel.doGenerateCalls.length;
+    await defaultsAgent.generateText(
+      ctx,
+      { threadId },
+      { prompt: "banana" },
+      {
+        contextOptions: args.contextOptions,
+        storageOptions: args.storageOptions,
+      },
+    );
+    const { page } = await defaultsAgent.listMessages(ctx, {
+      threadId,
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+    return {
+      sent: JSON.stringify(defaultsModel.doGenerateCalls[calls].prompt),
+      saved: page.map((m) => m.text).sort(),
+    };
+  },
+});
+
 const { api, internal, createTest } = app.defineModules({
   index: {
     captureRawBodies,
@@ -279,6 +333,7 @@ const { api, internal, createTest } = app.defineModules({
     generateObjectWithThread,
     fetchContextAction,
     generateWithoutRecentMessages,
+    generateOverAgentDefaults,
   },
 });
 
@@ -410,6 +465,31 @@ describe("Agent option variations and normal behavior", () => {
       rawRequestResponseHandler: async () => {},
     });
     expect(a.options.name).toBe("full");
+  });
+
+  test("call options left undefined keep the Agent's storage and context options", async () => {
+    const t = createTest();
+    const result = await t.action(api.index.generateOverAgentDefaults, {});
+    expect(result.saved).toEqual(["apple pie", "banana bread"]);
+    expect(result.sent).toContain("banana bread");
+    expect(result.sent).not.toContain("apple pie");
+  });
+
+  test("a partial call contextOptions keeps the Agent's search options", async () => {
+    const t = createTest();
+    const result = await t.action(api.index.generateOverAgentDefaults, {
+      contextOptions: { excludeToolMessages: true },
+    });
+    expect(result.sent).toContain("banana bread");
+    expect(result.sent).not.toContain("apple pie");
+  });
+
+  test("a partial call storageOptions keeps the Agent's saveMessages", async () => {
+    const t = createTest();
+    const result = await t.action(api.index.generateOverAgentDefaults, {
+      storageOptions: {},
+    });
+    expect(result.saved).toEqual(["apple pie", "banana bread"]);
   });
 });
 
