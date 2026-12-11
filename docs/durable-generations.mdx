@@ -156,8 +156,9 @@ with no model call and no tool run again. A step that was cut off runs again on
 the same reply message. A model error the provider marks as not retryable (for
 example a 400) ends the turn instead of being retried. On a retry,
 `prepareStep`'s `steps` holds the replayed steps rebuilt from saved messages and
-records: same content, no request bodies, and zero usage for a step rebuilt from
-records.
+records: the same content, except that a tool with `toModelOutput` has its
+formatted output as its result, no request bodies, and zero usage for a step
+rebuilt from records.
 
 `abortStream` with the prompt's `order` stops the turn: its queued job never
 starts, and its reply ends failed with the reason, keeping what it streamed. A
