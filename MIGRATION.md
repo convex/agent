@@ -73,10 +73,11 @@ No message-data migration is required. Agent reads messages saved by v0.6 and
 writes new streams in the AI SDK 7 `UIMessageChunk` format. The stream reader
 uses one reducer for the v0.6-compatible subset and the v0.7 superset.
 
-This release does not offload every oversized inline file encoding. Top-level
-`ArrayBuffer` image/file inputs and URL-backed files continue to work. Reasoning
-files, nested tool-result files, and tagged/base64/data-URL payloads will gain
-durable offloading separately.
+From 0.7.12, image, file and reasoning-file data saved from an action moves to
+file storage when it is over 64 KiB or past what its message can keep inline.
+That covers bytes, base64 strings, data URLs and file parts inside tool results.
+A mutation or workflow step can't store files, so save large files from an
+action first and pass their URLs.
 
 ## 5. Verify
 

@@ -305,6 +305,9 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
   Convex's default runtime an action has 64 MB: a step with 10 MB of results
   saves, and one with 17.5 MB runs out of memory. Its turn then runs again and
   fails the same way, and ends failed with that error.
+- A retry replays a saved step's tool results as the model saw them. For a tool
+  with `toModelOutput`, `onStepEnd`, `prepareStep` and `stopWhen` get the
+  formatted output on a replayed step, not the value `execute` returned.
 - Deleting a finished step in the middle of a failed turn shifts the turn's
   replay: a retry replays the steps after it in its place. A call whose saved
   result alone was deleted gives the model an error on a retry, and doesn't run
