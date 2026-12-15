@@ -33,7 +33,7 @@ export type MessageDocLike = {
   order: number;
   stepOrder: number;
   status: MessageStatus | "streaming";
-  message?: Message;
+  message?: Message | undefined;
 };
 
 export type ThreadMessagesQuery<

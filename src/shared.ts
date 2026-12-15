@@ -1,13 +1,15 @@
 import type { MessageDoc } from "./validators.js";
 
+// `| undefined` lets apps with `exactOptionalPropertyTypes` on pass a stored
+// message (#681).
 type MessagePartLike = {
   type: string;
-  text?: string;
-  providerExecuted?: boolean;
-  toolCallId?: string;
-  approvalId?: string;
-  approved?: boolean;
-  isAutomatic?: boolean;
+  text?: string | undefined;
+  providerExecuted?: boolean | undefined;
+  toolCallId?: string | undefined;
+  approvalId?: string | undefined;
+  approved?: boolean | undefined;
+  isAutomatic?: boolean | undefined;
 };
 
 type MessageLike =
@@ -56,7 +58,7 @@ export type StepWaits =
  * approved gets its result from the next generation.
  */
 export function stepWaits(
-  rows: readonly { status: string; message?: MessageLike }[],
+  rows: readonly { status: string; message?: MessageLike | undefined }[],
 ): StepWaits {
   const parts = partsOf(
     rows.filter((row) => row.status === "success").map((row) => row.message),

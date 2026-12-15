@@ -128,11 +128,11 @@ export async function fromUIMessages<METADATA = unknown>(
   messages: UIMessage<METADATA>[],
   meta: {
     threadId: string;
-    userId?: string;
-    model?: string;
-    provider?: string;
-    providerOptions?: ProviderOptions;
-    metadata?: METADATA;
+    userId?: string | undefined;
+    model?: string | undefined;
+    provider?: string | undefined;
+    providerOptions?: ProviderOptions | undefined;
+    metadata?: METADATA | undefined;
   },
 ): Promise<(MessageDoc & { streaming: boolean; metadata?: METADATA })[]> {
   const nested = await Promise.all(

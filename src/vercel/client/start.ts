@@ -403,7 +403,10 @@ function objectModelText(saved: string, { output }: { output?: unknown }) {
   return saved;
 }
 
-export type SavedApproval = { approvalId: string; signature?: string };
+export type SavedApproval = {
+  approvalId: string;
+  signature?: string | undefined;
+};
 
 /** The approval requests the replayed rows saved, by their toolCallId. */
 function savedApprovals(replay: Resume["replay"]) {

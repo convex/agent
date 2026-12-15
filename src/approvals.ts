@@ -11,7 +11,7 @@ import { sorted, stepWaits } from "./shared.js";
 export type ToolCallApprovalDecision = {
   approvalId: string;
   approved: boolean;
-  reason?: string;
+  reason?: string | undefined;
 };
 
 export type ToolCallOutput = {
