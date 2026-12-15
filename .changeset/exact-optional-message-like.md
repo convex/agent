@@ -6,3 +6,6 @@
 `exactOptionalPropertyTypes`. In 0.7.12 passing `doc.message` from a
 `MessageDoc` to either failed to typecheck with "Type 'boolean | undefined' is
 not assignable to type 'boolean'".
+
+`useThreadMessages` also accepts a query that returns `MessageDoc` in such an
+app. Before, its args only accepted `"skip"`.

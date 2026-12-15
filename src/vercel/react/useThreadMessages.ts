@@ -33,7 +33,10 @@ export type MessageDocLike = {
   order: number;
   stepOrder: number;
   status: MessageStatus | "streaming";
-  message?: Message;
+  // `| undefined` matches `MessageDoc`, whose `message` comes from
+  // `v.optional`. Without it, an app with `exactOptionalPropertyTypes` on
+  // can't pass a query that returns `MessageDoc` to `useThreadMessages`.
+  message?: Message | undefined;
 };
 
 export type ThreadMessagesQuery<
