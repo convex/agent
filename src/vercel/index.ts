@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 /**
  * Internal AI SDK implementation for the Agent API.
  *
@@ -313,17 +314,19 @@ function optionsOver<AgentOptions extends Options, Call extends Options>(
     agent.contextOptions,
     call?.contextOptions,
   );
-  return {
+  return omitUndefined({
     ...merged,
-    contextOptions: contextOptions && {
-      ...contextOptions,
-      searchOptions: overDefined(
-        agent.contextOptions?.searchOptions,
-        call?.contextOptions?.searchOptions,
-      ),
-    },
+    contextOptions:
+      contextOptions &&
+      omitUndefined({
+        ...contextOptions,
+        searchOptions: overDefined(
+          agent.contextOptions?.searchOptions,
+          call?.contextOptions?.searchOptions,
+        ),
+      }),
     storageOptions: overDefined(agent.storageOptions, call?.storageOptions),
-  };
+  });
 }
 
 /** An action's ctx with what its customCtx adds, if it has one. */
@@ -500,10 +503,13 @@ export class Agent<
     if (!("runAction" in ctx) || "workflowId" in ctx) {
       return { threadId };
     }
-    const { thread } = await this.continueThread(ctx, {
-      threadId,
-      userId: args?.userId,
-    });
+    const { thread } = await this.continueThread(
+      ctx,
+      omitUndefined({
+        threadId,
+        userId: args?.userId,
+      }),
+    );
     return { threadId, thread };
   }
 
@@ -717,9 +723,17 @@ export class Agent<
       },
       "generateText",
     );
+    // startTurnGeneration built `args` for generateText, but types them as an
+    // Omit of the generic TextArgs, whose optional fields TypeScript reads as
+    // `| undefined`, so exactOptionalPropertyTypes can't check them: hence the
+    // cast. `args` has no `prompt` key; taking it out drops its `prompt?: never`
+    // from the type, which the cast would otherwise reject.
+    const { prompt: _prompt, ...aiArgs } = args;
     try {
       const result = (await generateText<Tools, RUNTIME_CONTEXT, OUTPUT>({
-        ...args,
+        ...(aiArgs as Parameters<
+          typeof generateText<Tools, RUNTIME_CONTEXT, OUTPUT>
+        >[0]),
         prepareStep: async (options) => {
           await call.beforeStep(options);
           const result = await args.prepareStep?.(options);
@@ -738,12 +752,12 @@ export class Agent<
         },
       })) as GenerateTextResult<Tools, RUNTIME_CONTEXT, OUTPUT>;
       await call.end();
-      const metadata: GenerationOutputMetadata = {
+      const metadata: GenerationOutputMetadata = omitUndefined({
         promptMessageId,
         order,
         savedMessages: call.getSavedMessages(),
         messageId: promptMessageId,
-      };
+      });
       return Object.assign(result, metadata);
     } catch (error) {
       await call.fail(errorToString(error), error);
@@ -871,17 +885,21 @@ export class Agent<
       );
 
     try {
+      // As in generateText above: `args` is typed as an Omit of the generic
+      // GenerateObjectArgs, which exactOptionalPropertyTypes can't check
+      // against generateObject's args, and has no `prompt` key to take out.
+      const { prompt: _prompt, ...aiArgs } = args;
       const result = (await generateObject(
-        args,
+        aiArgs as Parameters<typeof generateObject<SCHEMA, OUTPUT, RESULT>>[0],
       )) as GenerateObjectResult<RESULT>;
 
       await save({ object: result });
-      const metadata: GenerationOutputMetadata = {
+      const metadata: GenerationOutputMetadata = omitUndefined({
         promptMessageId,
         order,
         savedMessages: getSavedMessages(),
         messageId: promptMessageId,
-      };
+      });
       return Object.assign(result, metadata);
     } catch (error) {
       await fail(errorToString(error), error);
@@ -1054,12 +1072,12 @@ export class Agent<
         },
       });
     }
-    const metadata: GenerationOutputMetadata = {
+    const metadata: GenerationOutputMetadata = omitUndefined({
       promptMessageId,
       order,
       savedMessages: getSavedMessages(),
       messageId: promptMessageId,
-    };
+    });
     return Object.assign(stream, metadata);
   }
 
@@ -1088,24 +1106,27 @@ export class Agent<
       generate?: GenerateAction;
     },
   ) {
-    const { messages, repeated } = await this.saveMessages(ctx, {
-      generate: args.generate,
-      threadId: args.threadId,
-      userId: args.userId,
-      embeddings: args.embedding
-        ? { model: args.embedding.model, vectors: [args.embedding.vector] }
-        : undefined,
-      messages:
-        args.prompt !== undefined
-          ? [{ role: "user", content: args.prompt }]
-          : [args.message],
-      metadata: args.metadata ? [args.metadata] : undefined,
-      skipEmbeddings: args.skipEmbeddings,
-      promptMessageId: args.promptMessageId,
-      order: args.order,
-      idempotencyKey: args.idempotencyKey,
-      pendingMessageId: args.pendingMessageId,
-    });
+    const { messages, repeated } = await this.saveMessages(
+      ctx,
+      omitUndefined({
+        generate: args.generate,
+        threadId: args.threadId,
+        userId: args.userId,
+        embeddings: args.embedding
+          ? { model: args.embedding.model, vectors: [args.embedding.vector] }
+          : undefined,
+        messages:
+          args.prompt !== undefined
+            ? [{ role: "user", content: args.prompt }]
+            : [args.message],
+        metadata: args.metadata ? [args.metadata] : undefined,
+        skipEmbeddings: args.skipEmbeddings,
+        promptMessageId: args.promptMessageId,
+        order: args.order,
+        idempotencyKey: args.idempotencyKey,
+        pendingMessageId: args.pendingMessageId,
+      }),
+    );
     const message = messages.at(-1)!;
     return { messageId: message._id, message, repeated };
   }
@@ -1121,11 +1142,14 @@ export class Agent<
     ctx: MutationCtx,
     args: { threadId: string; promptMessageId?: string },
   ): Promise<boolean> {
-    return ctx.runMutation(this.component.messages.retryGeneration, {
-      threadId: args.threadId,
-      promptMessageId: args.promptMessageId,
-      onSaveMessages: await this.onSaveMessagesHandle(),
-    });
+    return ctx.runMutation(
+      this.component.messages.retryGeneration,
+      omitUndefined({
+        threadId: args.threadId,
+        promptMessageId: args.promptMessageId,
+        onSaveMessages: await this.onSaveMessagesHandle(),
+      }),
+    );
   }
 
   /**
@@ -1179,12 +1203,12 @@ export class Agent<
         if (args.idempotencyKey !== undefined && args.messages.length > 0) {
           const saved = await ctx.runQuery(
             this.component.messages.getSavedMessages,
-            {
+            omitUndefined({
               threadId: args.threadId,
               userId: args.userId ?? undefined,
               idempotencyKey: args.idempotencyKey,
               pendingMessageId: args.pendingMessageId,
-            },
+            }),
           );
           if (saved) return { messages: saved, repeated: true };
         }
@@ -1198,13 +1222,13 @@ export class Agent<
     const { messages, repeated } = await saveAgentMessages(
       ctx,
       this.component,
-      {
+      omitUndefined({
         ...rest,
         generate: await jobHandle(generate),
         agentName: this.options.name,
         embeddings,
         onSaveMessages: await this.onSaveMessagesHandle(),
-      },
+      }),
     );
     return { messages, repeated: !!repeated };
   }
@@ -1287,9 +1311,12 @@ export class Agent<
     },
   ): Promise<MessageDoc[]> {
     assert(args.userId || args.threadId, "Specify userId or threadId");
-    const { contextOptions } = optionsOver(this.options, {
-      contextOptions: args.contextOptions,
-    });
+    const { contextOptions } = optionsOver(
+      this.options,
+      omitUndefined({
+        contextOptions: args.contextOptions,
+      }),
+    );
     return fetchContextMessages(ctx, this.component, {
       ...args,
       contextOptions: contextOptions ?? {},
@@ -1512,11 +1539,14 @@ export class Agent<
       generate?: GenerateAction;
     },
   ): Promise<{ messageId: string }> {
-    return this.respondToToolCallApprovals(ctx, {
-      threadId,
-      decisions: [decision],
-      generate,
-    });
+    return this.respondToToolCallApprovals(
+      ctx,
+      omitUndefined({
+        threadId,
+        decisions: [decision],
+        generate,
+      }),
+    );
   }
 
   /**
@@ -1539,13 +1569,19 @@ export class Agent<
       generate?: GenerateAction;
     },
   ): Promise<{ messageId: string }> {
-    return ctx.runMutation(this.component.messages.respondToToolCallApprovals, {
-      threadId: args.threadId,
-      agentName: this.options.name,
-      decisions: args.decisions,
-      onSaveMessages: await this.onSaveMessagesHandle(),
-      generate: await jobHandle(args.generate),
-    });
+    return ctx.runMutation(
+      this.component.messages.respondToToolCallApprovals,
+      omitUndefined({
+        threadId: args.threadId,
+        agentName: this.options.name,
+        decisions: args.decisions.map(({ reason, ...decision }) => ({
+          ...decision,
+          ...(reason !== undefined && { reason }),
+        })),
+        onSaveMessages: await this.onSaveMessagesHandle(),
+        generate: await jobHandle(args.generate),
+      }),
+    );
   }
 
   /**
@@ -1604,29 +1640,32 @@ export class Agent<
     if (toolSet[tool].execute) {
       throw new Error(`Tool ${tool} is not a client tool: it has execute`);
     }
-    return ctx.runMutation(this.component.messages.respondToToolCallApprovals, {
-      threadId,
-      agentName: this.options.name,
-      decisions: [],
-      outputs: [
-        {
-          toolCallId,
-          toolName: tool,
-          output:
-            result.state === "output-error"
-              ? { type: "error-text", value: result.errorText }
-              : typeof result.output === "string"
-                ? { type: "text", value: result.output }
-                : encodeToolJsonFields(
-                    { type: "json" as const, value: result.output ?? null },
-                    ["value"],
-                    "providerOptions",
-                  ),
-        },
-      ],
-      onSaveMessages: await this.onSaveMessagesHandle(),
-      generate: await jobHandle(generate),
-    });
+    return ctx.runMutation(
+      this.component.messages.respondToToolCallApprovals,
+      omitUndefined({
+        threadId,
+        agentName: this.options.name,
+        decisions: [],
+        outputs: [
+          {
+            toolCallId,
+            toolName: tool,
+            output:
+              result.state === "output-error"
+                ? { type: "error-text", value: result.errorText }
+                : typeof result.output === "string"
+                  ? { type: "text", value: result.output }
+                  : encodeToolJsonFields(
+                      { type: "json" as const, value: result.output ?? null },
+                      ["value"],
+                      "providerOptions",
+                    ),
+          },
+        ],
+        onSaveMessages: await this.onSaveMessagesHandle(),
+        generate: await jobHandle(generate),
+      }),
+    );
   }
 
   /**
@@ -1681,16 +1720,19 @@ export class Agent<
     );
     const onSaveMessages = await this.onSaveMessagesHandle();
     return sendToolJson(messages, encodeToolJsonInMessages, (messages) =>
-      ctx.runMutation(this.component.messages.addMessages, {
-        userId: args.userId,
-        threadId: args.threadId,
-        agentName: this.options.name,
-        promptMessageId: args.promptMessageId,
-        messages,
-        embeddings,
-        failPendingSteps: false,
-        onSaveMessages,
-      }),
+      ctx.runMutation(
+        this.component.messages.addMessages,
+        omitUndefined({
+          userId: args.userId,
+          threadId: args.threadId,
+          agentName: this.options.name,
+          promptMessageId: args.promptMessageId,
+          messages,
+          embeddings,
+          failPendingSteps: false,
+          onSaveMessages,
+        }),
+      ),
     );
   }
 
@@ -1736,16 +1778,19 @@ export class Agent<
       messages.map((m) => m.message),
     );
 
-    return ctx.runMutation(this.component.messages.addMessages, {
-      userId: args.userId,
-      threadId: args.threadId,
-      promptMessageId: args.promptMessageId,
-      failPendingSteps: false,
-      messages,
-      embeddings,
-      agentName: this.options.name,
-      onSaveMessages: await this.onSaveMessagesHandle(),
-    });
+    return ctx.runMutation(
+      this.component.messages.addMessages,
+      omitUndefined({
+        userId: args.userId,
+        threadId: args.threadId,
+        promptMessageId: args.promptMessageId,
+        failPendingSteps: false,
+        messages,
+        embeddings,
+        agentName: this.options.name,
+        onSaveMessages: await this.onSaveMessagesHandle(),
+      }),
+    );
   }
 
   /**
@@ -1763,11 +1808,15 @@ export class Agent<
       result: { status: "failed"; error: string } | { status: "success" };
     },
   ): Promise<void> {
-    await runMutation(ctx, this.component.messages.finalizeMessage, {
-      messageId: args.messageId,
-      result: args.result,
-      onSaveMessages: await this.onSaveMessagesHandle(),
-    });
+    await runMutation(
+      ctx,
+      this.component.messages.finalizeMessage,
+      omitUndefined({
+        messageId: args.messageId,
+        result: args.result,
+        onSaveMessages: await this.onSaveMessagesHandle(),
+      }),
+    );
   }
 
   /**
@@ -1817,20 +1866,24 @@ export class Agent<
     );
     const onSaveMessages = await this.onSaveMessagesHandle();
     await sendToolJson([{ message }], encodeToolJsonInMessages, ([encoded]) =>
-      runMutation(ctx, this.component.messages.updateMessage, {
-        messageId: args.messageId,
-        patch: {
-          message: encoded.message,
-          fileIds: args.patch.fileIds
-            ? [...args.patch.fileIds, ...(fileIds ?? [])]
-            : fileIds,
-          status: args.patch.status === "success" ? "success" : "failed",
-          error: args.patch.error,
-          reasoning: args.patch.reasoning,
-          reasoningDetails: args.patch.reasoningDetails,
-        },
-        onSaveMessages,
-      }),
+      runMutation(
+        ctx,
+        this.component.messages.updateMessage,
+        omitUndefined({
+          messageId: args.messageId,
+          patch: omitUndefined({
+            message: encoded.message,
+            fileIds: args.patch.fileIds
+              ? [...args.patch.fileIds, ...(fileIds ?? [])]
+              : fileIds,
+            status: args.patch.status === "success" ? "success" : "failed",
+            error: args.patch.error,
+            reasoning: args.patch.reasoning,
+            reasoningDetails: args.patch.reasoningDetails,
+          }),
+          onSaveMessages,
+        }),
+      ),
     );
   }
 
@@ -1844,10 +1897,13 @@ export class Agent<
     ctx: MutationCtx | ActionCtx,
     args: { messageIds: string[] },
   ): Promise<void> {
-    await ctx.runMutation(this.component.messages.deleteByIds, {
-      messageIds: args.messageIds,
-      onSaveMessages: await this.onSaveMessagesHandle(),
-    });
+    await ctx.runMutation(
+      this.component.messages.deleteByIds,
+      omitUndefined({
+        messageIds: args.messageIds,
+        onSaveMessages: await this.onSaveMessagesHandle(),
+      }),
+    );
   }
 
   /**
@@ -1860,10 +1916,13 @@ export class Agent<
     ctx: MutationCtx | ActionCtx,
     args: { messageId: string },
   ): Promise<void> {
-    await ctx.runMutation(this.component.messages.deleteByIds, {
-      messageIds: [args.messageId],
-      onSaveMessages: await this.onSaveMessagesHandle(),
-    });
+    await ctx.runMutation(
+      this.component.messages.deleteByIds,
+      omitUndefined({
+        messageIds: [args.messageId],
+        onSaveMessages: await this.onSaveMessagesHandle(),
+      }),
+    );
   }
 
   /**
@@ -1913,14 +1972,17 @@ export class Agent<
       endStepOrder?: number;
     },
   ): Promise<{ isDone: boolean; lastOrder?: number; lastStepOrder?: number }> {
-    return ctx.runMutation(this.component.messages.deleteByOrder, {
-      threadId: args.threadId,
-      startOrder: args.startOrder,
-      startStepOrder: args.startStepOrder,
-      endOrder: args.endOrder,
-      endStepOrder: args.endStepOrder,
-      onSaveMessages: await this.onSaveMessagesHandle(),
-    });
+    return ctx.runMutation(
+      this.component.messages.deleteByOrder,
+      omitUndefined({
+        threadId: args.threadId,
+        startOrder: args.startOrder,
+        startStepOrder: args.startStepOrder,
+        endOrder: args.endOrder,
+        endStepOrder: args.endStepOrder,
+        onSaveMessages: await this.onSaveMessagesHandle(),
+      }),
+    );
   }
 
   /**
@@ -1934,11 +1996,14 @@ export class Agent<
     ctx: MutationCtx | ActionCtx,
     args: { threadId: string; pageSize?: number },
   ): Promise<void> {
-    await ctx.runMutation(this.component.threads.deleteAllForThreadIdAsync, {
-      threadId: args.threadId,
-      limit: args.pageSize,
-      onSaveMessages: await this.onSaveMessagesHandle(),
-    });
+    await ctx.runMutation(
+      this.component.threads.deleteAllForThreadIdAsync,
+      omitUndefined({
+        threadId: args.threadId,
+        limit: args.pageSize,
+        onSaveMessages: await this.onSaveMessagesHandle(),
+      }),
+    );
   }
 
   /**
@@ -1952,11 +2017,14 @@ export class Agent<
     ctx: ActionCtx,
     args: { threadId: string; pageSize?: number },
   ): Promise<void> {
-    await ctx.runAction(this.component.threads.deleteAllForThreadIdSync, {
-      threadId: args.threadId,
-      limit: args.pageSize,
-      onSaveMessages: await this.onSaveMessagesHandle(),
-    });
+    await ctx.runAction(
+      this.component.threads.deleteAllForThreadIdSync,
+      omitUndefined({
+        threadId: args.threadId,
+        limit: args.pageSize,
+        onSaveMessages: await this.onSaveMessagesHandle(),
+      }),
+    );
   }
 
   /**
@@ -2042,7 +2110,10 @@ export class Agent<
           system,
           ...rest
         } = args;
-        const targetArgs = { userId, threadId };
+        const targetArgs = omitUndefined<{
+          userId?: string;
+          threadId?: string;
+        }>({ userId, threadId });
         const llmArgs = {
           stopWhen: spec?.stopWhen,
           output: spec?.output,
@@ -2056,11 +2127,13 @@ export class Agent<
         if (maxSteps) {
           llmArgs.stopWhen = isStepCount(maxSteps);
         }
-        const opts = {
+        const opts = omitUndefined<
+          Options & { saveStreamDeltas?: boolean | StreamingOptions }
+        >({
           ...pick(spec, ["contextOptions", "storageOptions"]),
           ...pick(args, ["contextOptions", "storageOptions"]),
           saveStreamDeltas: stream,
-        };
+        });
         const ctx = withCustomCtx(
           ctx_,
           spec?.customCtx,
@@ -2149,7 +2222,10 @@ export class Agent<
         userId: v.optional(v.string()),
       },
       handler: async (ctx_, args): Promise<GenerateActionReturn> => {
-        const targetArgs = { threadId: args.threadId, userId: args.userId };
+        const targetArgs = omitUndefined<{
+          threadId: string;
+          userId?: string;
+        }>({ threadId: args.threadId, userId: args.userId });
         await runTurnJob(
           ctx_,
           this.component,
@@ -2205,7 +2281,10 @@ export class Agent<
           ...configuredObjectArgs
         } = objectArgs;
         const overrides = pick(rest, ["contextOptions", "storageOptions"]);
-        const targetArgs = { userId, threadId };
+        const targetArgs = omitUndefined<{
+          userId?: string;
+          threadId?: string;
+        }>({ userId, threadId });
         const llmArgs = {
           ...configuredObjectArgs,
           ...callSettings,
@@ -2222,11 +2301,16 @@ export class Agent<
           targetArgs,
           llmArgs,
         ) as GenericActionCtx<GenericDataModel> & CustomCtx;
-        const value = await this.generateObject(ctx, targetArgs, llmArgs, {
-          ...this.options,
-          ...options,
-          ...overrides,
-        });
+        const value = await this.generateObject(
+          ctx,
+          targetArgs,
+          llmArgs,
+          omitUndefined({
+            ...this.options,
+            ...options,
+            ...overrides,
+          }),
+        );
         return {
           object: convexToJson(value.object as Value) as T,
           promptMessageId: value.promptMessageId,

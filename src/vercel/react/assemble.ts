@@ -1,4 +1,5 @@
 "use client";
+import { omitUndefined } from "../../shared.js";
 import { usePaginatedQuery } from "convex-helpers/react";
 import type {
   PaginatedQueryArgs,
@@ -69,7 +70,7 @@ export function usePaginatedOrders<Query extends PaginatedQueryReference>(
     state.target !== target ||
     state.loadingFrom !== loadingFrom
   ) {
-    setState({ queryKey, target, loadingFrom });
+    setState(omitUndefined({ queryKey, target, loadingFrom }));
   }
 
   const completing =
@@ -108,7 +109,7 @@ export function usePaginatedOrders<Query extends PaginatedQueryReference>(
       if (hidden && oldest) {
         setState({ queryKey, target: oldest.order });
       } else if (status === "CanLoadMore") {
-        setState({ queryKey, target, loadingFrom: oldestKey });
+        setState(omitUndefined({ queryKey, target, loadingFrom: oldestKey }));
         underlyingLoadMore(numItems);
       }
     },

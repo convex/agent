@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { stepCountIs, type ModelMessage, type ToolModelMessage } from "ai";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { z } from "zod/v4";
@@ -1481,7 +1482,7 @@ describe("approval continuation with context search", () => {
     }) as MockLanguageModel;
     const searchingAgent = new Agent(components.agent, {
       name: "search-approval",
-      contextOptions: { recentMessages: 3, searchOptions },
+      contextOptions: omitUndefined({ recentMessages: 3, searchOptions }),
       stopWhen: stepCountIs(5),
       embeddingModel: new MockEmbeddingModelV4({
         modelId: "test-embedding",

@@ -290,7 +290,10 @@ test("a retry whose tool lost its execute replays that tool's saved calls", asyn
   expect(prompts).toHaveLength(3);
 });
 
-test.each([
+// The row type gives `tool(...)` below the contextual type `ToolSet[string]`.
+// Without it `tool` returns `Tool<{ item: string }, never>`, whose
+// `execute?: never` `ToolSet` rejects under `exactOptionalPropertyTypes`.
+test.each<[string, ToolSet]>([
   ["dropped a mutation tool", {}],
   [
     "kept a mutation tool without its execute",

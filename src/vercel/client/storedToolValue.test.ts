@@ -39,7 +39,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const doc = (message: MessageDoc["message"]) => ({ message }) as MessageDoc;
+const doc = (message: NonNullable<MessageDoc["message"]>) =>
+  ({ message }) as MessageDoc;
 const outputsOf = (docs: { message?: MessageDoc["message"] }[]) =>
   docs.flatMap((d) =>
     Array.isArray(d.message?.content)

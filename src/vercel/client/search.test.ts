@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import {
   describe,
   it,
@@ -565,7 +566,6 @@ describe("search.ts", () => {
       threadId: "thread123",
       agentName: "test-agent",
       contextOptions: {},
-      usageHandler: undefined,
       callSettings: {},
     };
 
@@ -942,7 +942,6 @@ describe("search.ts", () => {
       threadId: "thread123",
       agentName: "test-agent",
       contextOptions: {},
-      usageHandler: undefined,
       callSettings: {},
     };
 
@@ -1369,7 +1368,6 @@ describe("search.ts", () => {
       threadId: "thread123",
       agentName: "test-agent",
       contextOptions: {},
-      usageHandler: undefined,
       callSettings: {},
     };
 
@@ -1751,31 +1749,34 @@ describe("search.ts", () => {
       { role: "user", content: "earlier question", order: 0 },
     ]);
 
-    const result = await fetchContextWithPrompt(ctx, components.agent, {
-      userId: "me",
-      threadId,
-      agentName: "test-agent",
-      usageHandler: undefined,
-      callSettings: {},
-      prompt: [
-        {
-          role: "user",
-          content: [
-            {
-              type: "image",
-              image: new URL("https://example.com/cat.png"),
-              mediaType: "image/png",
-            },
-          ],
+    const result = await fetchContextWithPrompt(
+      ctx,
+      components.agent,
+      omitUndefined({
+        userId: "me",
+        threadId,
+        agentName: "test-agent",
+        callSettings: {},
+        prompt: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "image",
+                image: new URL("https://example.com/cat.png"),
+                mediaType: "image/png",
+              },
+            ],
+          },
+        ],
+        messages: undefined,
+        promptMessageId: undefined,
+        contextOptions: {
+          recentMessages: 0,
+          searchOptions: { textSearch: true, limit: 5 },
         },
-      ],
-      messages: undefined,
-      promptMessageId: undefined,
-      contextOptions: {
-        recentMessages: 0,
-        searchOptions: { textSearch: true, limit: 5 },
-      },
-    });
+      }),
+    );
     expect(result.messages).toHaveLength(1);
     expect(result.messages[0].role).toBe("user");
   });

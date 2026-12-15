@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 import type { WithoutSystemFields } from "convex/server";
 import type { ThreadDoc } from "../validators.js";
 import type {
@@ -23,11 +24,11 @@ export async function createThread(
   const { _id: threadId } = await runMutation(
     ctx,
     component.threads.createThread,
-    {
+    omitUndefined({
       userId: args?.userId ?? undefined,
       title: args?.title,
       summary: args?.summary,
-    },
+    }),
   );
   return threadId;
 }
@@ -77,9 +78,12 @@ export async function searchThreadTitles(
     limit,
   }: { userId?: string | undefined; query: string; limit?: number },
 ): Promise<ThreadDoc[]> {
-  return ctx.runQuery(component.threads.searchThreadTitles, {
-    userId,
-    query,
-    limit: limit ?? 10,
-  });
+  return ctx.runQuery(
+    component.threads.searchThreadTitles,
+    omitUndefined({
+      userId,
+      query,
+      limit: limit ?? 10,
+    }),
+  );
 }

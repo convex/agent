@@ -175,7 +175,7 @@ export function deriveReasoning(
   // Joined and emptied as the AI SDK's reasoningText is.
   const reasoning = parts.map((part) => part.text).join("");
   return {
-    reasoning: reasoning || undefined,
+    ...(reasoning && { reasoning }),
     reasoningDetails: parts,
   };
 }
@@ -243,4 +243,29 @@ export function getProviderName(embeddingModel: ModelOrMetadata): string {
     return embeddingModel.split("/").at(0)!;
   }
   return embeddingModel.provider;
+}
+
+type AllowUndefined<T> = { [K in keyof T]: T[K] | undefined };
+
+/**
+ * Returns a copy of `value` without the keys whose value is `undefined`.
+ *
+ * With `exactOptionalPropertyTypes` on, `{ userId: maybeUndefined }` does not
+ * fit a field declared `userId?: string`. Wrapping the object literal in this
+ * call makes it fit, and matches what Convex does when it serializes the
+ * object: it drops `undefined` fields. `NoInfer` makes TypeScript take `T` from
+ * the place the result is used, so the literal is still checked against the
+ * type it is being built for.
+ */
+export function omitUndefined<T extends object>(
+  value: NoInfer<AllowUndefined<T>>,
+): T {
+  // The spread copies symbol keys too, as `{ ...value }` did before the wrap.
+  // `Object.entries` would drop them, and tool contexts carry their
+  // generation state under the `GENERATION` symbol.
+  const result: Record<PropertyKey, unknown> = { ...value };
+  for (const key of Reflect.ownKeys(result)) {
+    if (result[key] === undefined) delete result[key];
+  }
+  return result as T;
 }

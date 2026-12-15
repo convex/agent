@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { v } from "convex/values";
-import { stepCountIs, tool, type ToolSet } from "ai";
+import { stepCountIs, type ToolSet } from "ai";
 import { z } from "zod/v4";
 import {
   Agent,
@@ -14,12 +14,16 @@ import { app, components } from "./setup.test.js";
 import { mockModel, type MockLanguageModel } from "./mockModel.js";
 
 const locationInput = z.object({ precise: z.boolean() });
-// Built from `tool` so each test can fail on its own where `createTool`
-// rejects a tool without `execute`.
-const getLocation = tool({
+// Not built from `createTool`, so each test can fail on its own where
+// `createTool` rejects a tool without `execute`. Written as a plain object
+// typed `ToolSet[string]` rather than with ai's `tool`: `tool` returns its
+// argument unchanged, but types a tool without `execute` as
+// `execute?: never`, which `ToolSet` rejects under
+// `exactOptionalPropertyTypes`.
+const getLocation: ToolSet[string] = {
   description: "Get the user's location from their browser",
   inputSchema: locationInput,
-});
+};
 
 const executed: string[] = [];
 const deleteFile = createTool({
@@ -36,17 +40,17 @@ const lookup = createTool({
   execute: async (_ctx, { q }) => `Found ${q}`,
 });
 
-const askName = tool({
+const askName: ToolSet[string] = {
   description: "Ask the user's name",
   inputSchema: z.object({}),
-});
-const webSearch = tool({
+};
+const webSearch: ToolSet[string] = {
   type: "provider",
   id: "test.web_search",
   args: {},
   isProviderExecuted: true,
   inputSchema: z.object({}),
-});
+};
 
 const tools = { getLocation, askName, deleteFile, lookup };
 const toolsByName: Record<string, ToolSet[string]> = {

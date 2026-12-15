@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { beforeEach, expect, test, vi } from "vitest";
 import { ConvexError, v } from "convex/values";
 import {
@@ -16,7 +17,6 @@ import {
 import {
   stepCountIs,
   streamText,
-  tool,
   type StepResult,
   type Tool,
   type ToolCallRepairFunction,
@@ -55,9 +55,12 @@ type Ids = {
 };
 /** A generation's args with the turn's handle, as the default job passes it. */
 const turnOf = (ids: Partial<Ids>) =>
-  ({ promptMessageId: ids.promptMessageId, [TURN]: ids.turn }) as {
-    promptMessageId?: string;
-  };
+  ({
+    ...(ids.promptMessageId !== undefined && {
+      promptMessageId: ids.promptMessageId,
+    }),
+    [TURN]: ids.turn,
+  }) as { promptMessageId?: string };
 const usage = {
   inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
   outputTokens: { total: 1, text: 1, reasoning: 0 },
@@ -199,6 +202,11 @@ function around<T extends Tool>(
     },
   } as T;
 }
+// A tool without `execute`, checked against `ToolSet[string]`. ai's `tool`
+// returns its argument unchanged too, but types such a tool as
+// `execute?: never`, which `ToolSet` rejects under
+// `exactOptionalPropertyTypes`.
+const clientTool = (definition: ToolSet[string]) => definition;
 // Holds the next approved place before it runs, while a test races it.
 let holding: { began: () => void; opened: Promise<void> } | undefined;
 // A schema whose output its own input check refuses.
@@ -255,7 +263,7 @@ const tools = {
     mutation: whoRef,
   }),
   // A client tool: the app answers its call with addToolOutput.
-  ask: tool({ inputSchema: z.object({}) }),
+  ask: clientTool({ inputSchema: z.object({}) }),
 };
 // The default job's model: its steps, in the order its calls take them.
 const steps: Step[] = [];
@@ -391,7 +399,7 @@ function crashOnce() {
 async function stream(ctx: ActionCtx, ids: Partial<Ids>, model: MockModel) {
   const r = await chat.streamText(
     ctx,
-    { threadId: ids.threadId },
+    omitUndefined({ threadId: ids.threadId }),
     { ...turnOf(ids), model },
     deltas,
   );
@@ -414,16 +422,19 @@ async function sent(
 ) {
   const t = createTest();
   const threadId = await t.mutation((ctx) =>
-    createThread(ctx, components.agent, { userId: users.owner }),
+    createThread(ctx, components.agent, omitUndefined({ userId: users.owner })),
   );
   jobs.set(threadId, job);
   const { messageId } = await t.mutation((ctx) =>
-    chat.saveMessage(ctx, {
-      threadId,
-      userId: users.sender,
-      prompt: "Go.",
-      generate,
-    }),
+    chat.saveMessage(
+      ctx,
+      omitUndefined({
+        threadId,
+        userId: users.sender,
+        prompt: "Go.",
+        generate,
+      }),
+    ),
   );
   const ids = { threadId, promptMessageId: messageId };
   const docs = async () =>
@@ -1002,7 +1013,7 @@ test.each([
       (
         await chat.streamText(
           ctx,
-          { threadId: ids.threadId },
+          omitUndefined({ threadId: ids.threadId }),
           { ...turnOf(ids), model, repairToolCall },
           deltas,
         )
@@ -1047,7 +1058,7 @@ test("a replayed call its repair left invalid sends the next real step the promp
     (
       await chat.streamText(
         ctx,
-        { threadId: ids.threadId },
+        omitUndefined({ threadId: ids.threadId }),
         { ...turnOf(ids), model, repairToolCall },
         deltas,
       )
@@ -1289,10 +1300,10 @@ test("a job that swallows a failed next step whose failure report also failed le
   job.push(async (ctx, ids) => {
     const cut: ActionCtx = {
       ...ctx,
-      runMutation: ((ref, args) =>
+      runMutation: ((ref, ...rest) =>
         down
           ? Promise.reject(new Error("Connection lost"))
-          : ctx.runMutation(ref, args)) as ActionCtx["runMutation"],
+          : ctx.runMutation(ref, ...rest)) as ActionCtx["runMutation"],
     };
     const r = await chat.streamText(
       cut,
@@ -1894,7 +1905,7 @@ test("a plain generation's client tool call at a waiting turn's prompt doesn't h
       {
         promptMessageId: s.ids.promptMessageId,
         model: scripted(toolStep([{ id: "q", tool: "ask" }])),
-        tools: { ask: tool({ inputSchema: z.object({}) }) },
+        tools: { ask: clientTool({ inputSchema: z.object({}) }) },
       },
     );
     await r.consumeStream();
@@ -2044,11 +2055,14 @@ async function askingTwo() {
   await s.drain();
   const decide = (approvalId: string, generate?: GenerateAction) =>
     s.t.mutation((ctx) =>
-      chat.approveToolCall(ctx, {
-        threadId: s.ids.threadId,
-        approvalId,
-        generate,
-      }),
+      chat.approveToolCall(
+        ctx,
+        omitUndefined({
+          threadId: s.ids.threadId,
+          approvalId,
+          generate,
+        }),
+      ),
     );
   return { ...s, ids: s.ids, approvals: approvalsOf(await s.docs()), decide };
 }
@@ -3485,7 +3499,7 @@ test("a continuation that dies after its approved mutation committed, then a ret
     };
   const clientPlace = {
     ...tools,
-    approvedPlace: tool({ inputSchema: z.object({ item: z.string() }) }),
+    approvedPlace: clientTool({ inputSchema: z.object({ item: z.string() }) }),
   };
   job.push(
     run(scripted(asking)),

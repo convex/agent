@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 /// <reference types="vite/client" />
 
 import { convexTest, defineTestApp } from "convex-test";
@@ -1738,15 +1739,18 @@ describe("recovering an ended reply's streamed text", () => {
         const docs = await ctx.runQuery(agent.messages.getMessagesByIds, {
           messageIds: messages.map((m) => m.messageId),
         });
-        await ctx.db.insert("reports", {
-          by,
-          messages: messages.map((m, i) => ({
-            messageId: m.messageId,
-            kind: m.kind,
-            status: m.status,
-            text: docs[i]?.text?.length ?? 0,
-          })),
-        });
+        await ctx.db.insert(
+          "reports",
+          omitUndefined({
+            by,
+            messages: messages.map((m, i) => ({
+              messageId: m.messageId,
+              kind: m.kind,
+              status: m.status,
+              text: docs[i]?.text?.length ?? 0,
+            })),
+          }),
+        );
         return null;
       },
     });
@@ -2848,12 +2852,15 @@ describe("abandoning a save whose prompt was deleted (issue #300)", () => {
     });
     const promptMessageId = messages[0]._id as Id<"messages">;
     const save = (abandonIfPromptMissing?: boolean) =>
-      t.mutation(api.messages.addMessages, {
-        threadId,
-        promptMessageId,
-        abandonIfPromptMissing,
-        messages: [{ message: { role: "assistant", content: "answer" } }],
-      });
+      t.mutation(
+        api.messages.addMessages,
+        omitUndefined({
+          threadId,
+          promptMessageId,
+          abandonIfPromptMissing,
+          messages: [{ message: { role: "assistant", content: "answer" } }],
+        }),
+      );
 
     await expect(save()).rejects.toThrow(
       `Parent message ${promptMessageId} not found`,
@@ -3171,11 +3178,14 @@ describe("a new turn's order (issue #557)", () => {
         },
       );
       const reads = await messageReads(() =>
-        t.mutation(api.messages.addMessages, {
-          threadId,
-          order,
-          messages: [{ message: { role: "user", content: "new" } }],
-        }),
+        t.mutation(
+          api.messages.addMessages,
+          omitUndefined({
+            threadId,
+            order,
+            messages: [{ message: { role: "user", content: "new" } }],
+          }),
+        ),
       );
       expect(reads.filter((r) => r.from <= underWay[0]!.order)).toEqual([]);
     },
@@ -3332,7 +3342,11 @@ describe("listing a thread's messages", () => {
       const page = await t.query(api.messages.listMessagesByThreadId, {
         threadId,
         order: "desc",
-        paginationOpts: { numItems: 100, cursor, endCursor },
+        paginationOpts: {
+          numItems: 100,
+          cursor,
+          ...(endCursor !== undefined && { endCursor }),
+        },
       });
       expect(getConvexSize(page)).toBeLessThanOrEqual(16 * 1024 * 1024);
       return page;
@@ -3419,7 +3433,11 @@ describe("listing a thread's messages", () => {
       t.query(api.messages.listMessagesByThreadId, {
         threadId,
         order: "desc",
-        paginationOpts: { numItems: 100, cursor, endCursor },
+        paginationOpts: {
+          numItems: 100,
+          cursor,
+          ...(endCursor !== undefined && { endCursor }),
+        },
       });
 
     // Each status and tool lane is read ahead, so the first message reads
@@ -3516,12 +3534,15 @@ describe("context reads treat another thread's message like a missing one", () =
     const { t, threadId, ownLater, foreign, missing } = await setup();
     const search = (targetMessageId: Id<"messages">, text?: string) =>
       outcome(
-        t.query(api.messages.textSearch, {
-          threadId,
-          targetMessageId,
-          text,
-          limit: 10,
-        }),
+        t.query(
+          api.messages.textSearch,
+          omitUndefined({
+            threadId,
+            targetMessageId,
+            text,
+            limit: 10,
+          }),
+        ),
       );
 
     expect(await search(ownLater)).toMatchObject([{ text: "apples one" }]);

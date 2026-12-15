@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import {
   embedMany as embedMany_,
   type EmbeddingModel,
@@ -165,14 +166,17 @@ export async function fetchRecentAndSearchMessages(
   // read even when no recent messages are.
   if (threadId && (numItems > 0 || targetMessageId)) {
     const fetchRecentPage = (numItems: number, cursor: string | null) =>
-      ctx.runQuery(component.messages.listMessagesByThreadId, {
-        threadId,
-        excludeToolMessages: opts.excludeToolMessages,
-        paginationOpts: { numItems, cursor },
-        upToAndIncludingMessageId: targetMessageId,
-        order: "desc",
-        statuses: ["success"],
-      });
+      ctx.runQuery(
+        component.messages.listMessagesByThreadId,
+        omitUndefined({
+          threadId,
+          excludeToolMessages: opts.excludeToolMessages,
+          paginationOpts: { numItems, cursor },
+          upToAndIncludingMessageId: targetMessageId,
+          order: "desc",
+          statuses: ["success"],
+        }),
+      );
     const windowSize = Math.max(numItems, 1);
     let recent = await fetchRecentPage(windowSize, null);
     const page = [...recent.page];
@@ -274,7 +278,7 @@ export async function fetchRecentAndSearchMessages(
       } else {
         const targetSearchFields = await ctx.runQuery(
           component.messages.getMessageSearchFields,
-          {
+          omitUndefined({
             messageId: targetMessageId,
             threadId,
             // Without a thread, the target is the user's, so a foreign id
@@ -282,7 +286,7 @@ export async function fetchRecentAndSearchMessages(
             searchAllMessagesForUserId: threadId
               ? searchAllMessagesForUserId
               : args.userId,
-          },
+          }),
         );
         text = targetSearchFields.text;
         embedding = targetSearchFields.embedding;
@@ -317,7 +321,7 @@ export async function fetchRecentAndSearchMessages(
     if (textSearch || vectorSearch) {
       const searchResults = await ctx.runAction(
         component.messages.searchMessages,
-        {
+        omitUndefined({
           searchAllMessagesForUserId,
           threadId: args.threadId,
           targetMessageId,
@@ -334,7 +338,7 @@ export async function fetchRecentAndSearchMessages(
             DEFAULT_VECTOR_SCORE_THRESHOLD,
           embedding,
           embeddingModel,
-        },
+        }),
       );
       // TODO: track what messages we used for context
       searchMessages = filterOutOrphanedToolMessages(
@@ -563,13 +567,15 @@ export async function embedMany(
     effectiveEmbeddingModel,
     "an embeddingModel (or textEmbeddingModel) is required to be set for vector search",
   );
-  const result = await embedMany_({
-    ...callSettings,
-    model: effectiveEmbeddingModel,
-    values,
-    abortSignal,
-    headers,
-  });
+  const result = await embedMany_(
+    omitUndefined({
+      ...callSettings,
+      model: effectiveEmbeddingModel,
+      values,
+      abortSignal,
+      headers,
+    }),
+  );
   if (usageHandler && result.usage) {
     await usageHandler(ctx, {
       userId,
@@ -645,7 +651,7 @@ export async function generateAndSaveEmbeddings(
           messageId: m._id,
           model: embeddings.model,
           table: "messages",
-          userId: m.userId,
+          ...(m.userId !== undefined && { userId: m.userId }),
           threadId: m.threadId,
           vector: embeddings.vectors[i]!,
         }))
@@ -724,30 +730,34 @@ export async function fetchPromptContext(
         ? extractText(args.messages.at(-1)!)
         : undefined;
   // If only a messageId is provided, this will add that message to the end.
-  const fetched = await fetchRecentAndSearchMessages(ctx, component, {
-    userId,
-    threadId,
-    targetMessageId: args.promptMessageId,
-    searchText,
-    contextOptions: args.contextOptions ?? {},
-    getEmbedding: async (text) => {
-      assert(
-        effectiveEmbeddingModel,
-        "An embeddingModel (or textEmbeddingModel) is required to be set on the Agent that you're doing vector search with",
-      );
-      return {
-        embedding: (
-          await embedMany(ctx, {
-            ...args,
-            userId,
-            values: [text],
-            embeddingModel: effectiveEmbeddingModel,
-          })
-        ).embeddings[0],
-        embeddingModel: effectiveEmbeddingModel,
-      };
-    },
-  });
+  const fetched = await fetchRecentAndSearchMessages(
+    ctx,
+    component,
+    omitUndefined({
+      userId,
+      threadId,
+      targetMessageId: args.promptMessageId,
+      searchText,
+      contextOptions: args.contextOptions ?? {},
+      getEmbedding: async (text) => {
+        assert(
+          effectiveEmbeddingModel,
+          "An embeddingModel (or textEmbeddingModel) is required to be set on the Agent that you're doing vector search with",
+        );
+        return {
+          embedding: (
+            await embedMany(ctx, {
+              ...args,
+              userId,
+              values: [text],
+              embeddingModel: effectiveEmbeddingModel,
+            })
+          ).embeddings[0],
+          embeddingModel: effectiveEmbeddingModel,
+        };
+      },
+    }),
+  );
 
   const kept = (docs: MessageDoc[]) =>
     skipped ? docs.filter((m) => !skipped.has(m._id)) : docs;
@@ -849,14 +859,14 @@ export async function fetchPromptContext(
     processedMessages = await inlineMessagesFiles(processedMessages);
   }
 
-  return {
+  return omitUndefined({
     messages: processedMessages,
     order: promptMessage?.order,
     stepOrder: promptMessage?.stepOrder,
     savedCalls: continuation?.savedCalls,
     decisions: keepsResults ? continuation?.decisions : undefined,
     approvalRequestMessageId: continuation?.requestMessageId,
-  };
+  });
 }
 
 // Read before the context handler runs and from copies, since the messages

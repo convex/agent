@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 /// <reference types="vite/client" />
 
 import { convexTest } from "convex-test";
@@ -47,12 +48,15 @@ describe("files", () => {
     });
     expect(fileId3).not.toBe(fileId);
     // Add the same file with undefined filename (should create a new entry)
-    const { fileId: fileId4 } = await t.mutation(api.files.addFile, {
-      storageId,
-      hash,
-      filename: undefined,
-      mimeType: "text/plain",
-    });
+    const { fileId: fileId4 } = await t.mutation(
+      api.files.addFile,
+      omitUndefined({
+        storageId,
+        hash,
+        filename: undefined,
+        mimeType: "text/plain",
+      }),
+    );
     expect(fileId4).not.toBe(fileId);
   });
 

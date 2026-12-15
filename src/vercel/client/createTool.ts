@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import type { JSONObject, LanguageModelV4Content } from "@ai-sdk/provider";
 import type {
   Context,
@@ -383,10 +384,13 @@ export function createTool<
           options,
           mutation,
           def.mutationArgs
-            ? def.mutationArgs(input, {
-                userId: ctx.userId,
-                threadId: ctx.threadId,
-              })
+            ? def.mutationArgs(
+                input,
+                omitUndefined({
+                  userId: ctx.userId,
+                  threadId: ctx.threadId,
+                }),
+              )
             : input,
         ) as Promise<OUTPUT>));
   if (!executeHandler && def.needsApproval) {
@@ -417,14 +421,20 @@ export function createTool<
   const t = tool<INPUT, OUTPUT, TOOL_CONTEXT>({
     type: "function",
     __acceptsCtx: true,
-    ctx: def.ctx,
-    description: def.description,
-    title: def.title,
-    providerOptions: def.providerOptions,
-    metadata: def.metadata,
+    ...(def.ctx !== undefined && { ctx: def.ctx }),
+    ...(def.description !== undefined && { description: def.description }),
+    ...(def.title !== undefined && { title: def.title }),
+    ...(def.providerOptions !== undefined && {
+      providerOptions: def.providerOptions,
+    }),
+    ...(def.metadata !== undefined && { metadata: def.metadata }),
     inputSchema,
-    contextSchema: def.contextSchema,
-    inputExamples: def.inputExamples,
+    ...(def.contextSchema !== undefined && {
+      contextSchema: def.contextSchema,
+    }),
+    ...(def.inputExamples !== undefined && {
+      inputExamples: def.inputExamples,
+    }),
     needsApproval(this: Tool<INPUT, OUTPUT, TOOL_CONTEXT>, input, options) {
       const needsApproval = def.needsApproval;
       if (!needsApproval || typeof needsApproval === "boolean")
@@ -439,7 +449,7 @@ export function createTool<
       }
       return needsApproval(getCtx(this), input, options);
     },
-    strict: def.strict,
+    ...(def.strict !== undefined && { strict: def.strict }),
     ...(executeHandler
       ? {
           execute: yieldsOutputs(executeHandler)
@@ -457,7 +467,9 @@ export function createTool<
             : withCtx,
         }
       : {}),
-    outputSchema: def.outputSchema,
+    ...(def.outputSchema !== undefined && {
+      outputSchema: def.outputSchema,
+    }),
   });
   if (mutation) {
     (t as { [MUTATION]?: true })[MUTATION] = true;
@@ -567,8 +579,10 @@ function callAtOf(
   const { threadId, turn, step } = generation;
   const args = {
     threadId,
-    turn: turn?.handle,
-    generation: turn?.generation,
+    ...(turn !== undefined && {
+      turn: turn.handle,
+      generation: turn.generation,
+    }),
     toolCallId: options.toolCallId,
   };
   if (approved !== undefined) {
@@ -770,7 +784,10 @@ export function wrapTools(
         output[name] = own;
         continue;
       }
-      const out: Tool = { ...own };
+      // A `ToolSet` value, not `Tool`: the AI SDK types a tool without an
+      // output as `outputSchema?: undefined`, which `Tool`'s `outputSchema?:
+      // FlexibleSchema` rejects under `exactOptionalPropertyTypes`.
+      const out: ToolSet[string] = { ...own };
       const reruns = !(MUTATION in tool);
       // A replayed call's toModelOutput is applied once.
       out.execute = (
@@ -1054,7 +1071,10 @@ export function replayedToolApproval(
     switch (replay.kind) {
       case "saved":
         if (replay.output.type === "execution-denied") {
-          return { type: "denied", reason: replay.output.reason };
+          return omitUndefined({
+            type: "denied",
+            reason: replay.output.reason,
+          });
         }
         return { type: "not-applicable" };
       case "deleted":

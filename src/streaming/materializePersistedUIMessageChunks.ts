@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 import {
   storedChunkOutput,
   storedRefsOf,
@@ -8,6 +9,7 @@ import {
   type Message,
   type MessageContentParts,
   type MessageWithMetadataInternal,
+  type ProviderOptions,
   type StreamMessage,
 } from "../validators.js";
 import { validate } from "convex-helpers/validators";
@@ -218,7 +220,9 @@ export function projectPersistedUIMessageChunkParts(
               toolCallId: part.toolCallId,
               toolName: getToolName(part),
               input,
-              providerExecuted: part.providerExecuted,
+              ...(part.providerExecuted !== undefined && {
+                providerExecuted: part.providerExecuted,
+              }),
               ...(part.callProviderMetadata
                 ? { providerOptions: part.callProviderMetadata }
                 : {}),
@@ -239,11 +243,13 @@ export function projectPersistedUIMessageChunkParts(
               ? { signature: part.approval.signature }
               : {}),
             ...(part.approval.inputSchemaInput !== undefined
-              ? {
+              ? omitUndefined<{
+                  providerOptions?: NonNullable<ProviderOptions>;
+                }>({
                   providerOptions: storeInputSchemaInput(
                     part.approval.inputSchemaInput,
                   ),
-                }
+                })
               : {}),
           });
         }
@@ -272,13 +278,15 @@ export function projectPersistedUIMessageChunkParts(
     const toolContent: ToolContentPart[] = [];
     for (const part of tools) {
       if (part.approval?.approved !== undefined) {
-        toolContent.push({
-          type: "tool-approval-response",
-          approvalId: part.approval.id,
-          approved: part.approval.approved,
-          reason: part.approval.reason,
-          providerExecuted: part.providerExecuted,
-        });
+        toolContent.push(
+          omitUndefined({
+            type: "tool-approval-response",
+            approvalId: part.approval.id,
+            approved: part.approval.approved,
+            reason: part.approval.reason,
+            providerExecuted: part.providerExecuted,
+          }),
+        );
       }
       if (
         part.state === "approval-responded" &&
@@ -320,21 +328,27 @@ export function projectPersistedUIMessageChunkParts(
       message.role === "tool" ||
       content.some((part) => part.type === "tool-call");
     const fileIds = referencedFileIds(message, fileRefs);
-    steps[step].push({
-      message,
-      status: metadata.status,
-      finishReason: hasToolCall ? "tool-calls" : "stop",
-      model: stream.model,
-      provider: stream.provider,
-      ...(providerMetadataValue
-        ? { providerMetadata: providerMetadataValue }
-        : {}),
-      sources,
-      ...(fileIds.length > 0
-        ? { fileIds: fileIds as MessageWithMetadataInternal["fileIds"] }
-        : {}),
-      ...(metadata.error !== undefined ? { error: metadata.error } : {}),
-    } satisfies MessageWithMetadataInternal);
+    steps[step].push(
+      omitUndefined({
+        message,
+        status: metadata.status,
+        finishReason: hasToolCall ? "tool-calls" : "stop",
+        model: stream.model,
+        provider: stream.provider,
+        ...(providerMetadataValue
+          ? { providerMetadata: providerMetadataValue }
+          : {}),
+        sources,
+        ...(fileIds.length > 0
+          ? {
+              fileIds: fileIds as NonNullable<
+                MessageWithMetadataInternal["fileIds"]
+              >,
+            }
+          : {}),
+        ...(metadata.error !== undefined ? { error: metadata.error } : {}),
+      }) satisfies MessageWithMetadataInternal,
+    );
   }
   return steps;
 }
@@ -351,17 +365,21 @@ function projectSources(parts: PersistedUIMessagePart[]) {
             sourceType: "url" as const,
             url: part.url,
             id: part.sourceId,
-            providerMetadata: part.providerMetadata,
-            title: part.title,
+            ...(part.providerMetadata !== undefined && {
+              providerMetadata: part.providerMetadata,
+            }),
+            ...(part.title !== undefined && { title: part.title }),
           }
         : {
             type: "source" as const,
             sourceType: "document" as const,
             mediaType: part.mediaType,
             id: part.sourceId,
-            providerMetadata: part.providerMetadata,
+            ...(part.providerMetadata !== undefined && {
+              providerMetadata: part.providerMetadata,
+            }),
             title: part.title,
-            filename: part.filename,
+            ...(part.filename !== undefined && { filename: part.filename }),
           },
     );
 }
@@ -421,10 +439,9 @@ function toolResult(
         : mode === "error-json"
           ? { type: "error-json" as const, value: raw ?? null }
           : validate(vToolResultOutput, raw)
-            ? (raw as Extract<
-                MessageContentParts,
-                { type: "tool-result" }
-              >["output"])
+            ? (raw as NonNullable<
+                Extract<MessageContentParts, { type: "tool-result" }>["output"]
+              >)
             : typeof raw === "string"
               ? { type: "text" as const, value: raw }
               : { type: "json" as const, value: raw ?? null };

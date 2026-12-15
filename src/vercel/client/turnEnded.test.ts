@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { defineSchema, makeFunctionReference } from "convex/server";
 import { defineTestApp } from "convex-test";
@@ -207,11 +208,14 @@ async function sent(agent: Agent = heard, name: string = agent.options.name!) {
               : [],
           )
           .find((part) => part.type === "tool-approval-request")!;
-        return agent.approveToolCall(ctx, {
-          threadId,
-          approvalId,
-          generate: withGenerate ? generate : undefined,
-        });
+        return agent.approveToolCall(
+          ctx,
+          omitUndefined({
+            threadId,
+            approvalId,
+            generate: withGenerate ? generate : undefined,
+          }),
+        );
       }),
   };
 }

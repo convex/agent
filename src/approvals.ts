@@ -186,7 +186,7 @@ export async function planToolCallResponses(
           type: "tool-approval-response" as const,
           approvalId,
           approved,
-          reason,
+          ...(reason !== undefined && { reason }),
           ...(providerExecuted.has(approvalId)
             ? { providerExecuted: true }
             : {}),

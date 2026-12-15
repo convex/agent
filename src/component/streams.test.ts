@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 /// <reference types="vite/client" />
 
 import { convexTest } from "convex-test";
@@ -1154,12 +1155,15 @@ describe("plain streams with their pending message", () => {
         createStream: { format: "UIMessageChunk" },
       });
     const filled = await reply();
-    await t.mutation(api.messages.addMessages, {
-      threadId,
-      pendingMessageId: filled.messages[1]._id as Id<"messages">,
-      messages: [{ message: { role: "assistant", content: "Done." } }],
-      finishStreamId: filled.streamId,
-    });
+    await t.mutation(
+      api.messages.addMessages,
+      omitUndefined({
+        threadId,
+        pendingMessageId: filled.messages[1]._id as Id<"messages">,
+        messages: [{ message: { role: "assistant", content: "Done." } }],
+        finishStreamId: filled.streamId,
+      }),
+    );
     const failed = await reply();
     await t.mutation(api.messages.finalizeMessage, {
       messageId: failed.messages[1]._id as Id<"messages">,

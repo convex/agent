@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { describe, expect, test } from "vitest";
 import {
   Agent,
@@ -134,7 +135,7 @@ const replayStepsViaSaveStep = app.action({
         threadId,
         promptMessageId,
         step,
-        previousStep: args.withPreviousStep ? previousStep : undefined,
+        ...(args.withPreviousStep && previousStep && { previousStep }),
       });
       previousStep = step;
     }
@@ -195,10 +196,13 @@ const generateTextWithThread = app.action({
     storageOptions: v.optional(v.any()),
   },
   handler: async (ctx, args) => {
-    const { thread } = await agent.continueThread(ctx, {
-      threadId: args.threadId,
-      userId: args.userId,
-    });
+    const { thread } = await agent.continueThread(
+      ctx,
+      omitUndefined({
+        threadId: args.threadId,
+        userId: args.userId,
+      }),
+    );
     const result = await thread.generateText(
       { messages: args.messages },
       {
@@ -217,10 +221,13 @@ const generateObjectWithThread = app.action({
     prompt: v.string(),
   },
   handler: async (ctx, args) => {
-    const { thread } = await agent.continueThread(ctx, {
-      threadId: args.threadId,
-      userId: args.userId,
-    });
+    const { thread } = await agent.continueThread(
+      ctx,
+      omitUndefined({
+        threadId: args.threadId,
+        userId: args.userId,
+      }),
+    );
     const result = await thread.generateObject({
       prompt: args.prompt,
       schema: z.object({ hello: z.string() }),

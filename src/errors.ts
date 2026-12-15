@@ -1,3 +1,4 @@
+import { omitUndefined } from "./shared.js";
 const MAX_ERROR_LENGTH = 1024;
 
 export function errorToString(error: unknown): string {
@@ -18,10 +19,12 @@ function describeError(error: unknown): string {
       property(error, "error") ?? property(error, "data"),
     );
     return (
-      formatDetails({
-        message: nested.message ?? message,
-        code: nested.code,
-      }) ?? message
+      formatDetails(
+        omitUndefined({
+          message: nested.message ?? message,
+          code: nested.code,
+        }),
+      ) ?? message
     );
   }
 
@@ -80,7 +83,7 @@ function errorDetails(error: unknown): { message?: string; code?: string } {
     if (message && code) break;
     current = property(current, "error") ?? property(current, "data");
   }
-  return { message, code };
+  return omitUndefined({ message, code });
 }
 
 function property(value: object, key: string): unknown {

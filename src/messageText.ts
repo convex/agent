@@ -1,3 +1,4 @@
+import { omitUndefined } from "./shared.js";
 import { getDocumentSize } from "convex/values";
 import { extractText } from "./shared.js";
 import type { Message } from "./validators.js";
@@ -14,7 +15,7 @@ export function leaveOutText(
   text: string | undefined,
 ): { message: Message; textLengths?: number[] } {
   if (!text || text !== extractText(message)) {
-    return { message, textLengths: undefined };
+    return omitUndefined({ message, textLengths: undefined });
   }
   const textLengths: number[] = [];
   const content =
@@ -33,7 +34,7 @@ export function leaveOutText(
   const leftOut = { message: { ...message, content } as Message, textLengths };
   return getDocumentSize(leftOut) < getDocumentSize({ message })
     ? leftOut
-    : { message, textLengths: undefined };
+    : omitUndefined({ message, textLengths: undefined });
 }
 
 function changed(row: Doc<"messages">) {

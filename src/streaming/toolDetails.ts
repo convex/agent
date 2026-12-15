@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 import { NAMESPACE, readToolJsonText } from "./toolJson.js";
 
 type ProviderOptions = Record<string, Record<string, unknown>>;
@@ -68,12 +69,12 @@ export function savedToolDetails(part: object): ToolDetails {
     ...(toolMetadata != null
       ? { toolMetadata }
       : typeof stored?.toolMetadata === "string"
-        ? {
+        ? omitUndefined({
             toolMetadata: readToolJsonText(
               stored.toolMetadata,
               stored.toolMetadataEncoding === "convex" ? "convex" : true,
             ) as ToolDetails["toolMetadata"],
-          }
+          })
         : {}),
     ...(stored?.dynamic === true ? { dynamic: true } : {}),
   };

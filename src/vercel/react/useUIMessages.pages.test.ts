@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 // @vitest-environment jsdom
 import { act, renderHook } from "@testing-library/react";
 import { makeFunctionReference } from "convex/server";
@@ -93,22 +94,30 @@ function runQuery({ name, args }: { name: string; args: any }) {
       threadId: args.threadId,
       paginationOpts: args.paginationOpts,
     };
-    const paginated = await listMessages(ctx, components.agent, {
-      ...listArgs,
-      excludeToolMessages: name.includes("WithoutTools"),
-      statuses: name.includes("SuccessOnly")
-        ? ["success"]
-        : name.includes("WithoutFailed")
-          ? withoutFailed
+    const paginated = await listMessages(
+      ctx,
+      components.agent,
+      omitUndefined({
+        ...listArgs,
+        excludeToolMessages: name.includes("WithoutTools"),
+        statuses: name.includes("SuccessOnly")
+          ? ["success"]
+          : name.includes("WithoutFailed")
+            ? withoutFailed
+            : undefined,
+      }),
+    );
+    const streams = await syncStreams(
+      ctx,
+      components.agent,
+      omitUndefined({
+        ...args,
+        // What docs/streaming.mdx shows for a query that keeps ended streams.
+        includeStatuses: name.includes("AllStreams")
+          ? ["streaming", "aborted", "finished"]
           : undefined,
-    });
-    const streams = await syncStreams(ctx, components.agent, {
-      ...args,
-      // What docs/streaming.mdx shows for a query that keeps ended streams.
-      includeStatuses: name.includes("AllStreams")
-        ? ["streaming", "aborted", "finished"]
-        : undefined,
-    });
+      }),
+    );
     return name.includes("UIMessages")
       ? { ...paginated, page: toUIMessages(paginated.page), streams }
       : { ...paginated, streams };
@@ -337,11 +346,15 @@ function summarize(messages: UIMessage[]) {
 
 function renderUIMessages(shape: Shape, initialNumItems: number) {
   const hook = renderHook(() =>
-    useUIMessages(queries[shape] as never, { threadId } as never, {
-      initialNumItems,
-      stream: true as never,
-      statuses: shape.includes("WithoutFailed") ? withoutFailed : undefined,
-    }),
+    useUIMessages(
+      queries[shape] as never,
+      { threadId } as never,
+      omitUndefined({
+        initialNumItems,
+        stream: true as never,
+        statuses: shape.includes("WithoutFailed") ? withoutFailed : undefined,
+      }),
+    ),
   );
   return {
     sync: () => sync(hook.rerender),
@@ -507,7 +520,11 @@ describe("useUIMessages when a stream ends", () => {
         useUIMessages(
           queries.uiWithoutFailedAllStreams as never,
           { threadId } as never,
-          { initialNumItems: 10, stream: true as never, statuses },
+          omitUndefined({
+            initialNumItems: 10,
+            stream: true as never,
+            statuses,
+          }),
         ),
       {
         initialProps: { statuses: withoutFailed } as {
@@ -516,7 +533,7 @@ describe("useUIMessages when a stream ends", () => {
       },
     );
     const show = async (statuses?: MessageStatus[]) => {
-      await sync(() => hook.rerender({ statuses }));
+      await sync(() => hook.rerender(omitUndefined({ statuses })));
       return summarize(hook.result.current.results as UIMessage[]);
     };
     const stopped = [

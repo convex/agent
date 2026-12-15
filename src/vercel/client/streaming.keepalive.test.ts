@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { AsyncIterableStream } from "ai";
 import { getFunctionAddress } from "convex/server";
@@ -22,9 +23,12 @@ async function recordedStreamer(
   { failedHeartbeats = 0, created = false } = {},
 ) {
   const threadId = await createThread(ctx, components.agent, {});
-  const metadata = { threadId, order: 0, stepOrder: 0, format: undefined };
+  const stream = { threadId, order: 0, stepOrder: 0 };
+  // `DeltaStreamer` takes `format: undefined`; `streams.create` declares
+  // `format` with `v.optional`, so its args leave the key out.
+  const metadata = { ...stream, format: undefined };
   const streamId = created
-    ? await ctx.runMutation(components.agent.streams.create, metadata)
+    ? await ctx.runMutation(components.agent.streams.create, stream)
     : undefined;
   const calls: string[] = [];
   const heartbeats: number[] = [];
@@ -43,14 +47,14 @@ async function recordedStreamer(
   const streamer = new DeltaStreamer<string>(
     components.agent,
     { ...ctx, runMutation } as ActionCtx | MutationCtx,
-    {
+    omitUndefined({
       throttleMs: 0,
       abortSignal: undefined,
       compress: null,
       onAsyncAbort,
       finishHandledExternally: true,
       streamId,
-    },
+    }),
     metadata,
   );
   return { streamer, calls, heartbeats, onAsyncAbort };

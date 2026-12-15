@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import type { LanguageModelV3, LanguageModelV4 } from "@ai-sdk/provider";
 import type { InferToolOutput, Tool } from "ai";
 import { makeFunctionReference, type FunctionReference } from "convex/server";
@@ -75,7 +76,7 @@ outputOf(
   createTool({
     inputSchema: z.object({ item: z.string() }),
     mutation: place,
-    mutationArgs: ({ item }, { userId }) => ({ item, userId }),
+    mutationArgs: ({ item }, { userId }) => omitUndefined({ item, userId }),
   }),
 ).toEqualTypeOf<{ orderId: string }>();
 createTool({ inputSchema: z.object({ item: z.string() }), mutation: place });

@@ -53,10 +53,10 @@ test("returnImmediately observes a failed abort cleanup", async () => {
       const threadId = await createThread(ctx, components.agent);
       const failingCtx = {
         ...ctx,
-        runMutation: (async (reference, args) => {
+        runMutation: (async (reference, ...rest) => {
           const address = getFunctionAddress(reference);
           if (address.reference === abortRef.reference) throw failure;
-          const result = await ctx.runMutation(reference, args);
+          const result = await ctx.runMutation(reference, ...rest);
           if (address.reference === deltaRef.reference) firstDeltaWritten();
           return result;
         }) as typeof ctx.runMutation,
@@ -104,11 +104,11 @@ test("a failed background delta write is observed while the source is still open
       const deltaRef = getFunctionAddress(components.agent.streams.addDelta);
       const failingCtx = {
         ...ctx,
-        runMutation: (async (reference, args) => {
+        runMutation: (async (reference, ...rest) => {
           if (getFunctionAddress(reference).reference === deltaRef.reference) {
             throw new Error("addDelta failed");
           }
-          return ctx.runMutation(reference, args);
+          return ctx.runMutation(reference, ...rest);
         }) as typeof ctx.runMutation,
       };
       const streamer = new DeltaStreamer<string>(

@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 import {
   parsePartialJson,
   type UIDataTypes,
@@ -25,7 +26,7 @@ export function blankUIMessage<METADATA = unknown>(
   streamMessage: StreamMessage & { metadata?: METADATA },
   threadId: string,
 ): UIMessage<METADATA> {
-  return {
+  return omitUndefined({
     id: `stream:${streamMessage.streamId}`,
     key: `${threadId}-${streamMessage.order}-${streamMessage.stepOrder}`,
     order: streamMessage.order,
@@ -37,7 +38,7 @@ export function blankUIMessage<METADATA = unknown>(
     role: "assistant",
     parts: [],
     ...(streamMessage.metadata ? { metadata: streamMessage.metadata } : {}),
-  };
+  });
 }
 
 export function statusFromStreamStatus(
@@ -78,11 +79,11 @@ export async function applyUIMessageChunksIncremental<
   message: UIMessage<METADATA, DATA_PARTS, TOOLS>;
   streamState: IncrementalStreamState;
 }> {
-  let state: IncrementalStreamState = {
+  let state: IncrementalStreamState = omitUndefined({
     ...prev,
     parts: uiMessage.parts as PersistedUIMessagePart[],
     metadata: uiMessage.metadata,
-  };
+  });
   let chunks = newParts;
   const touchedToolCallIds = new Set<string>();
   for (;;) {

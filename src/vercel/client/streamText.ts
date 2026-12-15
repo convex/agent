@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import type {
   StreamTextResult,
   StreamTextTransform,
@@ -169,9 +170,9 @@ export async function streamText<
             // The stream ends with the generation, after the parts the AI SDK
             // still delivers once aborted.
             abortSignal: undefined,
-            streamId,
+            ...(streamId !== undefined && { streamId }),
           },
-          {
+          omitUndefined({
             threadId,
             userId,
             agentName: options?.agentName,
@@ -181,7 +182,7 @@ export async function streamText<
             format: "UIMessageChunk",
             order,
             stepOrder,
-          },
+          }),
         )
       : undefined;
 
@@ -229,7 +230,7 @@ export async function streamText<
     const chunk =
       streamer &&
       !skipped &&
-      toUIMessageChunk(part, { tools: args.tools, sendSources });
+      toUIMessageChunk(part, omitUndefined({ tools: args.tools, sendSources }));
     if (!chunk) return;
     // A generation aborted before its first part has no stream.
     if (!wroteAny && args.abortSignal?.aborted) return;
@@ -249,11 +250,13 @@ export async function streamText<
   ) => {
     writeRest();
     await streamer?.flushAndStopAccepting().catch(() => {});
-    await runStreamCleanup({
-      failCall: () => fail(reason, cause),
-      failStreamer: async () => streamer?.fail(reason),
-      onAbort,
-    });
+    await runStreamCleanup(
+      omitUndefined({
+        failCall: () => fail(reason, cause),
+        failStreamer: async () => streamer?.fail(reason),
+        onAbort,
+      }),
+    );
   };
   const endGeneration = (options?: Parameters<typeof call.end>[0]) =>
     call.end(options).catch(async (error) => {
@@ -298,12 +301,14 @@ export async function streamText<
       const writeFailed = streamer?.abortController.signal.aborted;
       // A stream something else stopped is still named, so the save ends its
       // reply as that stop left it.
-      await endGeneration({
-        finishStreamId:
-          writeFailed && !(streamer && abortedElsewhere(streamer))
-            ? undefined
-            : streamer?.streamId,
-      });
+      await endGeneration(
+        omitUndefined({
+          finishStreamId:
+            writeFailed && !(streamer && abortedElsewhere(streamer))
+              ? undefined
+              : streamer?.streamId,
+        }),
+      );
       // A failed last write aborted the stream, which the caller sees fail.
       if (writeFailed) {
         await streamer
@@ -399,8 +404,13 @@ export async function streamText<
     });
   };
 
+  // `startGeneration` returns `args` without a `prompt` key, but types it
+  // `prompt?: never` over `StreamingTextArgs`' `prompt?: ... | undefined`,
+  // which can't be cast to the AI SDK's args. Taking `prompt` out drops it
+  // from the type.
+  const { prompt: _prompt, ...aiArgs } = args;
   const result = streamTextAi<Tools, RUNTIME_CONTEXT, OUTPUT>({
-    ...args,
+    ...aiArgs,
     abortSignal: streamer
       ? AbortSignal.any(
           args.abortSignal
@@ -483,11 +493,11 @@ export async function streamText<
   });
   if (willAwaitStream) await ended;
 
-  const metadata: GenerationOutputMetadata = {
+  const metadata: GenerationOutputMetadata = omitUndefined({
     promptMessageId,
     order,
     savedMessages: call.getSavedMessages(),
     messageId: promptMessageId,
-  };
+  });
   return Object.assign(result, metadata);
 }

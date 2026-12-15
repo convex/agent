@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import {
   actionGeneric,
   mutationGeneric,
@@ -176,11 +177,11 @@ export function definePlaygroundQueries<DataModel extends GenericDataModel>(
       await validateApiKey(ctx, args.apiKey);
       const results = await ctx.runQuery(
         component.threads.listThreadsByUserId,
-        {
+        omitUndefined({
           userId: args.userId,
           paginationOpts: args.paginationOpts,
           order: "desc",
-        },
+        }),
       );
       return {
         ...results,
@@ -195,9 +196,13 @@ export function definePlaygroundQueries<DataModel extends GenericDataModel>(
             });
             return {
               ...thread,
-              lastAgentName: last?.agentName,
-              latestMessage: last?.text,
-              lastMessageAt: last?._creationTime,
+              ...(last?.agentName !== undefined && {
+                lastAgentName: last.agentName,
+              }),
+              ...(last?.text !== undefined && { latestMessage: last.text }),
+              ...(last?._creationTime !== undefined && {
+                lastMessageAt: last._creationTime,
+              }),
             };
           }),
         ),
@@ -229,7 +234,7 @@ export function definePlaygroundQueries<DataModel extends GenericDataModel>(
       });
       const streams = await syncStreams(ctx, component, args);
 
-      return { ...paginated, streams };
+      return { ...paginated, ...(streams !== undefined && { streams }) };
     },
     returns: vStreamMessagesReturnValue,
   });
@@ -245,11 +250,15 @@ export function definePlaygroundQueries<DataModel extends GenericDataModel>(
     },
     handler: async (ctx, args) => {
       await validateApiKey(ctx, args.apiKey);
-      const threadId = await createThread_(ctx, component, {
-        userId: args.userId,
-        title: args.title,
-        summary: args.summary,
-      });
+      const threadId = await createThread_(
+        ctx,
+        component,
+        omitUndefined({
+          userId: args.userId,
+          title: args.title,
+          summary: args.summary,
+        }),
+      );
       return { threadId };
     },
     returns: v.object({ threadId: v.string() }),
@@ -327,7 +336,11 @@ export function definePlaygroundActions<DataModel extends GenericDataModel>(
           ...(system ? { system } : {}),
           ...(messages ? { messages: messages.map(toModelMessage) } : {}),
         },
-        { contextOptions, storageOptions, saveStreamDeltas: true },
+        omitUndefined({
+          contextOptions,
+          storageOptions,
+          saveStreamDeltas: true,
+        }),
       );
       const outputMessages: MessageDoc[][] = [];
       for (const step of await steps) {
@@ -344,18 +357,20 @@ export function definePlaygroundActions<DataModel extends GenericDataModel>(
         );
         outputMessages.push(
           messages.map((messageWithMetadata, i) =>
-            withDerivedReasoning({
-              ...messageWithMetadata,
-              tool: isTool(messageWithMetadata.message),
-              text: extractText(messageWithMetadata.message),
-              status: "success",
-              providerMetadata: {},
-              threadId,
-              _id: crypto.randomUUID(),
-              _creationTime: Date.now(),
-              order: 0,
-              stepOrder: i + 1,
-            } satisfies MessageDoc),
+            withDerivedReasoning(
+              omitUndefined({
+                ...messageWithMetadata,
+                tool: isTool(messageWithMetadata.message),
+                text: extractText(messageWithMetadata.message),
+                status: "success",
+                providerMetadata: {},
+                threadId,
+                _id: crypto.randomUUID(),
+                _creationTime: Date.now(),
+                order: 0,
+                stepOrder: i + 1,
+              }) satisfies MessageDoc,
+            ),
           ),
         );
       }
@@ -386,14 +401,17 @@ export function definePlaygroundActions<DataModel extends GenericDataModel>(
         contextOptions.recentMessages =
           (contextOptions.recentMessages ?? 10) + 1;
       }
-      const messages = await agent.fetchContextMessages(ctx, {
-        userId: args.userId,
-        threadId: args.threadId,
-        targetMessageId,
-        searchText: args.searchText,
-        contextOptions: args.contextOptions,
-        messages: args.messages?.map(toModelMessage),
-      });
+      const messages = await agent.fetchContextMessages(
+        ctx,
+        omitUndefined({
+          userId: args.userId,
+          threadId: args.threadId,
+          targetMessageId,
+          searchText: args.searchText,
+          contextOptions: args.contextOptions,
+          messages: args.messages?.map(toModelMessage),
+        }),
+      );
       const targetMessageIndex = messages.findIndex(
         (m) => m._id === targetMessageId,
       );

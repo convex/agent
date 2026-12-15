@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 import { v, type Infer, type ObjectType } from "convex/values";
 import {
   decodeStoredValue,
@@ -196,13 +197,16 @@ function rowsAt(
   at: Pick<Doc<"messages">, "threadId" | "order">,
   afterStepOrder?: number,
 ) {
-  return orderedMessagesStream(ctx, {
-    threadId: at.threadId,
-    sortOrder: "asc",
-    startOrder: at.order,
-    startOrderBound: "eq",
-    afterStepOrder,
-  }).collect();
+  return orderedMessagesStream(
+    ctx,
+    omitUndefined({
+      threadId: at.threadId,
+      sortOrder: "asc",
+      startOrder: at.order,
+      startOrderBound: "eq",
+      afterStepOrder,
+    }),
+  ).collect();
 }
 
 /**
@@ -319,7 +323,7 @@ export async function markEnded(
   const hook = onSaveMessages ?? turn.onSaveMessages;
   await ctx.db.patch("turns", turn._id, {
     status: "ended",
-    outcome: { kind, reason, onSaveMessages: hook },
+    outcome: omitUndefined<Outcome>({ kind, reason, onSaveMessages: hook }),
     requestMessageId: undefined,
     continuation: undefined,
   });
@@ -550,7 +554,7 @@ async function endReturned(
   hook?: string,
 ) {
   const failure = turn.job.failure;
-  const how = { running: true, hook };
+  const how = { running: true, ...(hook !== undefined && { hook }) };
   // A failure no retry may run again is out of retries.
   const failed = turn.retries >= MAX_RETRIES ? "exhausted" : "failed";
   if (failure?.kind === "final") {
@@ -608,7 +612,7 @@ async function writerEnded(
   if (save && content!.length > 0) {
     return addMessagesHandler(
       ctx,
-      {
+      omitUndefined({
         ...save.args,
         createStream: undefined,
         onSaveMessages,
@@ -617,9 +621,9 @@ async function writerEnded(
           status: "failed" as const,
           error: reason,
         })),
-      },
+      }),
       undefined,
-      { turnId: turn._id, step: save.row.step },
+      omitUndefined({ turnId: turn._id, step: save.row.step }),
       save.row,
     );
   }
@@ -666,14 +670,14 @@ export async function generationFailed(
   else if (turn.status === "live") {
     const prior = turn.job.failure;
     await ctx.db.patch("turns", turn._id, {
-      job: {
+      job: omitUndefined({
         ...turn.job,
         failure:
           prior !== undefined && outranks(prior.kind, args.failure.kind)
             ? prior
             : args.failure,
         generation: undefined,
-      },
+      }),
     });
   }
 }
@@ -723,7 +727,7 @@ async function saveTurnStep(
     ctx,
     atPrompt(args, promptOf(turn)),
     undefined,
-    { turnId: turn._id, step, next },
+    omitUndefined({ turnId: turn._id, step, next }),
     pending,
   );
   // A save into a row something else failed fails every row it writes.
@@ -861,15 +865,18 @@ async function beginGeneration(
   }
   const streamId =
     args.createStream &&
-    (await createStream(ctx, {
-      ...args.createStream,
-      threadId: row.threadId,
-      userId: row.userId,
-      order: row.order,
-      stepOrder,
-      savedSteps: 0,
-      turnId: turn._id,
-    }));
+    (await createStream(
+      ctx,
+      omitUndefined({
+        ...args.createStream,
+        threadId: row.threadId,
+        userId: row.userId,
+        order: row.order,
+        stepOrder,
+        savedSteps: 0,
+        turnId: turn._id,
+      }),
+    ));
   if (args.failPendingSteps) {
     await reportSavedMessages(
       ctx,
@@ -897,11 +904,11 @@ async function beginGeneration(
     warnings: undefined,
   };
   await writeMessage(ctx, row, reopened);
-  return {
-    messages: [publicMessage({ ...row, ...reopened })],
+  return omitUndefined({
+    messages: [publicMessage(omitUndefined({ ...row, ...reopened }))],
     streamId,
     resume: { ...resume, steps },
-  };
+  });
 }
 
 /** A send with `generate`. Its turn becomes its prompt's answer. */
@@ -921,18 +928,21 @@ export async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
   let prompt: Pick<Doc<"messages">, "_id" | "order" | "status" | "embeddingId">;
   if (rest.messages.length > 0) {
     // A new message is the prompt, at its own order.
-    saved = await addMessagesHandler(ctx, {
-      ...rest,
-      order: rest.order ?? "next",
-      promptMessageId: undefined,
-    });
+    saved = await addMessagesHandler(
+      ctx,
+      omitUndefined({
+        ...rest,
+        order: rest.order ?? "next",
+        promptMessageId: undefined,
+      }),
+    );
     const last = saved.messages.at(-1)!;
-    prompt = {
+    prompt = omitUndefined({
       _id: last._id as Id<"messages">,
       order: last.order,
       status: last.status,
       embeddingId: last.embeddingId as Doc<"messages">["embeddingId"],
-    };
+    });
   } else {
     const doc = await getInScope(ctx, "messages", rest.promptMessageId!, {
       threadId: rest.threadId,
@@ -963,9 +973,15 @@ export async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
     ...(await openTurnsAt(ctx, rest.threadId, prompt.order)),
     ...waiting,
   ]) {
-    await endTurn(ctx, turn, "replaced", RESTARTING, {
-      hook: rest.onSaveMessages,
-    });
+    await endTurn(
+      ctx,
+      turn,
+      "replaced",
+      RESTARTING,
+      omitUndefined({
+        hook: rest.onSaveMessages,
+      }),
+    );
   }
   // Every live turn of the thread is read, at any order: a job that crashed
   // with no stream left to time out, before its begin or after its
@@ -988,25 +1004,30 @@ export async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
       });
     }
   }
+  const userId =
+    rest.userId || (await ctx.db.get("threads", rest.threadId))?.userId;
   const turn = {
     threadId: rest.threadId,
     order: prompt.order,
     promptMessageId: prompt._id,
     action: generate!,
-    userId: rest.userId || (await ctx.db.get("threads", rest.threadId))?.userId,
+    ...(userId !== undefined && { userId }),
   };
-  const turnId = await ctx.db.insert("turns", {
-    ...turn,
-    retries: 0,
-    onSaveMessages: rest.onSaveMessages,
-    status: "live",
-    attempt: 1,
-    job: {},
-    generations: 0,
-    nextStep: 1,
-    openStep: 0,
-    firstStep: 0,
-  });
+  const turnId = await ctx.db.insert(
+    "turns",
+    omitUndefined({
+      ...turn,
+      retries: 0,
+      onSaveMessages: rest.onSaveMessages,
+      status: "live",
+      attempt: 1,
+      job: {},
+      generations: 0,
+      nextStep: 1,
+      openStep: 0,
+      firstStep: 0,
+    }),
+  );
   const id = await schedule(ctx, turn, turnId, 1);
   await ctx.db.patch("turns", turnId, { job: { id } });
   await writeMessage(ctx, prompt, { turnPrompt: true, answer: turnId });
@@ -1082,7 +1103,12 @@ export const saveStep = mutation({
     if (args.pendingMessageId !== undefined && !pending) {
       throw new Error(REFUSED);
     }
-    return saveTurnStep(ctx, args, { turn, generation, step }, pending);
+    return saveTurnStep(
+      ctx,
+      args,
+      omitUndefined({ turn, generation, step }),
+      pending,
+    );
   },
 });
 
@@ -1158,9 +1184,15 @@ export async function retry(
   }
   if (turn.retries >= MAX_RETRIES) {
     const reason = turn.status === "ended" ? turn.outcome.reason : CRASHED;
-    await endTurn(ctx, turn, "exhausted", reason, {
-      hook: args.onSaveMessages,
-    });
+    await endTurn(
+      ctx,
+      turn,
+      "exhausted",
+      reason,
+      omitUndefined({
+        hook: args.onSaveMessages,
+      }),
+    );
     return false;
   }
   await runAgain(ctx, turn);
@@ -1179,14 +1211,18 @@ async function nextAttempt(
     Pick<
       Turn,
       | "action"
-      | "onSaveMessages"
       | "anchorMessageId"
       | "retries"
       | "firstStep"
       | "openStep"
       | "nextStep"
     >
-  >,
+  > & {
+    // `respond` passes `onSaveMessages: undefined` on purpose: spread over the
+    // stored turn in the `ctx.db.replace` below, it removes the turn's old
+    // hook, so a continuation named without a hook reports to none.
+    onSaveMessages?: string | undefined;
+  },
   delayMs = 0,
 ) {
   const attempt = turn.attempt + 1;
@@ -1202,13 +1238,20 @@ async function nextAttempt(
   // that names a field the new status doesn't have, even as undefined. Read
   // again so the replace keeps any write this mutation already made.
   const current = (await ctx.db.get("turns", turn._id))!;
-  await ctx.db.replace("turns", turn._id, {
-    ...everyStatusFields(current),
-    ...patch,
-    status: "live",
-    attempt,
-    job: { id },
-  });
+  await ctx.db.replace(
+    "turns",
+    turn._id,
+    // `omitUndefined` runs after the spreads, so `patch.onSaveMessages:
+    // undefined` still removes the stored hook, as `ctx.db.replace` did when
+    // it dropped the undefined field itself.
+    omitUndefined({
+      ...everyStatusFields(current),
+      ...patch,
+      status: "live",
+      attempt,
+      job: { id },
+    }),
+  );
 }
 
 /**
@@ -1270,10 +1313,16 @@ export async function endTurnsDeleted(
     // The request a waiting turn waits on, by its own row: a decision's
     // delete leaves its call undecided, and the turn waiting.
     if (!row || turn.status === "live" || row._id === turn.requestMessageId) {
-      await endTurn(ctx, turn, "deleted", "Message deleted", {
-        stop: true,
-        hook: onSaveMessages,
-      });
+      await endTurn(
+        ctx,
+        turn,
+        "deleted",
+        "Message deleted",
+        omitUndefined({
+          stop: true,
+          hook: onSaveMessages,
+        }),
+      );
     }
   }
 }
@@ -1374,7 +1423,7 @@ export async function respond(
     turn?.status === "waiting" && turn.requestMessageId === request._id;
   const saved = await addMessagesHandler(
     ctx,
-    {
+    omitUndefined({
       threadId: args.threadId,
       agentName: args.agentName,
       promptMessageId: request._id,
@@ -1387,7 +1436,7 @@ export async function respond(
           : { message: args.message }) as Args["messages"][number],
       ],
       onSaveMessages: args.onSaveMessages,
-    },
+    }),
     undefined,
     awaited ? { turnId: turn._id, step: request.step! } : undefined,
   );
@@ -1403,7 +1452,12 @@ export async function respond(
   );
   const allAnswered = stepWaits(stepRows).kind === "answered";
   const continuation = args.generate
-    ? { action: args.generate, onSaveMessages: args.onSaveMessages }
+    ? {
+        action: args.generate,
+        ...(args.onSaveMessages !== undefined && {
+          onSaveMessages: args.onSaveMessages,
+        }),
+      }
     : awaited
       ? turn.continuation
       : undefined;
@@ -1415,22 +1469,31 @@ export async function respond(
   }
   if (!awaited) {
     if (args.generate) {
-      await send(ctx, {
-        threadId: args.threadId,
-        promptMessageId: messageId,
-        messages: [],
-        userId: turn?.userId,
-        generate: args.generate,
-        onSaveMessages: args.onSaveMessages,
-      } as Args);
+      await send(
+        ctx,
+        omitUndefined({
+          threadId: args.threadId,
+          promptMessageId: messageId,
+          messages: [],
+          userId: turn?.userId,
+          generate: args.generate,
+          onSaveMessages: args.onSaveMessages,
+        }) as Args,
+      );
     }
     return { messageId };
   }
   if (!continuation) {
     // The app continues it, as without durability: nothing answered it.
-    await endTurn(ctx, turn, "stopped", UNDECIDED, {
-      hook: args.onSaveMessages,
-    });
+    await endTurn(
+      ctx,
+      turn,
+      "stopped",
+      UNDECIDED,
+      omitUndefined({
+        hook: args.onSaveMessages,
+      }),
+    );
     return { messageId };
   }
   // A new segment: its own attempts, retries and first step, open.

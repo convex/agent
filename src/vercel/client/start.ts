@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { loadStoredToolOutputs } from "../mapping.js";
 import {
   asSchema,
@@ -183,6 +184,9 @@ export async function startGeneration<
    * and provide functions to save the steps, abort the generation, and more.
    * The type of the arguments returned infers from the type of the arguments
    * you pass here.
+   *
+   * Each optional field allows `undefined`, as `AgentPrompt` and the AI SDK's
+   * own args do, so the args of `generateText` and `streamText` fit.
    */
   args: T & {
     /**
@@ -191,7 +195,7 @@ export async function startGeneration<
      * This is useful if you want to first save a user message, then use it as
      * the prompt for the LLM call in another call.
      */
-    promptMessageId?: string;
+    promptMessageId?: string | undefined;
     /**
      * The model to use for the LLM calls. This will override the model specified
      * in the Agent constructor.
@@ -201,12 +205,12 @@ export async function startGeneration<
      * The tools to use for the tool calls. This will override tools specified
      * in the Agent constructor or createThread / continueThread.
      */
-    tools?: Tools;
+    tools?: Tools | undefined;
     /**
      * The single prompt message to use for the LLM call. This will be the
      * last message in the context. If it's a string, it will be a user role.
      */
-    prompt?: string | (ModelMessage | Message)[];
+    prompt?: string | (ModelMessage | Message)[] | undefined;
     /**
      * If provided alongside prompt, the ordering will be:
      * 1. system prompt
@@ -216,23 +220,24 @@ export async function startGeneration<
      * 5. prompt messages, including those already on the same `order` as
      *   the promptMessageId message, if provided.
      */
-    messages?: (ModelMessage | Message)[];
-    instructions?: Instructions;
+    messages?: (ModelMessage | Message)[] | undefined;
+    instructions?: Instructions | undefined;
     /** @deprecated Use instructions. */
-    system?: Instructions;
-    allowSystemInMessages?: boolean;
+    system?: Instructions | undefined;
+    allowSystemInMessages?: boolean | undefined;
     /**
      * The abort signal to be passed to the LLM call. If triggered, the pending
      * message is marked as failed where the AI SDK stops for it. If the
      * generation is asynchronously aborted, it will trigger this signal when
      * detected.
      */
-    abortSignal?: AbortSignal;
-    runtimeContext?: RUNTIME_CONTEXT;
+    abortSignal?: AbortSignal | undefined;
+    runtimeContext?: RUNTIME_CONTEXT | undefined;
     stopWhen?:
       | StopCondition<Tools, RUNTIME_CONTEXT>
-      | Array<StopCondition<Tools, RUNTIME_CONTEXT>>;
-    _internal?: { generateId?: IdGenerator };
+      | Array<StopCondition<Tools, RUNTIME_CONTEXT>>
+      | undefined;
+    _internal?: { generateId?: IdGenerator | undefined } | undefined;
   },
   {
     threadId,
@@ -306,7 +311,7 @@ export async function startGeneration<
     // The caller runs the AI SDK itself, and may run it more than once, so its
     // generation always runs.
     { ...args, regenerate: true },
-    { threadId, endsFromHooks, ...opts },
+    omitUndefined({ threadId, endsFromHooks, ...opts }),
     _operation,
   );
   return { ...call, fail: (reason) => fail(reason) };
@@ -314,7 +319,7 @@ export async function startGeneration<
 
 type ReplyArgs = {
   prompt?: unknown;
-  messages?: unknown[];
+  messages?: unknown[] | undefined;
   replyKey?: string;
   output?: unknown;
   schema?: unknown;
@@ -403,11 +408,9 @@ function objectModelText(saved: string, { output }: { output?: unknown }) {
   return saved;
 }
 
-// `| undefined` matches the stored `tool-approval-request` part this is read
-// from, whose `signature` comes from `v.optional`.
 export type SavedApproval = {
   approvalId: string;
-  signature?: string | undefined;
+  signature?: string;
 };
 
 /** The approval requests the replayed rows saved, by their toolCallId. */
@@ -747,37 +750,45 @@ export async function startTurnGeneration<
   const replyKey = reply?.key;
   const { promptMessageId, pendingMessage, savedMessages, streamId, resume } =
     threadId && saveMessages !== "none"
-      ? await saveInputMessages(ctx, component, {
-          ...opts,
-          onSaveMessagesHandle: onSaveMessages,
-          userId,
-          threadId,
-          prompt: args.prompt,
-          messages: args.messages,
-          promptMessageId: args.promptMessageId,
-          storageOptions: { saveMessages },
-          generationId,
-          replyKey,
-          reuseReply: regenerate ? undefined : replyKey,
-          replaceReply:
-            regenerate && reply
-              ? {
-                  key: reply.key,
-                  // A reply without a key can't be told from a follow-up's.
-                  legacyAgentName: reply.agentOnly ? opts.agentName : undefined,
-                }
-              : undefined,
-          turn: turnHandle,
-          createStream: opts.createStream && {
-            ...opts.createStream,
-            // This client saves each tool result as a row of its own.
-            toolResultRows: "perResult" as const,
-            agentName: opts.agentName,
-            model: getModelName(model),
-            provider: getProviderName(model),
-            providerOptions,
-          },
-        }).catch(async (error: unknown) => {
+      ? await saveInputMessages(
+          ctx,
+          component,
+          omitUndefined({
+            ...opts,
+            onSaveMessagesHandle: onSaveMessages,
+            userId,
+            threadId,
+            prompt: args.prompt,
+            messages: args.messages,
+            promptMessageId: args.promptMessageId,
+            storageOptions: { saveMessages },
+            generationId,
+            replyKey,
+            reuseReply: regenerate ? undefined : replyKey,
+            replaceReply:
+              regenerate && reply
+                ? omitUndefined({
+                    key: reply.key,
+                    // A reply without a key can't be told from a follow-up's.
+                    legacyAgentName: reply.agentOnly
+                      ? opts.agentName
+                      : undefined,
+                  })
+                : undefined,
+            turn: turnHandle,
+            createStream:
+              opts.createStream &&
+              omitUndefined({
+                ...opts.createStream,
+                // This client saves each tool result as a row of its own.
+                toolResultRows: "perResult" as const,
+                agentName: opts.agentName,
+                model: getModelName(model),
+                provider: getProviderName(model),
+                providerOptions,
+              }),
+          }),
+        ).catch(async (error: unknown) => {
           if (opts.createStream)
             await abortBeforeStart(args, generationId, error);
           throw error;
@@ -807,22 +818,28 @@ export async function startTurnGeneration<
     const result = { status: "failed" as const, error: errorToString(error) };
     switch (opened.kind) {
       case "generation":
-        await ctx.runMutation(component.messages.finalizeGeneration, {
-          threadId: threadId!,
-          order: opened.order,
-          generationId: opened.generationId,
-          generation: opened.generation,
-          result,
-          onSaveMessages,
-          failure: failureOf(error),
-        });
+        await ctx.runMutation(
+          component.messages.finalizeGeneration,
+          omitUndefined({
+            threadId: threadId!,
+            order: opened.order,
+            generationId: opened.generationId,
+            generation: opened.generation,
+            result,
+            onSaveMessages,
+            failure: failureOf(error),
+          }),
+        );
         break;
       case "reply":
-        await ctx.runMutation(component.messages.finalizeMessage, {
-          messageId: opened.messageId,
-          result,
-          onSaveMessages,
-        });
+        await ctx.runMutation(
+          component.messages.finalizeMessage,
+          omitUndefined({
+            messageId: opened.messageId,
+            result,
+            onSaveMessages,
+          }),
+        );
         break;
       case "nothing":
         break;
@@ -877,7 +894,7 @@ export async function startTurnGeneration<
       plan !== undefined
         ? await recordedOutputs(
             ctx,
-            { component, threadId: threadId!, turn },
+            omitUndefined({ component, threadId: threadId!, turn }),
             plan,
             openStep,
           )
@@ -940,11 +957,15 @@ export async function startTurnGeneration<
     finishStreamId?: string,
   ) => {
     if (held === undefined) return;
-    const stoppedBy = await persist(held, createPendingMessage, {
-      finishStreamId,
-      error: held.error,
-      content: held.content,
-    });
+    const stoppedBy = await persist(
+      held,
+      createPendingMessage,
+      omitUndefined({
+        finishStreamId,
+        error: held.error,
+        content: held.content,
+      }),
+    );
     if (stoppedBy !== undefined) throw new Error(stoppedBy);
   };
   const pendingMessageNow = async (): Promise<{
@@ -954,10 +975,13 @@ export async function startTurnGeneration<
   }> => {
     const now = pending;
     if (now.kind === "none") return {};
-    const [replaced] = await ctx.runQuery(component.messages.getMessagesByIds, {
-      messageIds: [now.messageId],
-      threadId,
-    });
+    const [replaced] = await ctx.runQuery(
+      component.messages.getMessagesByIds,
+      omitUndefined({
+        messageIds: [now.messageId],
+        threadId,
+      }),
+    );
     // Something else failed it, like a retry: the generation fails with its
     // error, as a save into it would.
     if (replaced?.status === "failed") {
@@ -1010,22 +1034,32 @@ export async function startTurnGeneration<
         // A turn's generation reports its failure, with or without an open
         // row: its handle is on that row, whichever row that is.
         if (lost || turn) {
-          await ctx.runMutation(component.messages.finalizeGeneration, {
-            threadId: threadId!,
-            order: order!,
-            generationId,
-            generation: turn?.generation,
-            result,
-            onSaveMessages,
-            failure:
-              plan && failureOf(ended.cause, { executed: generation.executed }),
-          });
+          await ctx.runMutation(
+            component.messages.finalizeGeneration,
+            omitUndefined({
+              threadId: threadId!,
+              order: order!,
+              generationId,
+              generation: turn?.generation,
+              result,
+              onSaveMessages,
+              failure:
+                plan &&
+                failureOf(
+                  ended.cause,
+                  omitUndefined({ executed: generation.executed }),
+                ),
+            }),
+          );
         } else if (messageId) {
-          await ctx.runMutation(component.messages.finalizeMessage, {
-            messageId,
-            result,
-            onSaveMessages,
-          });
+          await ctx.runMutation(
+            component.messages.finalizeMessage,
+            omitUndefined({
+              messageId,
+              result,
+              onSaveMessages,
+            }),
+          );
         }
       }
       if (own !== undefined) throw own.error;
@@ -1055,7 +1089,7 @@ export async function startTurnGeneration<
   // A plain generation is one without a handle: nothing replays. An approval
   // continuation's approved calls run before its first step, recorded under
   // their claims when the step that requested them was a turn's.
-  const generation: GenerationState = {
+  const generation: GenerationState = omitUndefined({
     component,
     threadId: threadId!,
     turn,
@@ -1063,7 +1097,7 @@ export async function startTurnGeneration<
     repairs: new Map(),
     ran: new Set(),
     replay: { kind: "approved" },
-  };
+  });
   // The SDK's verdict on each repair: a call it refused is invalid.
   const contentOf = (step: StepResult<ToolSet, RUNTIME_CONTEXT>) =>
     acceptedContent(generation, (toolCallId) =>
@@ -1074,12 +1108,29 @@ export async function startTurnGeneration<
           !part.invalid,
       ),
     );
+  // `omitUndefined` copies with `Object.entries`, which skips the `GENERATION`
+  // symbol key, so only these four fields go through it. They replace the
+  // custom ctx's fields of the same name even when undefined, as they did
+  // when the literal set them to `undefined`.
+  type ToolCtxIds = Pick<
+    ToolCtx,
+    "userId" | "threadId" | "promptMessageId" | "agent"
+  >;
+  const {
+    userId: _ctxUserId,
+    threadId: _ctxThreadId,
+    promptMessageId: _ctxPromptMessageId,
+    agent: _ctxAgent,
+    ...actionCtx
+  } = ctx as GenericActionCtx<GenericDataModel> & CustomCtx & ToolCtxIds;
   const toolCtx = {
-    ...(ctx as GenericActionCtx<GenericDataModel> & CustomCtx),
-    userId,
-    threadId,
-    promptMessageId,
-    agent: opts.agentForToolCtx,
+    ...actionCtx,
+    ...omitUndefined<ToolCtxIds>({
+      userId,
+      threadId,
+      promptMessageId,
+      agent: opts.agentForToolCtx,
+    }),
     [GENERATION]: generation,
   } satisfies ToolCtx;
   const forText =
@@ -1340,7 +1391,11 @@ export async function startTurnGeneration<
           toSave.step,
           activeModel,
           responseMessagesToSave,
-          { tools, savedCalls, modelInputs: modelInputsOf(content) },
+          omitUndefined({
+            tools,
+            savedCalls,
+            modelInputs: modelInputsOf(content),
+          }),
         );
       }
       if (error !== undefined) {
@@ -1384,16 +1439,22 @@ export async function startTurnGeneration<
           // A turn's generation saves its open step under its handle and
           // number; a plain generation saves messages.
           return turn
-            ? ctx.runMutation(component.generations.saveStep, {
-                ...save,
-                turn: turn.handle,
-                generation: turn.generation,
-                step,
-              })
-            : ctx.runMutation(component.messages.addMessages, {
-                ...save,
-                idempotencyKey: `${generationId}:${number}`,
-              });
+            ? ctx.runMutation(
+                component.generations.saveStep,
+                omitUndefined({
+                  ...save,
+                  turn: turn.handle,
+                  generation: turn.generation,
+                  step,
+                }),
+              )
+            : ctx.runMutation(
+                component.messages.addMessages,
+                omitUndefined({
+                  ...save,
+                  idempotencyKey: `${generationId}:${number}`,
+                }),
+              );
         },
       );
       const opened = (saved.resume as { step?: number } | undefined)?.step;
@@ -1453,27 +1514,33 @@ export async function startTurnGeneration<
   const report = async <TOOLS extends ToolSet>(toSave: ToSave<TOOLS>) => {
     const output = "object" in toSave ? toSave.object : toSave.step;
     if (opts.rawRequestResponseHandler) {
-      await opts.rawRequestResponseHandler(ctx, {
-        userId,
-        threadId,
-        agentName: opts.agentName,
-        request: output.request,
-        response: output.response,
-        promptMessageId,
-      });
+      await opts.rawRequestResponseHandler(
+        ctx,
+        omitUndefined({
+          userId,
+          threadId,
+          agentName: opts.agentName,
+          request: output.request,
+          response: output.response,
+          promptMessageId,
+        }),
+      );
     }
     if (opts.usageHandler && output.usage) {
       const usageModel = resolveUsageModel(toSave, activeModel);
-      await opts.usageHandler(ctx, {
-        userId,
-        threadId,
-        agentName: opts.agentName,
-        model: getModelName(usageModel),
-        provider: getProviderName(usageModel),
-        usage: output.usage,
-        providerMetadata: output.providerMetadata,
-        promptMessageId,
-      });
+      await opts.usageHandler(
+        ctx,
+        omitUndefined({
+          userId,
+          threadId,
+          agentName: opts.agentName,
+          model: getModelName(usageModel),
+          provider: getProviderName(usageModel),
+          usage: output.usage,
+          providerMetadata: output.providerMetadata,
+          promptMessageId,
+        }),
+      );
     }
   };
   return {
@@ -1498,11 +1565,14 @@ export async function startTurnGeneration<
         const { lastSaved } = gen;
         if (stepWaits(lastSaved).kind === "answered") {
           for (const message of lastSaved) {
-            await ctx.runMutation(component.messages.updateMessage, {
-              messageId: message._id,
-              patch: { status: "failed", error: errorToString(cause) },
-              onSaveMessages,
-            });
+            await ctx.runMutation(
+              component.messages.updateMessage,
+              omitUndefined({
+                messageId: message._id,
+                patch: { status: "failed", error: errorToString(cause) },
+                onSaveMessages,
+              }),
+            );
           }
         }
       }
@@ -1518,7 +1588,7 @@ export async function startTurnGeneration<
       }
       move({
         type: "stepEnded",
-        held: {
+        held: omitUndefined({
           step,
           responseMessages: [
             ...initialResponseMessages,
@@ -1526,7 +1596,7 @@ export async function startTurnGeneration<
           ],
           error,
           content: contentOf(step),
-        },
+        }),
       });
       initialResponseMessages = [];
       await report({ step });
@@ -1579,10 +1649,14 @@ export async function startTurnGeneration<
       const saved = (async () => {
         if (claims && "step" in toSave) await claims.answerRan();
         persisting = true;
-        return persist(toSave, createPendingMessage, {
-          finishStreamId,
-          content,
-        });
+        return persist(
+          toSave,
+          createPendingMessage,
+          omitUndefined({
+            finishStreamId,
+            content,
+          }),
+        );
       })();
       // Stopped elsewhere, or its prompt deleted, the generation fails, as
       // it does when a turn's step or the approved calls' results don't save.

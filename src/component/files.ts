@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import { mutation, type MutationCtx, query } from "./_generated/server.js";
 import { v } from "./schema.js";
@@ -69,16 +70,19 @@ export async function addFileHandler(
       storageId: existingFile.storageId,
     };
   }
-  const fileId = await ctx.db.insert("files", {
-    storageId: args.storageId,
-    hash: args.hash,
-    filename: args.filename,
-    mediaType,
-    mimeType: args.mimeType, // Keep for backwards compatibility
-    // We start out with it unused - when it's saved in a message we increment.
-    refcount: 0,
-    lastTouchedAt: Date.now(),
-  });
+  const fileId = await ctx.db.insert(
+    "files",
+    omitUndefined({
+      storageId: args.storageId,
+      hash: args.hash,
+      filename: args.filename,
+      mediaType,
+      mimeType: args.mimeType, // Keep for backwards compatibility
+      // We start out with it unused - when it's saved in a message we increment.
+      refcount: 0,
+      lastTouchedAt: Date.now(),
+    }),
+  );
   return {
     fileId,
     storageId: args.storageId,

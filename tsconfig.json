@@ -3,6 +3,11 @@
     "allowJs": true,
     "checkJs": true,
     "strict": true,
+    // An app with this option on sees the types in dist exactly as they are
+    // written. Building with it on makes tsc write an optional field that
+    // comes from `v.optional` as `name?: T`, the same as a hand-written one,
+    // so the package's own types fit its own inputs in such an app.
+    "exactOptionalPropertyTypes": true,
     "jsx": "react-jsx",
 
     "target": "ESNext",

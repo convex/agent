@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { expect, test } from "vitest";
 import { defineSchema } from "convex/server";
 import { getConvexSize } from "convex/values";
@@ -446,7 +447,12 @@ test.each([
         );
         for await (const part of r.fullStream) {
           if (part.type === "tool-result") {
-            parts.push({ output: part.output, preliminary: part.preliminary });
+            parts.push(
+              omitUndefined({
+                output: part.output,
+                preliminary: part.preliminary,
+              }),
+            );
           }
         }
       });

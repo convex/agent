@@ -596,11 +596,11 @@ export interface Thread<DefaultTools extends ToolSet> {
     RUNTIME_CONTEXT extends Context = Context,
   >(
     generateTextArgs: TextArgs<
-        TOOLS extends undefined ? DefaultTools : TOOLS,
-        TOOLS,
-        OUTPUT,
-        RUNTIME_CONTEXT
-      >,
+      TOOLS extends undefined ? DefaultTools : TOOLS,
+      TOOLS,
+      OUTPUT,
+      RUNTIME_CONTEXT
+    >,
     options?: Options,
   ): Promise<
     GenerateTextResult<
@@ -631,11 +631,11 @@ export interface Thread<DefaultTools extends ToolSet> {
     RUNTIME_CONTEXT extends Context = Context,
   >(
     streamTextArgs: StreamingTextArgs<
-        TOOLS extends undefined ? DefaultTools : TOOLS,
-        TOOLS,
-        OUTPUT,
-        RUNTIME_CONTEXT
-      >,
+      TOOLS extends undefined ? DefaultTools : TOOLS,
+      TOOLS,
+      OUTPUT,
+      RUNTIME_CONTEXT
+    >,
     options?: Options & {
       /**
        * Whether to save incremental data (deltas) from streaming responses.

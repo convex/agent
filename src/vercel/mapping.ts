@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 import {
   type UIMessage as AIMessage,
   type AssistantContent,
@@ -135,7 +136,7 @@ export async function serializeMessage(
     message.content,
     budget,
   );
-  return {
+  return omitUndefined({
     message: {
       role: message.role,
       content,
@@ -144,7 +145,7 @@ export async function serializeMessage(
         : {}),
     } as SerializedMessage,
     fileIds,
-  };
+  });
 }
 
 // Similar to serializeMessage, but doesn't save any files and is looser
@@ -526,13 +527,13 @@ export function autoDenyUnresolvedApprovals(
     }
     group.push(
       call.providerExecuted
-        ? {
+        ? omitUndefined({
             type: "tool-approval-response",
             approvalId,
             approved: false,
             reason,
             providerExecuted: true,
-          }
+          })
         : {
             type: "tool-result",
             toolCallId,
@@ -555,7 +556,7 @@ export function autoDenyUnresolvedApprovals(
 }
 
 export function serializeUsage(usage: LanguageModelUsage): Usage {
-  return {
+  return omitUndefined({
     promptTokens: usage.inputTokens,
     completionTokens: usage.outputTokens,
     totalTokens: usage.totalTokens,
@@ -565,7 +566,7 @@ export function serializeUsage(usage: LanguageModelUsage): Usage {
     cacheWriteInputTokens: usage.inputTokenDetails?.cacheWriteTokens,
     textOutputTokens: usage.outputTokenDetails?.textTokens,
     raw: usage.raw,
-  };
+  });
 }
 
 export function serializeWarnings(
@@ -581,7 +582,7 @@ export function serializeWarnings(
         return {
           type: warning.type,
           feature: warning.feature,
-          details: warning.details,
+          ...(warning.details !== undefined && { details: warning.details }),
         };
       case "deprecated":
         return {
@@ -631,7 +632,7 @@ async function serializeStepMessages<TOOLS extends ToolSet>(
   const hasToolMessage = step.response.messages.at(-1)?.role === "tool";
   const resolvedModel = step.model ?? model;
   const sources = step.sources.length ? step.sources : undefined;
-  const assistantFields = {
+  const assistantFields = omitUndefined({
     model: resolvedModel ? getModelName(resolvedModel) : undefined,
     provider: resolvedModel ? getProviderName(resolvedModel) : undefined,
     providerMetadata: step.providerMetadata,
@@ -640,7 +641,7 @@ async function serializeStepMessages<TOOLS extends ToolSet>(
     finishReason: step.finishReason,
     // Only store the sources on one message
     sources: hasToolMessage ? undefined : sources,
-  } satisfies Omit<MessageWithMetadata, "message" | "text" | "fileIds">;
+  }) satisfies Omit<MessageWithMetadata, "message" | "text" | "fileIds">;
   const toolFields = { sources };
   const toSerialize = withStepToolDetails(
     step,
@@ -704,9 +705,12 @@ function withStepToolDetails<TOOLS extends ToolSet>(
   const calls = new Map<string, { toolName: string } & ToolDetails>();
   for (const part of step.content) {
     if (part.type === "tool-call") {
-      const chunk = toUIMessageChunk(part as TextStreamPart<ToolSet>, {
-        tools,
-      });
+      const chunk = toUIMessageChunk(
+        part as TextStreamPart<ToolSet>,
+        omitUndefined({
+          tools,
+        }),
+      );
       calls.set(part.toolCallId, {
         toolName: part.toolName,
         ...callDetails((chunk ?? {}) as UIToolDetails),
@@ -883,7 +887,7 @@ export async function serializeObjectResult(
   });
   return {
     messages: [
-      {
+      omitUndefined({
         message,
         model: model ? getModelName(model) : undefined,
         provider: model ? getProviderName(model) : undefined,
@@ -893,7 +897,7 @@ export async function serializeObjectResult(
         usage: serializeUsage(result.usage),
         warnings: serializeWarnings(result.warnings),
         fileIds,
-      },
+      }),
     ],
   };
 }
@@ -956,12 +960,12 @@ export async function serializeContent(
             image = file.url;
             fileIds.push(file.fileId);
           }
-          return {
+          return omitUndefined({
             type: part.type,
             mediaType: getMimeOrMediaType(part),
             ...metadata,
             image,
-          } satisfies Infer<typeof vImagePart>;
+          }) satisfies Infer<typeof vImagePart>;
         }
         case "file": {
           let data =
@@ -978,18 +982,18 @@ export async function serializeContent(
             data = file.url;
             fileIds.push(file.fileId);
           }
-          return {
+          return omitUndefined({
             type: part.type,
             data,
             filename: part.filename,
             mediaType: getMimeOrMediaType(part)!,
             ...metadata,
-          } satisfies Infer<typeof vFilePart>;
+          }) satisfies Infer<typeof vFilePart>;
         }
         case "tool-call": {
           // Handle legacy data where only args field exists
           const input = part.input ?? (part as any)?.args ?? {};
-          return {
+          return omitUndefined({
             type: part.type,
             input,
             /** @deprecated Use `input` instead. */
@@ -1001,7 +1005,7 @@ export async function serializeContent(
             toolMetadata:
               "toolMetadata" in part ? part.toolMetadata : undefined,
             ...metadata,
-          } satisfies Infer<typeof vToolCallPart>;
+          }) satisfies Infer<typeof vToolCallPart>;
         }
         case "tool-result": {
           const output =
@@ -1030,7 +1034,7 @@ export async function serializeContent(
           );
         }
         case "reasoning": {
-          return {
+          return omitUndefined({
             type: part.type,
             text: part.text,
             signature:
@@ -1038,10 +1042,11 @@ export async function serializeContent(
                 ? part.signature
                 : undefined,
             ...metadata,
-          } satisfies Infer<typeof vReasoningPart>;
+          }) satisfies Infer<typeof vReasoningPart>;
         }
         case "reasoning-file": {
-          const { url, data } = serializeReasoningFile(part);
+          const serialized = serializeReasoningFile(part);
+          const { data } = serialized;
           const file =
             data !== undefined &&
             (await materializeInlineFile(
@@ -1054,7 +1059,7 @@ export async function serializeContent(
           if (file) fileIds.push(file.fileId);
           return {
             type: part.type,
-            ...(file ? { url: file.url } : { url, data }),
+            ...(file ? { url: file.url } : serialized),
             mediaType: part.mediaType,
             ...metadata,
           } satisfies Infer<typeof vReasoningFilePart>;
@@ -1081,24 +1086,24 @@ export async function serializeContent(
           return serializeApprovalRequest(part, metadata);
         }
         case "tool-approval-response": {
-          return {
+          return omitUndefined({
             type: part.type,
             approvalId: part.approvalId,
             approved: part.approved,
             reason: part.reason,
             providerExecuted: part.providerExecuted,
             ...metadata,
-          } satisfies Infer<typeof vToolApprovalResponse>;
+          }) satisfies Infer<typeof vToolApprovalResponse>;
         }
         default:
           return null;
       }
     }),
   );
-  return {
+  return omitUndefined({
     content: serialized.filter((p) => p !== null) as SerializedContent,
     fileIds: fileIds.length > 0 ? fileIds : undefined,
-  };
+  });
 }
 
 export function fromModelMessageContent(content: Content): Message["content"] {
@@ -1121,16 +1126,16 @@ export function fromModelMessageContent(content: Content): Message["content"] {
         case "text":
           return part satisfies Infer<typeof vTextPart>;
         case "image":
-          return {
+          return omitUndefined({
             type: part.type,
             mediaType: getMimeOrMediaType(part),
             ...metadata,
             image:
               toStoredProviderReference(part.image) ??
               serializeDataOrUrl(part.image),
-          } satisfies Infer<typeof vImagePart>;
+          }) satisfies Infer<typeof vImagePart>;
         case "file":
-          return {
+          return omitUndefined({
             type: part.type,
             data:
               toStoredProviderReference(part.data) ??
@@ -1138,10 +1143,10 @@ export function fromModelMessageContent(content: Content): Message["content"] {
             filename: part.filename,
             mediaType: getMimeOrMediaType(part)!,
             ...metadata,
-          } satisfies Infer<typeof vFilePart>;
+          }) satisfies Infer<typeof vFilePart>;
         case "tool-call":
           // Handle legacy data where only args field exists
-          return {
+          return omitUndefined({
             type: part.type,
             input: part.input ?? (part as any)?.args ?? {},
             /** @deprecated Use `input` instead. */
@@ -1150,11 +1155,11 @@ export function fromModelMessageContent(content: Content): Message["content"] {
             toolName: part.toolName,
             providerExecuted: part.providerExecuted,
             ...metadata,
-          } satisfies Infer<typeof vToolCallPart>;
+          }) satisfies Infer<typeof vToolCallPart>;
         case "tool-result":
           return serializeToolResult(part, metadata);
         case "reasoning":
-          return {
+          return omitUndefined({
             type: part.type,
             text: part.text,
             signature:
@@ -1162,7 +1167,7 @@ export function fromModelMessageContent(content: Content): Message["content"] {
                 ? part.signature
                 : undefined,
             ...metadata,
-          } satisfies Infer<typeof vReasoningPart>;
+          }) satisfies Infer<typeof vReasoningPart>;
         case "reasoning-file": {
           return {
             type: part.type,
@@ -1180,14 +1185,14 @@ export function fromModelMessageContent(content: Content): Message["content"] {
         case "tool-approval-request":
           return serializeApprovalRequest(part, metadata);
         case "tool-approval-response":
-          return {
+          return omitUndefined({
             type: part.type,
             approvalId: part.approvalId,
             approved: part.approved,
             reason: part.reason,
             providerExecuted: part.providerExecuted,
             ...metadata,
-          } satisfies Infer<typeof vToolApprovalResponse>;
+          }) satisfies Infer<typeof vToolApprovalResponse>;
         // Not in current generation output, but could be in historical messages
         default:
           return null;
@@ -1209,7 +1214,10 @@ export function toModelMessageContent(
         providerMetadata?: ProviderMetadata;
       } = {};
       if ("providerOptions" in part) {
-        metadata.providerOptions = withoutToolDetails(part.providerOptions);
+        const providerOptions = withoutToolDetails(part.providerOptions);
+        if (providerOptions !== undefined) {
+          metadata.providerOptions = providerOptions;
+        }
       }
       if ("providerMetadata" in part) {
         metadata.providerMetadata = part.providerMetadata;
@@ -1231,7 +1239,7 @@ export function toModelMessageContent(
             ...metadata,
           } satisfies FilePart;
         case "file":
-          return {
+          return omitUndefined({
             type: part.type,
             data: (isStoredProviderReference(part.data)
               ? { type: "reference" as const, reference: part.data.reference }
@@ -1239,7 +1247,7 @@ export function toModelMessageContent(
             filename: part.filename,
             mediaType: getMimeOrMediaType(part)!,
             ...metadata,
-          } satisfies FilePart;
+          }) satisfies FilePart;
         case "tool-call": {
           // Handle legacy data where only args field exists
           const input = part.input ?? (part as any)?.args ?? {};
@@ -1250,14 +1258,14 @@ export function toModelMessageContent(
           // The model's own input is only for a replay of its step.
           const { inputSchemaInput: _, ...options } =
             loadInputSchemaInput(providerOptions);
-          return {
+          return omitUndefined({
             type: part.type,
             toolCallId: part.toolCallId,
             toolName: part.toolName,
             providerExecuted: part.providerExecuted,
             ...call,
             ...options,
-          } satisfies ToolCallPart;
+          }) satisfies ToolCallPart;
         }
         case "tool-result": {
           return deserializeToolResult(part, metadata);
@@ -1281,7 +1289,7 @@ export function toModelMessageContent(
           return { type: "custom", kind: part.kind, ...metadata };
         case "redacted-reasoning":
           // Legacy v5 part: round-trip the redacted payload via providerOptions.
-          return {
+          return omitUndefined({
             type: "reasoning",
             text: "",
             ...metadata,
@@ -1295,7 +1303,7 @@ export function toModelMessageContent(
                   ),
                 )
               : undefined,
-          } satisfies ReasoningPart;
+          }) satisfies ReasoningPart;
         case "source":
           return part satisfies SourcePart;
         case "tool-approval-request": {
@@ -1306,7 +1314,7 @@ export function toModelMessageContent(
                   providerOptions: metadata.providerOptions,
                 }
               : loadInputSchemaInput(metadata.providerOptions);
-          return {
+          return omitUndefined({
             type: part.type,
             approvalId: part.approvalId,
             toolCallId: part.toolCallId,
@@ -1317,18 +1325,18 @@ export function toModelMessageContent(
               : {}),
             ...(providerOptions ? { providerOptions } : {}),
             ...(inputSchemaInput !== undefined ? { inputSchemaInput } : {}),
-          } satisfies Infer<typeof vToolApprovalRequest> &
+          }) satisfies Infer<typeof vToolApprovalRequest> &
             Pick<ToolApprovalRequest, "inputSchemaInput">;
         }
         case "tool-approval-response":
-          return {
+          return omitUndefined({
             type: part.type,
             approvalId: part.approvalId,
             approved: part.approved,
             reason: part.reason,
             providerExecuted: part.providerExecuted,
             ...metadata,
-          } satisfies Infer<typeof vToolApprovalResponse>;
+          }) satisfies Infer<typeof vToolApprovalResponse>;
         default:
           return null;
       }
@@ -1365,7 +1373,7 @@ function serializeApprovalRequest(
     "inputSchemaInput" in part ? part.inputSchemaInput : undefined,
     metadata.providerOptions,
   );
-  return {
+  return omitUndefined({
     type: part.type,
     approvalId: part.approvalId,
     toolCallId: part.toolCallId,
@@ -1373,7 +1381,7 @@ function serializeApprovalRequest(
     signature: "signature" in part ? part.signature : undefined,
     ...metadata,
     ...(providerOptions ? { providerOptions } : {}),
-  };
+  });
 }
 
 function serializeToolResult(
@@ -1850,14 +1858,14 @@ export function toUIFilePart(part: ImagePart | FilePart): FileUIPart {
     ? ""
     : toUIFileUrl(dataOrUrl, part.mediaType ?? "application/octet-stream");
 
-  return {
+  return omitUndefined({
     type: "file",
     mediaType: part.mediaType!,
     filename: part.type === "file" ? part.filename : undefined,
     url,
     ...(providerReference !== undefined ? { providerReference } : {}),
     providerMetadata: part.providerOptions,
-  };
+  });
 }
 
 function toUIFileUrl(data: unknown, mediaType: string): string {
