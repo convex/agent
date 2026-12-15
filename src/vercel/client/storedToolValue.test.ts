@@ -4,7 +4,7 @@ import type { ModelMessage, StepResult, ToolSet } from "ai";
 import type { LanguageModelV4Content } from "@ai-sdk/provider";
 import { z } from "zod/v4";
 import { Agent, createTool } from "../index.js";
-import { mockModel } from "./mockModel.js";
+import { mockModel, MockLanguageModel } from "./mockModel.js";
 import { createThread } from "../../client/threads.js";
 import { projectPersistedUIMessageChunks } from "../../streaming/materializePersistedUIMessageChunks.js";
 import { collectContiguousStreamParts } from "../../streaming/persistedUIMessageChunks.js";
@@ -1410,3 +1410,53 @@ test("a retry of a failed reply sends the model its saved step's stored tool res
     });
   });
 });
+
+test.each([
+  { type: "text" as const, value: big() },
+  { type: "content" as const, value: [{ type: "text" as const, text: big() }] },
+])(
+  "a stored $type result passed back in `messages` or `prompt` reaches the model whole, or as the app replaced it",
+  async (output) => {
+    const model = new MockLanguageModel({
+      content: [{ type: "text", text: "Ok" }],
+    });
+    const agent = new Agent(components.agent, {
+      name: "a",
+      languageModel: model,
+    });
+    const t = initConvexTest();
+    await t.action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const call = { toolCallId: "c", toolName: "t" };
+      const { messages } = await saveMessages(ctx, components.agent, {
+        threadId,
+        messages: [
+          { role: "user", content: "Go." },
+          {
+            role: "assistant",
+            content: [{ type: "tool-call", ...call, input: {} }],
+          },
+          { role: "tool", content: [{ type: "tool-result", ...call, output }] },
+        ],
+      });
+      const saved = messages.map((m) => m.message!);
+      const replaced = JSON.parse(
+        JSON.stringify(saved).replace(/"(value|text)":""/, '"$1":"[hidden]"'),
+      );
+      const ask = { role: "user" as const, content: "And?" };
+      for (const history of [saved, replaced]) {
+        const other = await createThread(ctx, components.agent, {});
+        const on = { threadId: other };
+        await agent.generateText(ctx, on, { messages: history, prompt: [ask] });
+        await agent.generateText(ctx, on, { prompt: [...history, ask] });
+      }
+    });
+    const hidden = JSON.parse(
+      JSON.stringify(output).replace(/x{600000}/, "[hidden]"),
+    );
+    const seen = model.doGenerateCalls.flatMap(({ prompt }) =>
+      outputsOf(prompt.map((m) => doc(m as never))),
+    );
+    expect(seen).toEqual([output, output, hidden, hidden]);
+  },
+);

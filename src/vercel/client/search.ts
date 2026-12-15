@@ -800,8 +800,13 @@ export async function fetchPromptContext(
       : undefined;
   const search = docsToModelMessages(searchMessages);
   const recent = docsToModelMessages(prePromptDocs);
-  const inputMessages = messages.map(toModelMessage);
-  const inputPrompt = promptArray.map(toModelMessage);
+  const loadInput = async (input: (ModelMessage | Message)[]) => {
+    const docs = input.map((message) => ({ message: message as Message }));
+    const loaded = await loadStoredToolOutputs(ctx, component, docs);
+    return loaded.map(({ message }) => toModelMessage(message));
+  };
+  const inputMessages = await loadInput(messages);
+  const inputPrompt = await loadInput(promptArray);
   const existingResponses = docsToModelMessages(existingResponseDocs);
 
   const allMessages = [

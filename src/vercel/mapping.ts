@@ -373,8 +373,10 @@ async function loadOutput(
   if (!isStorableOutput(output)) return output;
   const where = savedValueOf(output);
   if (where.kind === "inline") return output;
-  const read = await readStoredValue(ctx, component, where.ref);
   const options = optionsWithoutRef(output.providerOptions);
+  const replacedByApp = output.value !== emptyValue(output.type);
+  if (replacedByApp) return withProviderOptions(output, options);
+  const read = await readStoredValue(ctx, component, where.ref);
   switch (read.kind) {
     case "found":
       return withProviderOptions({ ...output, value: read.value }, options);
@@ -394,12 +396,12 @@ async function loadContentText(
   if (!isRecord(part)) return part;
   const where = savedValueOf(part);
   if (where.kind === "inline") return part;
+  const options = optionsWithoutRef(part.providerOptions);
+  const replacedByApp = part.text !== "";
+  if (replacedByApp) return withProviderOptions(part, options);
   const read = await readStoredValue(ctx, component, where.ref);
   const text = read.kind === "found" ? read.value : STORED_VALUE_GONE;
-  return withProviderOptions(
-    { ...part, text },
-    optionsWithoutRef(part.providerOptions),
-  );
+  return withProviderOptions({ ...part, text }, options);
 }
 
 type StoredRead = { kind: "found"; value: unknown } | { kind: "deleted" };
