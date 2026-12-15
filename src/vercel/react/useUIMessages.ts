@@ -180,7 +180,7 @@ export function mergeUIMessages<M extends UIMessageLike & { id: string }>(
 ): M[] {
   const loaded = streamMessages.filter(
     (s) =>
-      s.parts.length > 0 ||
+      s.parts.some((part) => part.type !== "step-start") ||
       !messages.some(
         (m) =>
           m.order === s.order &&

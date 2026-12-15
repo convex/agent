@@ -1141,6 +1141,23 @@ describe("useThreadMessages when the first page ends inside an order", () => {
     expect(thread.rows().at(-1)).toBe("0/3 pending streaming It is");
   });
 
+  test("a saved step stays shown while its stream has only a step-start", async () => {
+    const { messages } = await addMessages({
+      messages: [
+        { message: { role: "user", content: "what is the weather" } },
+        { message: { role: "assistant", content: "checking" } },
+      ],
+    });
+    const stream = await createStream(messages[1].order, messages[1].stepOrder);
+    await stream.write([{ type: "start" }, { type: "start-step" }]);
+    const thread = renderThreadMessages(10);
+    await thread.sync();
+    expect(thread.rows()).toEqual([
+      "0/0 success what is the weather",
+      "0/1 success checking",
+    ]);
+  });
+
   test("switching threads never applies one thread's stream to another's rows", async () => {
     const threadB = threadId;
     await seedToolLoop();

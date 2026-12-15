@@ -170,7 +170,9 @@ export function useThreadMessages<Query extends ThreadMessagesQuery<any, any>>(
         id: message.id,
         order: message.order,
         stepOrder: message.stepOrder,
-        live: message.status === "streaming" && message.parts.length > 0,
+        live:
+          message.status === "streaming" &&
+          message.parts.some((part) => part.type !== "step-start"),
         value: docs,
       })),
     );
