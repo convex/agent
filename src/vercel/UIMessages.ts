@@ -126,13 +126,16 @@ function mapUIToolJson<M extends UIMessageWithParts>(
  */
 export async function fromUIMessages<METADATA = unknown>(
   messages: UIMessage<METADATA>[],
+  // Each optional field also allows `undefined`, so an app with
+  // `exactOptionalPropertyTypes` on can pass fields read from a stored
+  // `MessageDoc` or `ThreadDoc`, such as `userId: thread.userId`.
   meta: {
     threadId: string;
-    userId?: string;
-    model?: string;
-    provider?: string;
-    providerOptions?: ProviderOptions;
-    metadata?: METADATA;
+    userId?: string | undefined;
+    model?: string | undefined;
+    provider?: string | undefined;
+    providerOptions?: ProviderOptions | undefined;
+    metadata?: METADATA | undefined;
   },
 ): Promise<(MessageDoc & { streaming: boolean; metadata?: METADATA })[]> {
   const nested = await Promise.all(

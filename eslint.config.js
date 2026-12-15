@@ -119,6 +119,11 @@ export default [
   },
   pluginJs.configs.recommended,
   ...tseslint.configs.recommended,
+  // test-floor/run.sh runs this script with node.
+  {
+    files: ["test-floor/**/*.mjs"],
+    languageOptions: { globals: globals.node },
+  },
   // Convex code - Worker environment
   {
     files: [

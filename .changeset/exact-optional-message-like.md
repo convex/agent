@@ -9,3 +9,7 @@ not assignable to type 'boolean'".
 
 `useThreadMessages` also accepts a query that returns `MessageDoc` in such an
 app. Before, its args only accepted `"skip"`.
+
+`fromUIMessages` takes `meta` fields that may be `undefined`, such as
+`userId: thread.userId`, and `respondToToolCallApprovals` takes a stored
+approval response part as a decision, in such an app.

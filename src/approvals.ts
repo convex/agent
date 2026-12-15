@@ -11,7 +11,10 @@ import { sorted, stepWaits } from "./shared.js";
 export type ToolCallApprovalDecision = {
   approvalId: string;
   approved: boolean;
-  reason?: string;
+  // `| undefined` lets an app with `exactOptionalPropertyTypes` on pass a
+  // stored `tool-approval-response` part, whose `reason` comes from
+  // `v.optional`. test-floor/exact-optional-inputs.mjs checks this.
+  reason?: string | undefined;
 };
 
 export type ToolCallOutput = {
