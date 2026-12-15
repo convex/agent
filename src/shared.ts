@@ -1,9 +1,7 @@
 import type { MessageDoc } from "./validators.js";
 
-// Each optional field also allows `undefined`, as the parts of a stored
-// `MessageDoc["message"]` do: `v.optional` infers `?: T | undefined`. Without
-// it, an app with `exactOptionalPropertyTypes` on can't pass a stored message
-// to `extractText` or `isTool` (#681).
+// `| undefined` lets apps with `exactOptionalPropertyTypes` on pass a stored
+// message (#681).
 type MessagePartLike = {
   type: string;
   text?: string | undefined;

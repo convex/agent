@@ -1,16 +1,16 @@
-// The package's own types must fit its own helpers and hooks when the app
-// sets `exactOptionalPropertyTypes` (#681). tsconfig.exact-optional.json
-// compiles this file with that option on. Each call passes a type the package
-// exports to a function the package exports, so a parameter type that drops
-// `| undefined` from an optional field fails here.
+// Passes stored docs to the package's helpers and hooks, compiled with
+// `exactOptionalPropertyTypes` on (#681).
 import {
   docsToModelMessages,
   extractText,
+  fromUIMessages,
   isTool,
   sorted,
   toModelMessage,
   toUIMessages,
+  type Agent,
   type MessageDoc,
+  type ThreadDoc,
   type UIMessage,
 } from "@convex-dev/agent";
 import { useThreadMessages, useUIMessages } from "@convex-dev/agent/react";
@@ -26,6 +26,16 @@ if (doc.message) {
 toUIMessages(docs);
 docsToModelMessages(docs);
 sorted(docs);
+
+declare const uiMessages: UIMessage[];
+declare const thread: ThreadDoc;
+void fromUIMessages(uiMessages, { threadId: "t", userId: thread.userId });
+
+type Decision = Parameters<
+  Agent["respondToToolCallApprovals"]
+>[1]["decisions"][number];
+declare const reason: string | undefined;
+export const decision: Decision = { approvalId: "a", approved: false, reason };
 
 type ListArgs = {
   threadId: string;
@@ -43,8 +53,6 @@ declare const listUIMessages: FunctionReference<
   ListArgs,
   PaginationResult<UIMessage>
 >;
-// If the hook's query type rejects `MessageDoc` or `UIMessage`, its args
-// parameter narrows to "skip" and `{ threadId }` fails to typecheck.
 export function ExactOptionalHooks() {
   useThreadMessages(
     listMessageDocs,

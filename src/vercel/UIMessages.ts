@@ -126,9 +126,6 @@ function mapUIToolJson<M extends UIMessageWithParts>(
  */
 export async function fromUIMessages<METADATA = unknown>(
   messages: UIMessage<METADATA>[],
-  // Each optional field also allows `undefined`, so an app with
-  // `exactOptionalPropertyTypes` on can pass fields read from a stored
-  // `MessageDoc` or `ThreadDoc`, such as `userId: thread.userId`.
   meta: {
     threadId: string;
     userId?: string | undefined;

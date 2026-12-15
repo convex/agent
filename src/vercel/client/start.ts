@@ -403,8 +403,6 @@ function objectModelText(saved: string, { output }: { output?: unknown }) {
   return saved;
 }
 
-// `| undefined` matches the stored `tool-approval-request` part this is read
-// from, whose `signature` comes from `v.optional`.
 export type SavedApproval = {
   approvalId: string;
   signature?: string | undefined;
