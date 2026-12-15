@@ -251,7 +251,7 @@ describe("a tool result too large for a document", () => {
     });
   });
 
-  test("is read back by fetchContextMessages in an action", async () => {
+  test("is read back by fetchContextMessages in an action, and empty in a workflow's handler", async () => {
     const t = initConvexTest();
     await t.action(async (ctx) => {
       const threadId = await createThread(ctx, components.agent, {});
@@ -278,14 +278,22 @@ describe("a tool result too large for a document", () => {
           },
         ],
       });
-      const docs = await fetchContextMessages(ctx, components.agent, {
-        userId: undefined,
-        threadId,
-        contextOptions: {},
-      });
-      expect(
-        outputsOf(docs).map((o) => (o as { value: string }).value.length),
-      ).toEqual([600_000]);
+      const { runQuery, runMutation, runAction } = ctx;
+      const step = { runQuery, runMutation, runAction } as ActionCtx;
+      const lengths = async (ctx: ActionCtx) => {
+        const docs = await fetchContextMessages(ctx, components.agent, {
+          userId: undefined,
+          threadId,
+          contextOptions: {},
+        });
+        return outputsOf(docs).map(
+          (o) => (o as { value: string }).value.length,
+        );
+      };
+      expect([await lengths(ctx), await lengths(step)]).toEqual([
+        [600_000],
+        [0],
+      ]);
     });
   });
 });

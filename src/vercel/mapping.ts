@@ -48,7 +48,7 @@ import {
   vProviderReference,
 } from "../validators.js";
 import type { ActionCtx, AgentComponent } from "./client/types.js";
-import type { MutationCtx } from "./client/types.js";
+import type { MutationCtx, QueryCtx } from "./client/types.js";
 import {
   inlineBudget,
   type InlineBudget,
@@ -337,7 +337,13 @@ export const STORED_VALUE_GONE =
  */
 export async function loadStoredToolOutputs<
   T extends { message?: MessageDoc["message"] },
->(ctx: ActionCtx, component: AgentComponent, docs: T[]): Promise<T[]> {
+>(
+  ctx: ActionCtx | MutationCtx | QueryCtx,
+  component: AgentComponent,
+  docs: T[],
+): Promise<T[]> {
+  // A workflow handler's ctx has `runAction` but no `storage`.
+  if (!("runAction" in ctx && "storage" in ctx)) return docs;
   const load = async (doc: T): Promise<T> => {
     const content = doc.message?.content;
     if (!Array.isArray(content)) return doc;
