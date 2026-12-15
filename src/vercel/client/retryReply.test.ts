@@ -487,6 +487,34 @@ test("a retry of a reply waiting on a client tool that was removed says the clie
   ]);
 });
 
+test("a retry of a reply whose last tool result was deleted doesn't run its call again", async () => {
+  const s = await setup(call("lookup"), text("Again"));
+  const oneStep = { stopWhen: isStepCount(1) };
+  await s.generate(oneStep);
+  await s.t.mutation(async (ctx) => {
+    const { page } = await ctx.runQuery(
+      components.agent.messages.listMessagesByThreadId,
+      { threadId: s.threadId, order: "desc" },
+    );
+    expect(page[0].message?.role).toBe("tool");
+    await s.agent.deleteMessage(ctx, { messageId: page[0]._id });
+  });
+  const errors = await s.run(async (ctx) => {
+    const { content } = await s.agent.generateText(
+      ctx,
+      { threadId: s.threadId },
+      { ...s.at, ...oneStep },
+    );
+    return content.flatMap((part) =>
+      part.type === "tool-error" ? [String(part.error)] : [],
+    );
+  });
+  expect({ errors, counts: s.counts }).toMatchObject({
+    errors: ["Error: The saved result of this call was deleted"],
+    counts: { model: 1, lookup: 1 },
+  });
+});
+
 test("a retry waiting for approval returns its request after another agent answers the prompt", async () => {
   const s = await setup(call("guarded"), text("Other"), text("Again"));
   const approvalOf = () =>
