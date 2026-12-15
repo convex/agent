@@ -1,0 +1,11 @@
+{
+  // Compiles exact-optional.ts as an app with `exactOptionalPropertyTypes`
+  // would. skipLibCheck is on because this checks only that the app's calls
+  // typecheck, not the declaration files of the packages it imports.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "exactOptionalPropertyTypes": true,
+    "skipLibCheck": true
+  },
+  "files": ["exact-optional.ts"]
+}
