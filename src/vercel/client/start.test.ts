@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { describe, expect, it, test } from "vitest";
 import { z } from "zod";
 import { generateText, stepCountIs, wrapLanguageModel } from "ai";
@@ -63,6 +64,7 @@ async function generate(options: {
       return "ok";
     },
   });
+  const contextHandler = options.config?.contextHandler;
   const agent = new Agent(components.agent, {
     name: "user-id",
     languageModel: mockModel({
@@ -83,13 +85,15 @@ async function generate(options: {
     usageHandler: async (_ctx, { userId }) => see("usage", userId),
     rawRequestResponseHandler: async (_ctx, { userId }) =>
       see("rawRequestResponse", userId),
-    embeddingModel: options.config?.embeddingModel,
-    contextHandler:
-      options.config?.contextHandler &&
-      (async (ctx, args) => {
+    ...(options.config?.embeddingModel && {
+      embeddingModel: options.config.embeddingModel,
+    }),
+    ...(contextHandler && {
+      contextHandler: async (ctx, args) => {
         see("context", args.userId);
-        return options.config!.contextHandler!(ctx, args);
-      }),
+        return contextHandler(ctx, args);
+      },
+    }),
   });
   const t = initConvexTest();
   return t.action(async (ctx) => {
@@ -105,7 +109,7 @@ async function generate(options: {
         recorded.ctx,
         { threadId },
         { prompt: "hi" },
-        { saveStreamDeltas: { throttleMs: 0 }, storageOptions },
+        omitUndefined({ saveStreamDeltas: { throttleMs: 0 }, storageOptions }),
       );
       await result.consumeStream();
     } else {
@@ -113,7 +117,7 @@ async function generate(options: {
         recorded.ctx,
         { threadId },
         { prompt: "hi" },
-        { storageOptions },
+        omitUndefined({ storageOptions }),
       );
     }
     const { page } = await ctx.runQuery(
@@ -286,8 +290,9 @@ describe("agent.start", () => {
       const abort = new AbortController();
       const intercepted: ActionCtx = {
         ...ctx,
-        runMutation: (async (reference, mutationArgs) => {
-          const result = await ctx.runMutation(reference, mutationArgs);
+        runMutation: (async (reference, ...rest) => {
+          const [mutationArgs] = rest;
+          const result = await ctx.runMutation(reference, ...rest);
           // The step save has committed; its reply hasn't arrived.
           if (
             (mutationArgs as { pendingMessageId?: string }).pendingMessageId

@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import type { ModelMessage } from "ai";
 import type { PaginationOptions, PaginationResult } from "convex/server";
 import type { MessageDoc } from "../../validators.js";
@@ -147,34 +148,38 @@ export async function saveAgentMessages(
   const serialized = await Promise.all(
     args.messages.map((message) => serializeMessage(ctx, component, message)),
   );
-  return addMessages(ctx, component, {
-    threadId: args.threadId,
-    userId: args.userId ?? undefined,
-    agentName: args.agentName,
-    promptMessageId: args.promptMessageId,
-    order: args.order,
-    idempotencyKey: args.idempotencyKey,
-    pendingMessageId: args.pendingMessageId,
-    embeddings: args.embeddings,
-    messages: serialized.map(({ message }) => message),
-    metadata: serialized.map(({ fileIds }, i) => {
-      const base = args.metadata?.[i];
-      const allFileIds = [...(base?.fileIds ?? [])];
-      if (fileIds) allFileIds.push(...fileIds);
-      return {
-        ...base,
-        ...(allFileIds.length > 0 ? { fileIds: allFileIds } : {}),
-      };
+  return addMessages(
+    ctx,
+    component,
+    omitUndefined({
+      threadId: args.threadId,
+      userId: args.userId ?? undefined,
+      agentName: args.agentName,
+      promptMessageId: args.promptMessageId,
+      order: args.order,
+      idempotencyKey: args.idempotencyKey,
+      pendingMessageId: args.pendingMessageId,
+      embeddings: args.embeddings,
+      messages: serialized.map(({ message }) => message),
+      metadata: serialized.map(({ fileIds }, i) => {
+        const base = args.metadata?.[i];
+        const allFileIds = [...(base?.fileIds ?? [])];
+        if (fileIds) allFileIds.push(...fileIds);
+        return {
+          ...base,
+          ...(allFileIds.length > 0 ? { fileIds: allFileIds } : {}),
+        };
+      }),
+      failPendingSteps: args.failPendingSteps ?? false,
+      onSaveMessages: args.onSaveMessages,
+      createStream: args.createStream,
+      generationId: args.generationId,
+      replyKey: args.replyKey,
+      reuseReply: args.reuseReply,
+      replaceReply: args.replaceReply,
+      generate: args.generate,
     }),
-    failPendingSteps: args.failPendingSteps ?? false,
-    onSaveMessages: args.onSaveMessages,
-    createStream: args.createStream,
-    generationId: args.generationId,
-    replyKey: args.replyKey,
-    reuseReply: args.reuseReply,
-    replaceReply: args.replaceReply,
-    generate: args.generate,
-  });
+  );
 }
 
 export type SaveMessageArgs = {
@@ -254,21 +259,25 @@ export async function saveMessage(
       vectors: [args.embedding.vector],
     };
   }
-  const { messages, repeated } = await saveMessages(ctx, component, {
-    threadId: args.threadId,
-    userId: args.userId ?? undefined,
-    agentName: args.agentName,
-    promptMessageId: args.promptMessageId,
-    order: args.order,
-    idempotencyKey: args.idempotencyKey,
-    pendingMessageId: args.pendingMessageId,
-    messages:
-      args.prompt !== undefined
-        ? [{ role: "user", content: args.prompt }]
-        : [args.message],
-    metadata: args.metadata ? [args.metadata] : undefined,
-    embeddings,
-  });
+  const { messages, repeated } = await saveMessages(
+    ctx,
+    component,
+    omitUndefined({
+      threadId: args.threadId,
+      userId: args.userId ?? undefined,
+      agentName: args.agentName,
+      promptMessageId: args.promptMessageId,
+      order: args.order,
+      idempotencyKey: args.idempotencyKey,
+      pendingMessageId: args.pendingMessageId,
+      messages:
+        args.prompt !== undefined
+          ? [{ role: "user", content: args.prompt }]
+          : [args.message],
+      metadata: args.metadata ? [args.metadata] : undefined,
+      embeddings,
+    }),
+  );
   const message = messages.at(-1)!;
   return { messageId: message._id, message, repeated };
 }

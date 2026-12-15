@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { saveInputMessages } from "./saveInputMessages.js";
 import type { MessageDoc } from "../../validators.js";
@@ -47,9 +48,6 @@ describe("saveInputMessages", () => {
     promptMessageId: undefined,
     agentName: "test-agent",
     storageOptions: { saveMessages: "promptAndOutput" as const },
-    usageHandler: undefined,
-    textEmbeddingModel: undefined,
-    callSettings: undefined,
   };
 
   const mockComponent = components.agent;
@@ -410,13 +408,17 @@ describe("saveInputMessages", () => {
     });
 
     test("should not generate embeddings when no textEmbeddingModel provided", async () => {
-      await saveInputMessages(ctx, mockComponent, {
-        ...defaultArgs,
-        prompt: "Test prompt",
-        messages: undefined,
-        textEmbeddingModel: undefined,
-        storageOptions: { saveMessages: "promptAndOutput" },
-      });
+      await saveInputMessages(
+        ctx,
+        mockComponent,
+        omitUndefined({
+          ...defaultArgs,
+          prompt: "Test prompt",
+          messages: undefined,
+          textEmbeddingModel: undefined,
+          storageOptions: { saveMessages: "promptAndOutput" },
+        }),
+      );
 
       expect(mockEmbedMessages).not.toHaveBeenCalled();
     });
@@ -475,12 +477,16 @@ describe("saveInputMessages", () => {
           { role: "user" as const, content: "Context message" },
         ];
 
-        await saveInputMessages(ctx, mockComponent, {
-          ...defaultArgs,
-          prompt,
-          messages,
-          storageOptions: undefined,
-        });
+        await saveInputMessages(
+          ctx,
+          mockComponent,
+          omitUndefined({
+            ...defaultArgs,
+            prompt,
+            messages,
+            storageOptions: undefined,
+          }),
+        );
 
         // Should behave like promptAndOutput - only save prompt
         expect(mockSaveMessages).toHaveBeenCalledWith(

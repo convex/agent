@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 /// <reference types="vite/client" />
 
 import { convexTest, defineTestApp } from "convex-test";
@@ -83,11 +84,14 @@ const { createTest } = app.defineModules({
           if ((e as Error).message === "crashed") throw e;
           error = (e as Error).message;
         }
-        await ctx.runMutation(agent.generations.returned, {
-          threadId: ids.threadId,
-          turn: ids.turn,
-          error,
-        });
+        await ctx.runMutation(
+          agent.generations.returned,
+          omitUndefined({
+            threadId: ids.threadId,
+            turn: ids.turn,
+            error,
+          }),
+        );
         return null;
       },
     }),
@@ -1272,12 +1276,15 @@ test("a turn's job runs as its send's userId, else the thread's, on every attemp
   );
   const send = async (userId?: string) => {
     await t.mutation(async (ctx) =>
-      ctx.runMutation(agent.messages.addMessages, {
-        threadId,
-        userId,
-        messages: [{ message: { role: "user", content: "Go." } }],
-        generate: await createFunctionHandle(runRef),
-      }),
+      ctx.runMutation(
+        agent.messages.addMessages,
+        omitUndefined({
+          threadId,
+          userId,
+          messages: [{ message: { role: "user", content: "Go." } }],
+          generate: await createFunctionHandle(runRef),
+        }),
+      ),
     );
     await t.finishAllScheduledFunctions(() => {});
   };
@@ -2178,7 +2185,9 @@ test("a turn's step that adds only a pending row opens the next step with it", a
 });
 
 test("a save by the turn's generation that names no step is refused, even with no step open", async () => {
-  const { t, threadId, turn } = await turnIn({ openStep: undefined });
+  const { t, threadId, turn } = await turnIn(
+    omitUndefined({ openStep: undefined }),
+  );
   const saved = await refused(
     t.mutation(api.generations.saveStep, {
       threadId,

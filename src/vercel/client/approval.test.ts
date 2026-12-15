@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { describe, expect, test } from "vitest";
 import { Agent, createTool } from "../index.js";
 import { v } from "convex/values";
@@ -172,7 +173,7 @@ const testApproveFlow = app.action({
     // Step 3: Continue generation — SDK executes tool, model responds
     const result2 = await thread.generateText(
       { promptMessageId: messageId },
-      { contextOptions: { recentMessages } },
+      { contextOptions: omitUndefined({ recentMessages }) },
     );
 
     // Verify thread has all messages persisted
@@ -499,7 +500,10 @@ const submitApprovalForApprovalAgent = app.mutation({
     reason: v.optional(v.string()),
   },
   handler: async (ctx, { threadId, approvalId, reason }) => {
-    return approvalAgent.approveToolCall(ctx, { threadId, approvalId, reason });
+    return approvalAgent.approveToolCall(
+      ctx,
+      omitUndefined({ threadId, approvalId, reason }),
+    );
   },
 });
 
@@ -510,7 +514,10 @@ const submitDenialForDenialAgent = app.mutation({
     reason: v.optional(v.string()),
   },
   handler: async (ctx, { threadId, approvalId, reason }) => {
-    return denialAgent.denyToolCall(ctx, { threadId, approvalId, reason });
+    return denialAgent.denyToolCall(
+      ctx,
+      omitUndefined({ threadId, approvalId, reason }),
+    );
   },
 });
 

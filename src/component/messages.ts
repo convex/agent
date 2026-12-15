@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 import { assert, omit, pick } from "convex-helpers";
 import { mergedStream, stream } from "convex-helpers/server/stream";
 import {
@@ -386,6 +387,19 @@ const STREAM_RECOVERY_FAILURE =
  * vector, and a vector the row no longer names is deleted. A replace keeps
  * only the turn stamps in `next`, and the row's own prompt stamps.
  */
+/**
+ * A patch for `writeMessage`. Unlike `Partial`, an optional field may be set
+ * to `undefined`: `ctx.db.patch` removes such a field from the row, and
+ * callers clear `generationId`, `fillFrom`, `text` and others that way.
+ */
+export type MessagePatch = {
+  [K in keyof WithoutSystemFields<
+    Doc<"messages">
+  >]?: undefined extends WithoutSystemFields<Doc<"messages">>[K]
+    ? WithoutSystemFields<Doc<"messages">>[K] | undefined
+    : WithoutSystemFields<Doc<"messages">>[K];
+};
+
 export async function writeMessage(
   ctx: MutationCtx,
   stored: Pick<
@@ -398,7 +412,7 @@ export async function writeMessage(
     | "turnPrompt"
     | "answer"
   >,
-  next: Partial<WithoutSystemFields<Doc<"messages">>>,
+  next: MessagePatch,
   write: "patch" | "replace" = "patch",
 ) {
   const leaves =
@@ -419,17 +433,21 @@ export async function writeMessage(
     }
   }
   if (write === "replace") {
-    await ctx.db.replace("messages", stored._id, {
-      ...(next as WithoutSystemFields<Doc<"messages">>),
-      embeddingId,
-      streamId: leaves ? undefined : stored.streamId,
-      generationId: leaves ? undefined : stored.generationId,
-      fillFrom,
-      filledFrom,
-      fillStep,
-      turnPrompt: stored.turnPrompt,
-      answer: stored.answer,
-    });
+    await ctx.db.replace(
+      "messages",
+      stored._id,
+      omitUndefined({
+        ...(next as WithoutSystemFields<Doc<"messages">>),
+        embeddingId,
+        streamId: leaves ? undefined : stored.streamId,
+        generationId: leaves ? undefined : stored.generationId,
+        fillFrom,
+        filledFrom,
+        fillStep,
+        turnPrompt: stored.turnPrompt,
+        answer: stored.answer,
+      }),
+    );
   } else {
     const embedding =
       "embeddingId" in next || embeddingId !== stored.embeddingId
@@ -532,11 +550,11 @@ export const deleteByOrder = mutation({
       ...messages.map((doc) => ({ kind: "delete" as const, doc })),
       ...failed,
     ]);
-    return {
+    return omitUndefined({
       isDone,
       lastOrder: messages.at(-1)?.order,
       lastStepOrder: messages.at(-1)?.stepOrder,
-    };
+    });
   },
 });
 
@@ -697,13 +715,16 @@ async function saveOnce(
   if (earlier) await ctx.db.delete("savedKeys", earlier._id);
   const saved = await save(ctx, args);
   if (saved.messages.length > 0) {
-    await ctx.db.insert("savedKeys", {
-      threadId,
-      userId,
-      key,
-      messageIds: saved.messages.map((m) => m._id as Id<"messages">),
-      scope: "passed",
-    });
+    await ctx.db.insert(
+      "savedKeys",
+      omitUndefined({
+        threadId,
+        userId,
+        key,
+        messageIds: saved.messages.map((m) => m._id as Id<"messages">),
+        scope: "passed",
+      }),
+    );
   }
   return saved;
 }
@@ -982,18 +1003,22 @@ export async function addMessagesHandler(
       !fail &&
       message.status !== "failed"
     ) {
-      embeddingId = await insertVector(ctx, embeddings.dimension, {
-        vector: embeddings.vectors[i]!,
-        model: embeddings.model,
-        table: "messages",
-        userId: hideFromUserIdSearch ? undefined : userId,
-        threadId,
-      });
+      embeddingId = await insertVector(
+        ctx,
+        embeddings.dimension,
+        omitUndefined({
+          vector: embeddings.vectors[i]!,
+          model: embeddings.model,
+          table: "messages",
+          userId: hideFromUserIdSearch ? undefined : userId,
+          threadId,
+        }),
+      );
     }
     const text = hideFromUserIdSearch
       ? undefined
       : extractText(message.message);
-    const messageDoc = {
+    const messageDoc = omitUndefined({
       ...rest,
       ...message,
       embeddingId,
@@ -1004,7 +1029,7 @@ export async function addMessagesHandler(
       ...leaveOutText(message.message, text),
       status: fail ? "failed" : (message.status ?? "success"),
       error: fail ? error : message.error,
-    } satisfies Omit<
+    }) satisfies Omit<
       WithoutSystemFields<Doc<"messages">>,
       "order" | "stepOrder"
     >;
@@ -1107,16 +1132,19 @@ export async function addMessagesHandler(
       i === messages.length - 1 &&
       messageDoc.status === "pending"
     ) {
-      streamId = await createStream(ctx, {
-        ...streamToCreate,
-        threadId,
-        userId,
-        order,
-        stepOrder,
-        savedSteps: 0,
-        onSaveMessages,
-        turnId: stamp?.turnId,
-      });
+      streamId = await createStream(
+        ctx,
+        omitUndefined({
+          ...streamToCreate,
+          threadId,
+          userId,
+          order,
+          stepOrder,
+          savedSteps: 0,
+          onSaveMessages,
+          turnId: stamp?.turnId,
+        }),
+      );
     }
     // A step's save moves its stream's link to the pending message it adds.
     const linked =
@@ -1125,23 +1153,26 @@ export async function addMessagesHandler(
         ? pendingMessage?.streamId
         : undefined);
     if (order === pendingMessage?.order) lastAtReply = stepOrder;
-    const messageId = await ctx.db.insert("messages", {
-      ...messageDoc,
-      order,
-      stepOrder,
-      streamId: linked,
-      ...(generationId && messageDoc.status === "pending"
-        ? { generationId }
-        : {}),
-      // A step's pending row is the next step; what fills a step is that step.
-      turnId: stamp?.turnId,
-      step:
-        messageDoc.status === "pending"
-          ? (stamp?.next ?? stamp?.step)
-          : stamp?.step,
-      filledFrom: stamp?.filledFrom,
-      fillStep: stamp?.fillSteps?.[i],
-    });
+    const messageId = await ctx.db.insert(
+      "messages",
+      omitUndefined({
+        ...messageDoc,
+        order,
+        stepOrder,
+        streamId: linked,
+        ...(generationId && messageDoc.status === "pending"
+          ? { generationId }
+          : {}),
+        // A step's pending row is the next step; what fills a step is that step.
+        turnId: stamp?.turnId,
+        step:
+          messageDoc.status === "pending"
+            ? (stamp?.next ?? stamp?.step)
+            : stamp?.step,
+        filledFrom: stamp?.filledFrom,
+        fillStep: stamp?.fillSteps?.[i],
+      }),
+    );
     ownership.push({ previous: [], next: message.fileIds ?? [] });
     // TODO: delete the associated stream data for the order/stepOrder
     const inserted = (await ctx.db.get("messages", messageId))!;
@@ -1368,13 +1399,16 @@ export async function getMaxMessage(
   order?: number,
   afterStepOrder?: number,
 ) {
-  return orderedMessagesStream(ctx, {
-    threadId,
-    sortOrder: "desc",
-    startOrder: order,
-    startOrderBound: "eq",
-    afterStepOrder,
-  }).first();
+  return orderedMessagesStream(
+    ctx,
+    omitUndefined({
+      threadId,
+      sortOrder: "desc",
+      startOrder: order,
+      startOrderBound: "eq",
+      afterStepOrder,
+    }),
+  ).first();
 }
 
 export function orderedMessagesStream(
@@ -1532,13 +1566,13 @@ export async function endOrphanedReply(
   }
   if (stream) await holdForFill(ctx, stream, error);
   await failPending(ctx, [reply], error, reply.streamId);
-  const ending = {
+  const ending: Parameters<typeof fillEnded>[1] = omitUndefined({
     messageId: reply._id,
     stream: reply.streamId,
     error,
     onSaveMessages: hook,
     begun: turn?.generations,
-  };
+  });
   if (fill === "now" && (await fillEnded(ctx, ending, "or later"))) return;
   await ctx.scheduler.runAfter(0, internal.messages._fillEnded, ending);
 }
@@ -1687,7 +1721,7 @@ async function finalizePending(
       const transactionLimits = await recoveryLimits(ctx);
       recovered = await ctx.runMutation(
         internal.messages._recoverReply,
-        { messageId, result, streams },
+        omitUndefined({ messageId, result, streams }),
         { transactionLimits },
       );
     } catch (error) {
@@ -1779,24 +1813,24 @@ export const _recoverReply = internalMutation({
     const written = sources.slice(0, maxMessages);
     const saved = await addMessagesHandler(
       ctx,
-      {
+      omitUndefined({
         messages: messages.slice(0, maxMessages),
         threadId: message.threadId,
         agentName: message.agentName,
         failPendingSteps: false,
         pendingMessageId: messageId,
         userId: message.userId,
-      },
+      }),
       undefined,
       // What the reply's own stream carried: a turn's row stays the turn's
       // step, so a retry runs the step again instead of skipping it.
-      {
+      omitUndefined({
         turnId: message.turnId,
         step: message.step,
         filledFrom,
         fillSteps:
           filledFrom === undefined ? undefined : written.map((s) => s.step),
-      },
+      }),
       message,
     );
     // A step with a row written is saved: what the rest of it carried goes
@@ -1876,7 +1910,7 @@ export const updateMessage = mutation({
       ]);
     }
 
-    const patch: Partial<Doc<"messages">> = { ...args.patch };
+    const patch: MessagePatch = { ...args.patch };
 
     if (args.patch.message !== undefined) {
       patch.tool = isTool(args.patch.message);
@@ -1934,28 +1968,31 @@ export const respondToToolCallApprovals = mutation({
     );
     const request = read.find((doc) => doc._id === plan.requestMessageId)!;
     if (request.turnId || args.generate !== undefined) {
-      return await generations.respond(ctx, {
-        threadId: args.threadId,
-        agentName: args.agentName,
-        request,
-        message: plan.message,
-        onSaveMessages: args.onSaveMessages,
-        generate: args.generate,
-      });
+      return await generations.respond(
+        ctx,
+        omitUndefined({
+          threadId: args.threadId,
+          agentName: args.agentName,
+          request,
+          message: plan.message,
+          onSaveMessages: args.onSaveMessages,
+          generate: args.generate,
+        }),
+      );
     }
     // Read newest first through the request, so the first message read at
     // the request's order is that order's last step.
     const last = read.find((doc) => doc.order === request.order)!;
     const saved = await addMessagesHandler(
       ctx,
-      {
+      omitUndefined({
         threadId: args.threadId,
         agentName: args.agentName,
         promptMessageId: request._id,
         failPendingSteps: false,
         messages: [{ message: plan.message }],
         onSaveMessages: args.onSaveMessages,
-      },
+      }),
       { message: request, lastStepOrder: last.stepOrder },
     );
     return { messageId: saved.messages[0]._id as Id<"messages"> };
@@ -2094,14 +2131,17 @@ export const claimApproval = mutation({
       });
       return { kind: "run" as const, keyed: true };
     }
-    await ctx.db.insert("approvalClaims", {
-      threadId: args.threadId,
-      approvalId: args.approvalId,
-      messageId: args.messageId,
-      generationId: args.generationId,
-      key,
-      tool,
-    });
+    await ctx.db.insert(
+      "approvalClaims",
+      omitUndefined({
+        threadId: args.threadId,
+        approvalId: args.approvalId,
+        messageId: args.messageId,
+        generationId: args.generationId,
+        key,
+        tool,
+      }),
+    );
     if (tool === "execute" && runner?.openStep !== undefined) {
       await generations.hold(ctx, runner, runner.openStep);
     }
@@ -2257,14 +2297,17 @@ export const cloneMessageBatch = internalMutation({
     const target = await ctx.db.get("threads", args.targetThreadId);
     assert(target, `Thread ${args.targetThreadId} not found`);
     const orderOffset = args.insertAtOrder ?? 0;
-    const result = await listMessagesByThreadIdHandler(ctx, {
-      threadId: args.sourceThreadId,
-      excludeToolMessages: args.excludeToolMessages,
-      order: "desc",
-      paginationOpts: args.paginationOpts,
-      statuses: args.statuses,
-      upToAndIncludingMessageId: args.upToAndIncludingMessageId,
-    });
+    const result = await listMessagesByThreadIdHandler(
+      ctx,
+      omitUndefined({
+        threadId: args.sourceThreadId,
+        excludeToolMessages: args.excludeToolMessages,
+        order: "desc",
+        paginationOpts: args.paginationOpts,
+        statuses: args.statuses,
+        upToAndIncludingMessageId: args.upToAndIncludingMessageId,
+      }),
+    );
 
     // A source row goes to (its order + insertAtOrder, its stepOrder), and
     // is copied only if no target row is there, so a clone run again copies
@@ -2308,43 +2351,52 @@ export const cloneMessageBatch = internalMutation({
           assert(vector, `Vector ${m.embeddingId} not found`);
           const dimension = vector.vector.length;
           validateVectorDimension(dimension);
-          embeddingId = await insertVector(ctx, dimension, {
-            ...pick(vector, ["model", "table", "vector"]),
-            userId: args.copyUserIdForVectorSearch ? vector.userId : undefined,
-            threadId: args.targetThreadId,
-          });
+          embeddingId = await insertVector(
+            ctx,
+            dimension,
+            omitUndefined({
+              ...pick(vector, ["model", "table", "vector"]),
+              userId: args.copyUserIdForVectorSearch
+                ? vector.userId
+                : undefined,
+              threadId: args.targetThreadId,
+            }),
+          );
         }
         // parentMessageId would point into the source thread, and
         // remapping needs the parent copied first, which descending batches
         // do not guarantee, so the copy carries none, nor a prompt's
         // answer: a turn at a copied prompt replaces nothing.
-        const copyId = await ctx.db.insert("messages", {
-          ...omit(m, [
-            "_id",
-            "_creationTime",
-            "threadId",
-            "order",
-            "embeddingId",
-            "parentMessageId",
-            "streamId",
-            "generationId",
-            "fillFrom",
-            "filledFrom",
-            "fillStep",
-            "turnId",
-            "step",
-            "turnPrompt",
-            "answer",
-            "replyKey",
-          ]),
-          // Nothing will finish the copy of a reply still in progress.
-          ...(m.status === "pending"
-            ? { status: "failed" as const, error: COPIED_IN_PROGRESS }
-            : {}),
-          embeddingId,
-          threadId: args.targetThreadId,
-          order: orderOffset + m.order,
-        });
+        const copyId = await ctx.db.insert(
+          "messages",
+          omitUndefined({
+            ...omit(m, [
+              "_id",
+              "_creationTime",
+              "threadId",
+              "order",
+              "embeddingId",
+              "parentMessageId",
+              "streamId",
+              "generationId",
+              "fillFrom",
+              "filledFrom",
+              "fillStep",
+              "turnId",
+              "step",
+              "turnPrompt",
+              "answer",
+              "replyKey",
+            ]),
+            // Nothing will finish the copy of a reply still in progress.
+            ...(m.status === "pending"
+              ? { status: "failed" as const, error: COPIED_IN_PROGRESS }
+              : {}),
+            embeddingId,
+            threadId: args.targetThreadId,
+            order: orderOffset + m.order,
+          }),
+        );
         await copyApprovalClaims(ctx, m, copyId, args.targetThreadId);
       }),
     );
@@ -2377,11 +2429,14 @@ async function copyApprovalClaims(
     const claim = await approvalClaim(ctx, source.threadId, part.approvalId);
     if (claim?.messageId !== source._id) continue;
     if (await approvalClaim(ctx, targetThreadId, part.approvalId)) continue;
-    await ctx.db.insert("approvalClaims", {
-      ...pick(claim, ["approvalId", "generationId", "tool"]),
-      threadId: targetThreadId,
-      messageId: copyId,
-    });
+    await ctx.db.insert(
+      "approvalClaims",
+      omitUndefined({
+        ...pick(claim, ["approvalId", "generationId", "tool"]),
+        threadId: targetThreadId,
+        messageId: copyId,
+      }),
+    );
   }
 }
 
@@ -2538,7 +2593,7 @@ function getMessage(
 ) {
   const scope =
     threadId !== undefined
-      ? { threadId, userId }
+      ? { threadId, ...(userId !== undefined && { userId }) }
       : userId !== undefined
         ? { userId }
         : undefined;
@@ -2635,13 +2690,16 @@ export const searchMessages = action({
     const limit = args.limit;
     let textSearchMessages: MessageDoc[] | undefined;
     if (args.textSearch) {
-      textSearchMessages = await ctx.runQuery(api.messages.textSearch, {
-        searchAllMessagesForUserId: args.searchAllMessagesForUserId,
-        threadId: args.threadId,
-        targetMessageId: args.targetMessageId,
-        text: args.text,
-        limit,
-      });
+      textSearchMessages = await ctx.runQuery(
+        api.messages.textSearch,
+        omitUndefined({
+          searchAllMessagesForUserId: args.searchAllMessagesForUserId,
+          threadId: args.threadId,
+          targetMessageId: args.targetMessageId,
+          text: args.text,
+          limit,
+        }),
+      );
     }
     if (args.vectorSearch) {
       let embedding = args.embedding;
@@ -2650,11 +2708,11 @@ export const searchMessages = action({
         if (args.targetMessageId) {
           const target = await ctx.runQuery(
             api.messages.getMessageSearchFields,
-            {
+            omitUndefined({
               messageId: args.targetMessageId,
               threadId: args.threadId,
               searchAllMessagesForUserId: args.searchAllMessagesForUserId,
-            },
+            }),
           );
           assert(target, "Target message embedding not found.");
           embedding = target.embedding;
@@ -2665,14 +2723,18 @@ export const searchMessages = action({
       const dimension = embedding.length;
       validateVectorDimension(dimension);
       const vectors = (
-        await searchVectors(ctx, embedding, {
-          dimension,
-          model,
-          table: "messages",
-          searchAllMessagesForUserId: args.searchAllMessagesForUserId,
-          threadId: args.threadId,
-          limit,
-        })
+        await searchVectors(
+          ctx,
+          embedding,
+          omitUndefined({
+            dimension,
+            model,
+            table: "messages",
+            searchAllMessagesForUserId: args.searchAllMessagesForUserId,
+            threadId: args.threadId,
+            limit,
+          }),
+        )
       ).filter((v) => v._score > (args.vectorScoreThreshold ?? 0));
       // Reciprocal rank fusion
       const k = 10;
@@ -2688,7 +2750,7 @@ export const searchMessages = action({
       const embeddingIds = vectorScores.slice(0, limit).map((v) => v.id);
       const messages: MessageDoc[] = await ctx.runQuery(
         internal.messages._fetchSearchMessages,
-        {
+        omitUndefined({
           searchAllMessagesForUserId: args.searchAllMessagesForUserId,
           threadId: args.threadId,
           embeddingIds,
@@ -2698,7 +2760,7 @@ export const searchMessages = action({
           messageRange: args.messageRange ?? DEFAULT_MESSAGE_RANGE,
           beforeMessageId: args.targetMessageId,
           limit,
-        },
+        }),
       );
       return messages;
     }
@@ -2886,9 +2948,9 @@ export const getMessageSearchFields = query({
     ctx,
     args,
   ): Promise<{
-    text?: string | undefined;
-    embedding?: number[] | undefined;
-    embeddingModel?: string | undefined;
+    text?: string;
+    embedding?: number[];
+    embeddingModel?: string;
   }> => {
     const message = await getMessage(
       ctx,
@@ -2905,10 +2967,10 @@ export const getMessageSearchFields = query({
       embedding = target?.vector;
       embeddingModel = target?.model;
     }
-    return {
+    return omitUndefined({
       text,
       embedding,
       embeddingModel,
-    };
+    });
   },
 });

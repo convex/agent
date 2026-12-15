@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 /// <reference types="vite/client" />
 
 import { convexTest } from "convex-test";
@@ -364,10 +365,10 @@ describe("threads", () => {
     while (!currentResult.isDone && iterations < 10) {
       currentResult = await t.mutation(
         internal.threads._deletePageForThreadId,
-        {
+        omitUndefined({
           threadId: thread._id as Id<"threads">,
           cursor: currentResult.cursor,
-        },
+        }),
       );
       iterations++;
     }

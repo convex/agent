@@ -1,4 +1,5 @@
 "use client";
+import { omitUndefined } from "../../shared.js";
 import {
   type BetterOmit,
   type ErrorMessage,
@@ -159,11 +160,11 @@ export function useUIMessages<Query extends UIMessagesQuery<any, any>>(
       paginated.status === "LoadingFirstPage"
       ? "skip"
       : ({ ...args, paginationOpts: { cursor: null, numItems: 0 } } as any),
-    {
+    omitUndefined({
       startOrder,
       skipStreamIds: options.skipStreamIds,
       statuses: options.statuses,
-    },
+    }),
   );
 
   const results = useMemo(

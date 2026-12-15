@@ -83,11 +83,12 @@ const failedSave = app.action({
     const { threadId } = await agent.createThread(ctx, {});
     const failing: ActionCtx = {
       ...ctx,
-      runMutation: (async (reference, mutationArgs) => {
+      runMutation: (async (reference, ...rest) => {
+        const [mutationArgs] = rest;
         if ((mutationArgs as { pendingMessageId?: string }).pendingMessageId) {
           throw new Error("object save failed");
         }
-        return ctx.runMutation(reference, mutationArgs);
+        return ctx.runMutation(reference, ...rest);
       }) as ActionCtx["runMutation"],
     };
     const result = await agent.streamObject(

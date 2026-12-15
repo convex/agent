@@ -1,3 +1,4 @@
+import { omitUndefined } from "./shared.js";
 /// <reference types="vite/client" />
 
 import { omit } from "convex-helpers";
@@ -41,15 +42,18 @@ async function save(t: T, threadId: Id<"threads">, messages: Sent[]) {
 async function saveWhole(t: T, threadId: Id<"threads">, messages: Sent[]) {
   await t.run(async (ctx) => {
     for (const [stepOrder, message] of messages.entries()) {
-      await ctx.db.insert("messages", {
-        ...message,
-        threadId,
-        order: 0,
-        stepOrder,
-        status: "success",
-        tool: isTool(message.message),
-        text: extractText(message.message),
-      } as Omit<Doc<"messages">, "_id" | "_creationTime">);
+      await ctx.db.insert(
+        "messages",
+        omitUndefined({
+          ...message,
+          threadId,
+          order: 0,
+          stepOrder,
+          status: "success",
+          tool: isTool(message.message),
+          text: extractText(message.message),
+        }) as Omit<Doc<"messages">, "_id" | "_creationTime">,
+      );
     }
   });
 }

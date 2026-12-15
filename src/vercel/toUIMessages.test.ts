@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 import { assert } from "convex-helpers";
 import { describe, expect, it } from "vitest";
 import { isToolUIPart } from "ai";
@@ -1401,13 +1402,15 @@ describe("toUIMessages", () => {
         role: "assistant" | "tool",
         content: unknown[],
       ) =>
-        baseMessageDoc({
-          _id: `msg${stepOrder}`,
-          order: 1,
-          stepOrder,
-          tool: true,
-          message: { role, content } as MessageDoc["message"],
-        });
+        baseMessageDoc(
+          omitUndefined({
+            _id: `msg${stepOrder}`,
+            order: 1,
+            stepOrder,
+            tool: true,
+            message: { role, content } as MessageDoc["message"],
+          }),
+        );
       const call = (toolName: string, input: unknown) => ({
         type: "tool-call",
         toolCallId: "call_0",

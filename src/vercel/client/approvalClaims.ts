@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import type { ToolResultOutput } from "@ai-sdk/provider-utils";
 import type {
   ModelMessage,
@@ -94,16 +95,19 @@ export function approvalClaims(
     begun.add(toolCallId);
     kinds.set(toolCallId, kind);
     const claim = await ctx
-      .runMutation(component.messages.claimApproval, {
-        tool: kind,
-        threadId,
-        approvalId: decision.approvalId,
-        toolCallId,
-        messageId: decision.messageId,
-        generationId,
-        turn: turn?.handle,
-        generation: turn?.generation,
-      })
+      .runMutation(
+        component.messages.claimApproval,
+        omitUndefined({
+          tool: kind,
+          threadId,
+          approvalId: decision.approvalId,
+          toolCallId,
+          messageId: decision.messageId,
+          generationId,
+          turn: turn?.handle,
+          generation: turn?.generation,
+        }),
+      )
       .catch((error: unknown) => {
         failed.set(toolCallId, error);
         throw error;
@@ -133,7 +137,13 @@ export function approvalClaims(
       ? decisions.get(options.toolCallId)
       : undefined;
 
-  const claimed = (toolName: string, tool: Tool): Tool => {
+  // A `ToolSet` value, not `Tool`: the AI SDK types a tool without an output
+  // as `outputSchema?: undefined`, which `Tool`'s `outputSchema?:
+  // FlexibleSchema` rejects under `exactOptionalPropertyTypes`.
+  const claimed = (
+    toolName: string,
+    tool: ToolSet[string],
+  ): ToolSet[string] => {
     const execute = tool.execute;
     if (!execute) return tool;
     // The AI SDK's own conversion of what this generation's run or claim

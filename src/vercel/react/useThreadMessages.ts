@@ -1,4 +1,5 @@
 "use client";
+import { omitUndefined } from "../../shared.js";
 import {
   omit,
   type BetterOmit,
@@ -161,7 +162,7 @@ export function useThreadMessages<Query extends ThreadMessagesQuery<any, any>>(
       paginated.status === "LoadingFirstPage"
       ? "skip"
       : ({ ...args, paginationOpts: { cursor: null, numItems: 0 } } as any),
-    { startOrder, statuses: options.statuses },
+    omitUndefined({ startOrder, statuses: options.statuses }),
   );
 
   const threadId = args === "skip" ? undefined : args.threadId;
@@ -226,7 +227,10 @@ export function useStreamingThreadMessages<Query extends StreamQuery<any>>(
       : (omit(args, ["startOrder"]) as unknown as StreamQueryArgs<Query>);
   const startOrder =
     args === "skip" ? undefined : (args.startOrder ?? undefined);
-  const queryOptions = { startOrder, ...options };
+  const queryOptions = {
+    ...(startOrder !== undefined && { startOrder }),
+    ...options,
+  };
   return useStreamingDocs(query, queryArgs, queryOptions)?.flatMap(
     ({ docs }) => docs,
   );

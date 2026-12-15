@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import {
   smoothStream,
   type AsyncIterableStream,
@@ -110,11 +111,15 @@ export async function syncStreams(
   if (streamArgs.kind === "list") {
     return {
       kind: "list",
-      messages: await listStreams(ctx, component, {
-        threadId,
-        startOrder: streamArgs.startOrder,
-        includeStatuses,
-      }),
+      messages: await listStreams(
+        ctx,
+        component,
+        omitUndefined({
+          threadId,
+          startOrder: streamArgs.startOrder,
+          includeStatuses,
+        }),
+      ),
     };
   } else {
     return {
@@ -171,11 +176,14 @@ export async function listStreams(
     includeStatuses?: ("streaming" | "finished" | "aborted")[];
   },
 ): Promise<StreamMessage[]> {
-  return ctx.runQuery(component.streams.list, {
-    threadId,
-    startOrder,
-    statuses: includeStatuses,
-  });
+  return ctx.runQuery(
+    component.streams.list,
+    omitUndefined({
+      threadId,
+      startOrder,
+      statuses: includeStatuses,
+    }),
+  );
 }
 
 export type StreamingOptions = {
@@ -245,7 +253,7 @@ export function mergeTransforms<TOOLS extends ToolSet>(
       typeof options === "boolean"
         ? DEFAULT_STREAMING_OPTIONS.chunking
         : options.chunking;
-    transforms.push(smoothStream({ delayInMs: null, chunking }));
+    transforms.push(smoothStream(omitUndefined({ delayInMs: null, chunking })));
   }
   return transforms;
 }
@@ -415,10 +423,13 @@ export class DeltaStreamer<T> {
             s.kind === "handedOver")
         ) {
           const id = this.ctx
-            .runMutation(this.component.streams.create, {
-              ...this.metadata,
-              toolResultRows: "perResult",
-            })
+            .runMutation(
+              this.component.streams.create,
+              omitUndefined({
+                ...this.metadata,
+                toolResultRows: "perResult",
+              }),
+            )
             .then((id) => {
               this.#step({ type: "created", id });
               return id;

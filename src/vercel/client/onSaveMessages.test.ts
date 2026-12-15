@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { defineTestApp } from "convex-test";
 import { createFunctionHandle, defineSchema, defineTable } from "convex/server";
@@ -58,7 +59,10 @@ const recordText = app.internalMutation({
     for (const doc of docs) {
       if (!doc) continue;
       const { _id: messageId, status, text } = doc;
-      await ctx.db.insert("endings", { messageId, status, text });
+      await ctx.db.insert(
+        "endings",
+        omitUndefined({ messageId, status, text }),
+      );
     }
     return null;
   },
@@ -77,29 +81,32 @@ const agentWith = ({
   hook = "record",
   fails = false,
 }: { hook?: Hook; fails?: boolean } = {}): Agent =>
-  new Agent(component, {
-    name: "hooked",
-    tools: { lookup },
-    stopWhen: isStepCount(3),
-    onSaveMessages: hook === "none" ? undefined : internal.hook.record,
-    languageModel: mockModel(
-      fails
-        ? { fail: { error: "provider down" } }
-        : {
-            contentSteps: [
-              [
-                {
-                  type: "tool-call",
-                  toolCallId: "call-1",
-                  toolName: "lookup",
-                  input: JSON.stringify({ q: "x" }),
-                },
+  new Agent(
+    component,
+    omitUndefined({
+      name: "hooked",
+      tools: { lookup },
+      stopWhen: isStepCount(3),
+      onSaveMessages: hook === "none" ? undefined : internal.hook.record,
+      languageModel: mockModel(
+        fails
+          ? { fail: { error: "provider down" } }
+          : {
+              contentSteps: [
+                [
+                  {
+                    type: "tool-call",
+                    toolCallId: "call-1",
+                    toolName: "lookup",
+                    input: JSON.stringify({ q: "x" }),
+                  },
+                ],
+                [{ type: "text", text: "reply" }],
               ],
-              [{ type: "text", text: "reply" }],
-            ],
-          },
-    ),
-  });
+            },
+      ),
+    }),
+  );
 
 const vHook = v.optional(v.union(v.literal("record"), v.literal("none")));
 
@@ -140,18 +147,21 @@ const save = app.mutation({
     hook: vHook,
   },
   handler: async (ctx, args): Promise<string> => {
-    const agent = agentWith({ hook: args.hook });
-    const { messages } = await agent.saveMessages(ctx, {
-      threadId: args.threadId,
-      messages: [
-        args.pending
-          ? { role: "assistant", content: [] }
-          : { role: "user", content: args.text ?? "hi" },
-      ],
-      metadata: args.pending ? [{ status: "pending" }] : undefined,
-      failPendingSteps: args.restart,
-      skipEmbeddings: true,
-    });
+    const agent = agentWith(omitUndefined({ hook: args.hook }));
+    const { messages } = await agent.saveMessages(
+      ctx,
+      omitUndefined({
+        threadId: args.threadId,
+        messages: [
+          args.pending
+            ? { role: "assistant", content: [] }
+            : { role: "user", content: args.text ?? "hi" },
+        ],
+        metadata: args.pending ? [{ status: "pending" }] : undefined,
+        failPendingSteps: args.restart,
+        skipEmbeddings: true,
+      }),
+    );
     return messages[0]._id;
   },
 });
@@ -250,23 +260,29 @@ const remove = app.mutation({
     hook: vHook,
   },
   handler: async (ctx, args) => {
-    const agent = agentWith({ hook: args.hook });
+    const agent = agentWith(omitUndefined({ hook: args.hook }));
     if (args.messageIds?.length === 1) {
       await agent.deleteMessage(ctx, { messageId: args.messageIds[0] });
     } else if (args.messageIds) {
       await agent.deleteMessages(ctx, { messageIds: args.messageIds });
     } else if (args.range) {
-      await agent.deleteMessageRange(ctx, {
-        threadId: args.threadId,
-        startOrder: 0,
-        endOrder: args.endOrder ?? 100,
-        endStepOrder: args.endStepOrder,
-      });
+      await agent.deleteMessageRange(
+        ctx,
+        omitUndefined({
+          threadId: args.threadId,
+          startOrder: 0,
+          endOrder: args.endOrder ?? 100,
+          endStepOrder: args.endStepOrder,
+        }),
+      );
     } else if (args.thread) {
-      await agent.deleteThreadAsync(ctx, {
-        threadId: args.threadId,
-        pageSize: args.pageSize,
-      });
+      await agent.deleteThreadAsync(
+        ctx,
+        omitUndefined({
+          threadId: args.threadId,
+          pageSize: args.pageSize,
+        }),
+      );
     }
     return null;
   },
@@ -772,7 +788,10 @@ describe("a plain reply ended by something other than its writer", () => {
   async function streamedReply(twoSteps?: boolean) {
     vi.useFakeTimers();
     const { t, threadId } = await setup();
-    const reply = await t.mutation(api.hook.streamed, { threadId, twoSteps });
+    const reply = await t.mutation(
+      api.hook.streamed,
+      omitUndefined({ threadId, twoSteps }),
+    );
     vi.advanceTimersByTime(1);
     await t.finishInProgressScheduledFunctions();
     const endings = async () => {

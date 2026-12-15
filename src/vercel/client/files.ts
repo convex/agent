@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import type {
   AssistantContent,
   FilePart,
@@ -108,11 +109,14 @@ async function storeHashedFile(
   /** @deprecated Use `filePart`, which has the image `mediaType`. */
   imagePart: ImagePart | undefined;
 }> {
-  const reused = await ctx.runMutation(component.files.useExistingFile, {
-    hash,
-    filename,
-    mediaType: blob.type || undefined,
-  });
+  const reused = await ctx.runMutation(
+    component.files.useExistingFile,
+    omitUndefined({
+      hash,
+      filename,
+      mediaType: blob.type || undefined,
+    }),
+  );
   if (reused) {
     const url = await ctx.storage.getUrl(reused.storageId);
     if (!url) {
@@ -143,12 +147,12 @@ async function storeHashedFile(
   try {
     const { fileId, storageId } = await ctx.runMutation(
       component.files.addFile,
-      {
+      omitUndefined({
         storageId: newStorageId,
         hash,
         filename,
         mediaType: blob.type,
-      },
+      }),
     );
     newStorageRegistered = storageId === newStorageId;
     // A competing request can win after useExistingFile but before addFile.
@@ -230,12 +234,12 @@ function getParts(
   /** @deprecated Use `filePart`, which has the image `mediaType`. */
   imagePart: ImagePart | undefined;
 } {
-  const filePart: FilePart = {
+  const filePart: FilePart = omitUndefined({
     type: "file",
     data: new URL(url),
     mediaType,
     filename,
-  };
+  });
   const imagePart: ImagePart | undefined = mediaType.startsWith("image/")
     ? { type: "image", image: new URL(url), mediaType }
     : undefined;

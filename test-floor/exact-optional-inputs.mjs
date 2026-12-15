@@ -2,18 +2,20 @@
 // own input types once an app turns `exactOptionalPropertyTypes` on.
 //
 // The 0.7.12 bug this guards against (#681): `extractText` took a hand-written
-// `MessageLike` whose parts had `providerExecuted?: boolean`, while the stored
-// `Message` has `providerExecuted?: boolean | undefined`, because `v.optional`
-// infers `| undefined`. With the option off those are the same type, so the
-// repo's own typecheck and tests passed. With it on, `extractText(doc.message)`
-// did not compile.
+// `MessageLike` whose parts had `providerExecuted?: boolean`, while the
+// published type of the stored `Message` had
+// `providerExecuted?: boolean | undefined`. With the option off those are the
+// same type, so the repo's own typecheck and tests passed. With it on,
+// `extractText(doc.message)` did not compile.
 //
-// Compiling `src` with the option on does not catch this. The mismatch only
-// exists in `dist/*.d.ts`, where tsc writes the inferred types out with
-// `| undefined` and copies the hand-written ones as they are. So this script
-// loads the built declaration files twice, with the option off and on, and
-// asks the type checker whether each exported type is assignable to each input
-// type. A pair that is assignable only with the option off is the bug.
+// The mismatch came from building `dist/*.d.ts` with the option off: tsc then
+// writes types inferred from `v.optional` with `| undefined` and copies the
+// hand-written ones as they are. tsconfig.json now builds with the option on,
+// which writes both the same way. This script stays as the check on the built
+// files themselves: it loads them twice, with the option off and on, and asks
+// the type checker whether each exported type is assignable to each input
+// type. A pair that is assignable only with the option off is the bug, and it
+// would come back if the build option were turned off.
 //
 // run.sh runs this after `npm run build`.
 import fs from "node:fs";

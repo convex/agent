@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 import { deleteTurnsOf, endTurnsOf } from "./generations.js";
 import { assert, omit, pick } from "convex-helpers";
 import { partial } from "convex-helpers/validators";
@@ -188,7 +189,7 @@ export const _deletePageForThreadId = internalMutation({
   args: deleteThreadArgs,
   handler: async (ctx, args): Promise<DeleteThreadReturns> => {
     const { isDone, next } = await deleteThreadStep(ctx, args);
-    return { isDone, cursor: next.cursor };
+    return omitUndefined({ isDone, cursor: next.cursor });
   },
   returns: deleteThreadReturns,
 });
@@ -296,14 +297,14 @@ export async function deleteThreadStep(
   }
   return {
     isDone,
-    next: {
+    next: omitUndefined({
       threadId: args.threadId,
       limit: args.limit,
       cursor: messages.cursor,
       streamOrder: streams.streamOrder,
       deltaCursor: streams.deltaCursor,
       onSaveMessages: args.onSaveMessages,
-    },
+    }),
   };
 }
 
@@ -362,5 +363,5 @@ async function deletePageForThreadIdHandler(
     args.onSaveMessages,
     messages.page.map((doc) => ({ kind: "delete", doc })),
   );
-  return { cursor: undefined, isDone: messages.isDone };
+  return omitUndefined({ cursor: undefined, isDone: messages.isDone });
 }

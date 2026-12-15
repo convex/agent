@@ -230,7 +230,8 @@ const streamTextCleanupFailure = app.action({
     let aborts = 0;
     const failingCtx = {
       ...ctx,
-      runMutation: (async (reference, args) => {
+      runMutation: (async (reference, ...rest) => {
+        const [args] = rest;
         if (
           hasKeys(args, ["messageId", "result"]) ||
           (hasKeys(args, ["failPendingSteps"]) &&
@@ -238,7 +239,7 @@ const streamTextCleanupFailure = app.action({
         ) {
           throw new Error(CLEANUP_FAILURE_TEXT);
         }
-        return ctx.runMutation(reference, args);
+        return ctx.runMutation(reference, ...rest);
       }) as typeof ctx.runMutation,
     };
     let caught: string | undefined;
@@ -488,7 +489,8 @@ const streamTextFinalSaveRejected = app.action({
   handler: async (ctx, { threadId }) => {
     const racingCtx = {
       ...ctx,
-      runMutation: (async (reference, args) => {
+      runMutation: (async (reference, ...rest) => {
+        const [args] = rest;
         if (
           hasKeys(args, ["finishStreamId", "pendingMessageId"]) &&
           typeof args.finishStreamId === "string" &&
@@ -502,7 +504,7 @@ const streamTextFinalSaveRejected = app.action({
             ],
           });
         }
-        return ctx.runMutation(reference, args);
+        return ctx.runMutation(reference, ...rest);
       }) as typeof ctx.runMutation,
     };
     try {
@@ -525,7 +527,8 @@ const streamTextThreadDeletedBeforeStream = app.action({
   handler: async (ctx, { threadId, returnImmediately }) => {
     const deletingCtx = {
       ...ctx,
-      runMutation: (async (reference, args) => {
+      runMutation: (async (reference, ...rest) => {
+        const [args] = rest;
         if (hasKeys(args, ["createStream"]) && args.createStream) {
           await ctx.runAction(
             components.agent.threads.deleteAllForThreadIdSync,
@@ -534,7 +537,7 @@ const streamTextThreadDeletedBeforeStream = app.action({
             },
           );
         }
-        return ctx.runMutation(reference, args);
+        return ctx.runMutation(reference, ...rest);
       }) as typeof ctx.runMutation,
     };
     const errors: string[] = [];

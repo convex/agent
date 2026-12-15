@@ -8,41 +8,45 @@ export type PersistedUIMessageChunkRecord = Record<string, unknown> & {
 
 class PersistedUIMessageChunkError extends Error {}
 
+// `reducePersistedUIMessageChunks` builds these parts with a key for every
+// field it reads from the chunk, set to `undefined` when the chunk has none
+// (persistedUIMessageChunks.test.ts asserts that shape with `toStrictEqual`),
+// so each optional field also accepts `undefined`.
 export type PersistedTextPart = {
   type: "text";
   text: string;
   state: "streaming" | "done";
-  citations?: Citation[];
-  providerMetadata?: ProviderMetadata;
+  citations?: Citation[] | undefined;
+  providerMetadata?: ProviderMetadata | undefined;
 };
 
 export type PersistedReasoningPart = {
   type: "reasoning";
-  id?: string;
+  id?: string | undefined;
   text: string;
   state: "streaming" | "done";
-  providerMetadata?: ProviderMetadata;
+  providerMetadata?: ProviderMetadata | undefined;
 };
 
 export type PersistedFilePart = {
   type: "file";
   url: string;
   mediaType: string;
-  filename?: string;
-  providerMetadata?: ProviderMetadata;
+  filename?: string | undefined;
+  providerMetadata?: ProviderMetadata | undefined;
 };
 
 export type PersistedReasoningFilePart = {
   type: "reasoning-file";
   url: string;
   mediaType: string;
-  providerMetadata?: ProviderMetadata;
+  providerMetadata?: ProviderMetadata | undefined;
 };
 
 export type PersistedCustomPart = {
   type: "custom";
   kind: string;
-  providerMetadata?: ProviderMetadata;
+  providerMetadata?: ProviderMetadata | undefined;
 };
 
 export type PersistedSourcePart =
@@ -50,21 +54,21 @@ export type PersistedSourcePart =
       type: "source-url";
       sourceId: string;
       url: string;
-      title?: string;
-      providerMetadata?: ProviderMetadata;
+      title?: string | undefined;
+      providerMetadata?: ProviderMetadata | undefined;
     }
   | {
       type: "source-document";
       sourceId: string;
       mediaType: string;
       title: string;
-      filename?: string;
-      providerMetadata?: ProviderMetadata;
+      filename?: string | undefined;
+      providerMetadata?: ProviderMetadata | undefined;
     };
 
 export type PersistedToolPart = {
   type: `tool-${string}` | "dynamic-tool";
-  toolName?: string;
+  toolName?: string | undefined;
   toolCallId: string;
   state:
     | "input-streaming"
@@ -75,29 +79,29 @@ export type PersistedToolPart = {
     | "output-error"
     | "output-denied";
   input?: unknown;
-  rawInput?: string;
-  inputEncoding?: "json" | "text";
+  rawInput?: string | undefined;
+  inputEncoding?: "json" | "text" | undefined;
   output?: unknown;
-  errorText?: string;
-  providerExecuted?: boolean;
-  callProviderMetadata?: ProviderMetadata;
-  resultProviderMetadata?: ProviderMetadata;
-  preliminary?: boolean;
-  title?: string;
-  toolMetadata?: Record<string, unknown>;
+  errorText?: string | undefined;
+  providerExecuted?: boolean | undefined;
+  callProviderMetadata?: ProviderMetadata | undefined;
+  resultProviderMetadata?: ProviderMetadata | undefined;
+  preliminary?: boolean | undefined;
+  title?: string | undefined;
+  toolMetadata?: Record<string, unknown> | undefined;
   approval?: {
     id: string;
-    approved?: boolean;
-    reason?: string;
-    isAutomatic?: boolean;
-    signature?: string;
+    approved?: boolean | undefined;
+    reason?: string | undefined;
+    isAutomatic?: boolean | undefined;
+    signature?: string | undefined;
     inputSchemaInput?: unknown;
   };
 };
 
 export type PersistedDataPart = {
   type: `data-${string}`;
-  id?: string;
+  id?: string | undefined;
   data: unknown;
 };
 

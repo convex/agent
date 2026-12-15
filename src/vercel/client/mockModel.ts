@@ -117,7 +117,9 @@ export class MockLanguageModel implements LanguageModelV4 {
             if (c.type !== "text" && c.type !== "reasoning") {
               return [c];
             }
-            const metadata = pick(c, ["providerMetadata"]);
+            const metadata = c.providerMetadata !== undefined && {
+              providerMetadata: c.providerMetadata,
+            };
             const deltas = c.text.split(" ");
             const parts: LanguageModelV4StreamPart[] = [];
             if (c.type === "reasoning") {

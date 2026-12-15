@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 import { stream } from "convex-helpers/server/stream";
 import { nullable } from "convex-helpers/validators";
 import { paginationOptsValidator } from "convex/server";
@@ -138,10 +139,10 @@ async function deletePageForUserId(
   const result = await deleteThreadStep(ctx, thread);
   return {
     isDone: false,
-    next: {
+    next: omitUndefined({
       userId: args.userId,
       thread: result.isDone ? undefined : result.next,
-    },
+    }),
   };
 }
 

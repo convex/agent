@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 /// <reference types="vite/client" />
 
 import { describe, expect, test } from "vitest";
@@ -95,9 +96,14 @@ describe("storeFile", () => {
           options.push(opts);
           return store(blob, opts);
         };
-        await storeFile(ctx, components.agent, new Blob(["hello"]), {
-          sha256,
-        });
+        await storeFile(
+          ctx,
+          components.agent,
+          new Blob(["hello"]),
+          omitUndefined({
+            sha256,
+          }),
+        );
       });
       expect(options).toEqual([{ sha256: HELLO_SHA256_BASE64 }]);
     },

@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import type {
   LanguageModelV4,
   LanguageModelV4Content,
@@ -111,12 +112,15 @@ export async function runTurnJob(
     failure ??= failureOf(e);
     throw e;
   } finally {
-    const returned = ctx.runMutation(component.generations.returned, {
-      threadId,
-      turn,
-      error,
-      failure,
-    });
+    const returned = ctx.runMutation(
+      component.generations.returned,
+      omitUndefined({
+        threadId,
+        turn,
+        error,
+        failure,
+      }),
+    );
     if (error === undefined) {
       await returned;
     } else {
@@ -234,7 +238,7 @@ const noUsage: LanguageModelV4Usage = {
 
 function usageOf(u: Usage | undefined): LanguageModelV4Usage {
   if (!u) return noUsage;
-  return {
+  return omitUndefined({
     inputTokens: {
       total: u.promptTokens,
       noCache: u.nonCachedInputTokens,
@@ -247,7 +251,7 @@ function usageOf(u: Usage | undefined): LanguageModelV4Usage {
       reasoning: u.reasoningTokens,
     },
     raw: u.raw as LanguageModelV4Usage["raw"],
-  };
+  });
 }
 
 const finishOf = (content: LanguageModelV4Content[], unified?: string) => ({
@@ -303,9 +307,11 @@ function contentOf(
       return m.content ? [{ type: "text", text: m.content }] : [];
     }
     return m.content.flatMap((p): LanguageModelV4Content[] => {
-      const meta = {
-        providerMetadata: (p as { providerOptions?: SharedV4ProviderMetadata })
-          .providerOptions,
+      const { providerOptions } = p as {
+        providerOptions?: SharedV4ProviderMetadata;
+      };
+      const meta = providerOptions !== undefined && {
+        providerMetadata: providerOptions,
       };
       if (p.type === "text") return [{ type: "text", text: p.text, ...meta }];
       if (p.type === "reasoning") {
@@ -319,7 +325,7 @@ function contentOf(
       }
       if (p.type === "tool-call") {
         return [
-          {
+          omitUndefined({
             type: "tool-call",
             toolCallId: p.toolCallId,
             toolName: p.toolName,
@@ -330,7 +336,7 @@ function contentOf(
             ),
             providerExecuted: p.providerExecuted,
             ...meta,
-          },
+          }),
         ];
       }
       // A provider-executed tool's result is the model's output, not a call's.
@@ -379,14 +385,14 @@ function stepOf(docs: MessageDoc[]): Step {
     ),
   ];
   const assistant = docs.find((d) => d.message?.role === "assistant");
-  return {
+  return omitUndefined({
     content,
     finishReason: finishOf(content, assistant?.finishReason),
     usage: usageOf(assistant?.usage),
     providerMetadata: assistant?.providerMetadata,
     // A turn's rows are saved by serializeWarnings: the AI SDK's own types.
     warnings: assistant?.warnings as SharedV4Warning[] | undefined,
-  };
+  });
 }
 
 function outputsOf(messages: ModelMessage[]) {
@@ -516,7 +522,9 @@ function partsOf(step: Step): LanguageModelV4StreamPart[] {
   step.content.forEach((c, i) => {
     const id = `r${i}`;
     if (c.type === "text" || c.type === "reasoning") {
-      const meta = { providerMetadata: c.providerMetadata };
+      const meta = c.providerMetadata !== undefined && {
+        providerMetadata: c.providerMetadata,
+      };
       parts.push(
         { type: `${c.type}-start`, id, ...meta },
         { type: `${c.type}-delta`, id, delta: c.text },
@@ -609,11 +617,14 @@ function recording(
         >({
           async transform(part, controller) {
             if (part.type === "text-start" || part.type === "reasoning-start") {
-              open.set(part.id, {
-                type: part.type === "text-start" ? "text" : "reasoning",
-                text: "",
-                providerMetadata: part.providerMetadata,
-              });
+              open.set(
+                part.id,
+                omitUndefined({
+                  type: part.type === "text-start" ? "text" : "reasoning",
+                  text: "",
+                  providerMetadata: part.providerMetadata,
+                }),
+              );
             } else if (
               part.type === "text-delta" ||
               part.type === "reasoning-delta"
@@ -630,10 +641,12 @@ function recording(
               part.type === "reasoning-end"
             ) {
               const o = open.get(part.id)!;
-              state.content.push({
-                ...o,
-                providerMetadata: part.providerMetadata ?? o.providerMetadata,
-              });
+              state.content.push(
+                omitUndefined({
+                  ...o,
+                  providerMetadata: part.providerMetadata ?? o.providerMetadata,
+                }),
+              );
             } else if (kept(part)) {
               state.content.push(part as LanguageModelV4Content);
             }

@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 import type {
   FunctionArgs,
   FunctionReturnType,
@@ -60,13 +61,17 @@ export async function listMessages(
       continueCursor: paginationOpts.cursor ?? "",
     };
   }
-  return runQuery(ctx, component.messages.listMessagesByThreadId, {
-    order: "desc",
-    threadId,
-    paginationOpts,
-    excludeToolMessages,
-    statuses,
-  });
+  return runQuery(
+    ctx,
+    component.messages.listMessagesByThreadId,
+    omitUndefined({
+      order: "desc",
+      threadId,
+      paginationOpts,
+      excludeToolMessages,
+      statuses,
+    }),
+  );
 }
 
 export type MessageOrder = number | "next";
@@ -177,24 +182,28 @@ export async function addMessages(
     ),
     encodeToolJsonInMessages,
     (messages) =>
-      runMutation(ctx, component.messages.addMessages, {
-        threadId: args.threadId,
-        userId: args.userId ?? undefined,
-        agentName: args.agentName,
-        promptMessageId: args.promptMessageId,
-        order: args.order,
-        idempotencyKey: args.idempotencyKey,
-        pendingMessageId: args.pendingMessageId,
-        embeddings,
-        messages,
-        failPendingSteps: args.failPendingSteps ?? false,
-        onSaveMessages: args.onSaveMessages,
-        createStream: args.createStream,
-        generationId: args.generationId,
-        replyKey: args.replyKey,
-        reuseReply: args.reuseReply,
-        replaceReply: args.replaceReply,
-        generate: args.generate,
-      }),
+      runMutation(
+        ctx,
+        component.messages.addMessages,
+        omitUndefined({
+          threadId: args.threadId,
+          userId: args.userId ?? undefined,
+          agentName: args.agentName,
+          promptMessageId: args.promptMessageId,
+          order: args.order,
+          idempotencyKey: args.idempotencyKey,
+          pendingMessageId: args.pendingMessageId,
+          embeddings,
+          messages,
+          failPendingSteps: args.failPendingSteps ?? false,
+          onSaveMessages: args.onSaveMessages,
+          createStream: args.createStream,
+          generationId: args.generationId,
+          replyKey: args.replyKey,
+          reuseReply: args.reuseReply,
+          replaceReply: args.replaceReply,
+          generate: args.generate,
+        }),
+      ),
   );
 }

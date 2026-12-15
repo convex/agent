@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { mergedStream, stream } from "convex-helpers/server/stream";
 import { v } from "convex/values";
 import type { Id } from "../_generated/dataModel.js";
@@ -124,13 +125,16 @@ export async function insertVector(
   dimension: VectorDimension,
   v: EmbeddingsWithoutDenormalizedFields,
 ) {
-  return ctx.db.insert(getVectorTableName(dimension), {
-    ...v,
-    model_table_userId: v.userId ? [v.model, v.table, v.userId] : undefined,
-    model_table_threadId: v.threadId
-      ? [v.model, v.table, v.threadId]
-      : undefined,
-  });
+  return ctx.db.insert(
+    getVectorTableName(dimension),
+    omitUndefined({
+      ...v,
+      model_table_userId: v.userId ? [v.model, v.table, v.userId] : undefined,
+      model_table_threadId: v.threadId
+        ? [v.model, v.table, v.threadId]
+        : undefined,
+    }),
+  );
 }
 
 export function searchVectors(
@@ -147,23 +151,27 @@ export function searchVectors(
   },
 ) {
   const tableName = getVectorTableName(args.dimension);
-  return ctx.vectorSearch(tableName, "vector", {
-    vector,
-    // TODO: to support more tables, add more "OR" clauses for each.
-    filter: (q) =>
-      args.searchAllMessagesForUserId
-        ? q.eq("model_table_userId", [
-            args.model,
-            args.table,
-            args.searchAllMessagesForUserId,
-          ])
-        : q.eq("model_table_threadId", [
-            args.model,
-            args.table,
-            args.threadId!,
-          ]),
-    limit: args.limit,
-  });
+  return ctx.vectorSearch(
+    tableName,
+    "vector",
+    omitUndefined({
+      vector,
+      // TODO: to support more tables, add more "OR" clauses for each.
+      filter: (q) =>
+        args.searchAllMessagesForUserId
+          ? q.eq("model_table_userId", [
+              args.model,
+              args.table,
+              args.searchAllMessagesForUserId,
+            ])
+          : q.eq("model_table_threadId", [
+              args.model,
+              args.table,
+              args.threadId!,
+            ]),
+      limit: args.limit,
+    }),
+  );
 }
 
 export const updateBatch = mutation({

@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { expect, test } from "vitest";
 import { MockEmbeddingModelV4 } from "ai/test";
 import { makeFunctionReference } from "convex/server";
@@ -40,12 +41,15 @@ async function setup() {
     /** A webhook's mutation: saves its event's text and starts the reply. */
     deliver: (idempotencyKey: string | undefined, to = threadId) =>
       t.mutation((ctx) =>
-        agent.saveMessage(ctx, {
-          threadId: to,
-          prompt: "Hello",
-          idempotencyKey,
-          generate: respond,
-        }),
+        agent.saveMessage(
+          ctx,
+          omitUndefined({
+            threadId: to,
+            prompt: "Hello",
+            idempotencyKey,
+            generate: respond,
+          }),
+        ),
       ),
     drain: () => t.finishAllScheduledFunctions(() => {}),
     rows: async (of = threadId) =>
@@ -171,12 +175,16 @@ test("a key saved with no userId repeats for its messages' user, and another use
   );
   const save = (userId?: string) =>
     s.t.mutation((ctx) =>
-      saveMessage(ctx, component, {
-        threadId,
-        userId,
-        prompt: "Event.",
-        idempotencyKey: "evt1",
-      }),
+      saveMessage(
+        ctx,
+        component,
+        omitUndefined({
+          threadId,
+          userId,
+          prompt: "Event.",
+          idempotencyKey: "evt1",
+        }),
+      ),
     );
   const first = await save();
   const alice = await save("alice");
@@ -194,12 +202,16 @@ test("a key the thread's owner saved by passing its userId is not repeated by a 
   );
   const save = (userId?: string) =>
     s.t.mutation((ctx) =>
-      saveMessage(ctx, component, {
-        threadId,
-        userId,
-        prompt: "Event.",
-        idempotencyKey: "evt1",
-      }),
+      saveMessage(
+        ctx,
+        component,
+        omitUndefined({
+          threadId,
+          userId,
+          prompt: "Event.",
+          idempotencyKey: "evt1",
+        }),
+      ),
     );
   const alice = await save("alice");
   const unowned = await save();

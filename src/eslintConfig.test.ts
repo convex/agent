@@ -38,7 +38,8 @@ describe("provider adapter boundary lint selectors", () => {
     );
 
     expect(messages).toHaveLength(7);
-    expect(messages.every((message) => message.ruleId === "no-restricted-syntax"))
-      .toBe(true);
+    expect(
+      messages.every((message) => message.ruleId === "no-restricted-syntax"),
+    ).toBe(true);
   });
 });

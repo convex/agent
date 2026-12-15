@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { type ModelMessage } from "ai";
 import type { MessageDoc } from "../../validators.js";
 import { embedMessages, getPromptArray } from "./search.js";
@@ -103,33 +104,40 @@ export async function saveInputMessages(
   // and saved steps back. A plain generation saves its input messages.
   const saved =
     args.turn !== undefined
-      ? await ctx.runMutation(component.generations.begin, {
-          turn: args.turn,
-          threadId,
-          userId,
-          promptMessageId: args.promptMessageId,
-          failPendingSteps: true,
-          onSaveMessages: args.onSaveMessagesHandle,
-          createStream: args.createStream,
-        })
-      : await saveAgentMessages(ctx, component, {
-          threadId,
-          userId,
-          messages: [...toSave, { role: "assistant", content: [] }],
-          metadata: [
-            ...Array.from({ length: toSave.length }, () => ({})),
-            { status: "pending" },
-          ],
-          failPendingSteps: !!args.promptMessageId,
-          promptMessageId: args.promptMessageId,
-          embeddings,
-          onSaveMessages: args.onSaveMessagesHandle,
-          createStream: args.createStream,
-          generationId: args.generationId,
-          replyKey: args.replyKey,
-          reuseReply: args.reuseReply,
-          replaceReply: args.replaceReply,
-        });
+      ? await ctx.runMutation(
+          component.generations.begin,
+          omitUndefined({
+            turn: args.turn,
+            threadId,
+            userId,
+            promptMessageId: args.promptMessageId,
+            failPendingSteps: true,
+            onSaveMessages: args.onSaveMessagesHandle,
+            createStream: args.createStream,
+          }),
+        )
+      : await saveAgentMessages(
+          ctx,
+          component,
+          omitUndefined({
+            threadId,
+            userId,
+            messages: [...toSave, { role: "assistant", content: [] }],
+            metadata: [
+              ...Array.from({ length: toSave.length }, () => ({})),
+              { status: "pending" },
+            ],
+            failPendingSteps: !!args.promptMessageId,
+            promptMessageId: args.promptMessageId,
+            embeddings,
+            onSaveMessages: args.onSaveMessagesHandle,
+            createStream: args.createStream,
+            generationId: args.generationId,
+            replyKey: args.replyKey,
+            reuseReply: args.reuseReply,
+            replaceReply: args.replaceReply,
+          }),
+        );
   const resume = saved.resume as Resume | undefined;
   // A plain generation with a finished reply saves nothing: that reply came
   // back in saved.messages, and replays.
@@ -142,7 +150,7 @@ export async function saveInputMessages(
       resume,
     };
   }
-  return {
+  return omitUndefined({
     streamId: saved.streamId,
     promptMessageId: toSave.length
       ? saved.messages.at(-2)!._id
@@ -150,5 +158,5 @@ export async function saveInputMessages(
     pendingMessage: saved.messages.at(-1),
     savedMessages: saved.messages.slice(0, -1),
     resume,
-  };
+  });
 }

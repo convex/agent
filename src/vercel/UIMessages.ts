@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 import {
   convertToModelMessages,
   type UIMessage as AIUIMessage,
@@ -141,7 +142,7 @@ export async function fromUIMessages<METADATA = unknown>(
   const nested = await Promise.all(
     messages.map(async (uiMessage) => {
       const stepOrder = uiMessage.stepOrder;
-      const commonFields = {
+      const commonFields = omitUndefined({
         ...pick(meta, [
           "threadId",
           "userId",
@@ -157,7 +158,7 @@ export async function fromUIMessages<METADATA = unknown>(
         // to override
         _id: uiMessage.id,
         tool: false,
-      } satisfies MessageDoc & { streaming: boolean; metadata?: METADATA };
+      }) satisfies MessageDoc & { streaming: boolean; metadata?: METADATA };
       const decoded = decodeUIMessageToolJson(uiMessage);
       const modelMessages = await convertToModelMessages([decoded]);
       const citations = uiMessage.parts.flatMap((part) =>
@@ -208,7 +209,7 @@ export async function fromUIMessages<METADATA = unknown>(
           }
           const tool = isTool(message);
           const doc: MessageDoc & { streaming: boolean; metadata?: METADATA } =
-            {
+            omitUndefined({
               ...commonFields,
               _id: uiMessage.id + `-${i}`,
               stepOrder: stepOrder + i,
@@ -217,7 +218,7 @@ export async function fromUIMessages<METADATA = unknown>(
               text: extractText(message),
               ...deriveReasoning(message),
               finishReason: tool ? "tool-calls" : "stop",
-            };
+            });
           if (Array.isArray(modelMessage.content)) {
             // convertToModelMessages changes providerMetadata to providerOptions
             const providerOptions = messageProviderMetadata(
@@ -244,17 +245,17 @@ function fromSourceParts(parts: UIMessage["parts"]): Infer<typeof vSource>[] {
   return parts
     .map((part) => {
       if (part.type === "source-url") {
-        return {
+        return omitUndefined({
           type: "source",
           sourceType: "url",
           url: part.url,
           id: part.sourceId,
           providerMetadata: part.providerMetadata,
           title: part.title,
-        } satisfies Infer<typeof vSource>;
+        }) satisfies Infer<typeof vSource>;
       }
       if (part.type === "source-document") {
-        return {
+        return omitUndefined({
           type: "source",
           sourceType: "document",
           mediaType: part.mediaType,
@@ -262,7 +263,7 @@ function fromSourceParts(parts: UIMessage["parts"]): Infer<typeof vSource>[] {
           providerMetadata: part.providerMetadata,
           title: part.title,
           filename: part.filename,
-        } satisfies Infer<typeof vSource>;
+        }) satisfies Infer<typeof vSource>;
       }
       return undefined;
     })
@@ -398,7 +399,7 @@ function createSystemUIMessage<
       : {}),
   };
 
-  return {
+  return omitUndefined({
     id: message._id,
     _creationTime: message._creationTime,
     order: message.order,
@@ -411,7 +412,7 @@ function createSystemUIMessage<
     userId: message.userId,
     parts: [{ type: "text", text, ...partCommon } satisfies TextUIPart],
     metadata: message.metadata,
-  };
+  });
 }
 
 function extractTextFromMessageDoc(message: MessageDoc): string {
@@ -460,7 +461,7 @@ function createUserUIMessage<
     }
   }
 
-  return {
+  return omitUndefined({
     id: message._id,
     _creationTime: message._creationTime,
     order: message.order,
@@ -472,7 +473,7 @@ function createUserUIMessage<
     userId: message.userId,
     parts,
     metadata: message.metadata,
-  };
+  });
 }
 
 function createAssistantUIMessage<
@@ -575,11 +576,13 @@ function createAssistantUIMessage<
           allParts.push(toUIReasoningFilePart(contentPart));
           break;
         case "custom":
-          allParts.push({
-            type: "custom",
-            kind: contentPart.kind,
-            providerMetadata: contentPart.providerOptions,
-          } satisfies CustomContentUIPart);
+          allParts.push(
+            omitUndefined({
+              type: "custom",
+              kind: contentPart.kind,
+              providerMetadata: contentPart.providerOptions,
+            }) satisfies CustomContentUIPart,
+          );
           break;
         case "file":
         case "image":
@@ -590,13 +593,17 @@ function createAssistantUIMessage<
             type: "step-start",
           } satisfies StepStartUIPart);
           const callProviderMetadata = ownProviderMetadata(contentPart);
+          const shownProviderMetadata =
+            metadataOf(contentPart).providerMetadata;
           const toolPart = {
             ...toolPartFields(contentPart.toolName, stored),
             toolCallId: contentPart.toolCallId,
             input: contentPart.input as DeepPartial<
               TOOLS[keyof TOOLS & string]["input"]
             >,
-            providerExecuted: contentPart.providerExecuted,
+            ...(contentPart.providerExecuted !== undefined && {
+              providerExecuted: contentPart.providerExecuted,
+            }),
             ...(message.streaming
               ? {
                   state: "input-streaming",
@@ -604,8 +611,9 @@ function createAssistantUIMessage<
                 }
               : {
                   state: "input-available",
-                  callProviderMetadata:
-                    metadataOf(contentPart).providerMetadata,
+                  ...(shownProviderMetadata !== undefined && {
+                    callProviderMetadata: shownProviderMetadata,
+                  }),
                 }),
           } as ToolUIPart<TOOLS> | DynamicToolUIPart;
           allParts.push(toolPart);
@@ -627,7 +635,9 @@ function createAssistantUIMessage<
               approval: {
                 id: "",
                 approved: false,
-                reason: typedPart.output.reason,
+                ...(typedPart.output.reason !== undefined && {
+                  reason: typedPart.output.reason,
+                }),
               },
             } as ToolUIPart<TOOLS> | DynamicToolUIPart);
             break;
@@ -706,7 +716,9 @@ function createAssistantUIMessage<
                   approval: {
                     id: contentPart.approvalId,
                     approved: true,
-                    reason: contentPart.reason,
+                    ...(contentPart.reason !== undefined && {
+                      reason: contentPart.reason,
+                    }),
                   },
                 }
               : {
@@ -714,7 +726,9 @@ function createAssistantUIMessage<
                   approval: {
                     id: contentPart.approvalId,
                     approved: false,
-                    reason: contentPart.reason,
+                    ...(contentPart.reason !== undefined && {
+                      reason: contentPart.reason,
+                    }),
                   },
                 }),
           });
@@ -739,14 +753,14 @@ function createAssistantUIMessage<
     }
   }
 
-  return {
+  return omitUndefined({
     ...common,
     role: "assistant",
     text: joinText(allParts),
     status,
     parts: allParts,
     metadata: group.find((m) => m.metadata)?.metadata,
-  };
+  });
 }
 
 type ModelPart = Exclude<Content, string>[number];
@@ -770,7 +784,7 @@ function ownProviderMetadata(part: object): ProviderOptions | undefined {
 function partProviderMetadata(
   message: MessageDoc,
   content: readonly object[],
-): (part?: object) => { providerMetadata?: ProviderOptions } {
+): (part?: object) => { providerMetadata?: NonNullable<ProviderOptions> } {
   const own = content.some((part) => ownProviderMetadata(part));
   return (part) => {
     const providerMetadata = own
@@ -782,12 +796,12 @@ function partProviderMetadata(
 
 function toUIReasoningFilePart(part: ReasoningFilePart): ReasoningFileUIPart {
   const data = part.data;
-  return {
+  return omitUndefined({
     type: "reasoning-file",
     mediaType: part.mediaType,
     url: toUIReasoningFileUrl(data, part.mediaType),
     providerMetadata: part.providerOptions,
-  };
+  });
 }
 
 function toUIReasoningFileUrl(
@@ -826,22 +840,22 @@ function toSourcePart(
   part: SourcePart | Infer<typeof vSource>,
 ): SourceUrlUIPart | SourceDocumentUIPart {
   if (part.sourceType === "url") {
-    return {
+    return omitUndefined({
       type: "source-url",
       url: part.url,
       sourceId: part.id,
       providerMetadata: part.providerMetadata,
       title: part.title,
-    } satisfies SourceUrlUIPart;
+    }) satisfies SourceUrlUIPart;
   }
-  return {
+  return omitUndefined({
     type: "source-document",
     mediaType: part.mediaType,
     sourceId: part.id,
     title: part.title,
     filename: part.filename,
     providerMetadata: part.providerMetadata,
-  } satisfies SourceDocumentUIPart;
+  }) satisfies SourceDocumentUIPart;
 }
 
 /**
@@ -897,12 +911,16 @@ export function combineUIMessages(messages: UIMessage[]): UIMessage[] {
         newParts.push(part);
       }
     }
-    acc.push({
-      ...previous,
-      ...pick(message, ["status", "metadata", "agentName"]),
-      parts: newParts,
-      text: joinText(newParts),
-    });
+    // `pick` types agentName as `string | undefined`, which UIMessage's
+    // optional agentName does not accept, so omitUndefined drops it when unset.
+    acc.push(
+      omitUndefined({
+        ...previous,
+        ...pick(message, ["status", "metadata", "agentName"]),
+        parts: newParts,
+        text: joinText(newParts),
+      }),
+    );
     return acc;
   }, [] as UIMessage[]);
   return combined;

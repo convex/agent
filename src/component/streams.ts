@@ -1,3 +1,4 @@
+import { omitUndefined } from "../shared.js";
 import { convexValueSize } from "../streaming/valueSize.js";
 import { assert, omit, pick } from "convex-helpers";
 import { v } from "convex/values";
@@ -349,7 +350,7 @@ export const list = query({
 });
 
 function publicStreamMessage(m: Doc<"streamingMessages">): StreamMessage {
-  return {
+  return omitUndefined({
     streamId: m._id,
     ...(m.state.kind === "streaming" || m.state.kind === "finished"
       ? { status: m.state.kind }
@@ -365,7 +366,7 @@ function publicStreamMessage(m: Doc<"streamingMessages">): StreamMessage {
       "provider",
       "providerOptions",
     ]),
-  };
+  });
 }
 
 function liveStreamsAt(
@@ -852,7 +853,7 @@ export async function deleteStreamsPageForThreadId(
   ctx: MutationCtx,
   args: { threadId: Id<"threads">; streamOrder?: number; deltaCursor?: string },
   budget = deleteBudget(MAX_DELTAS_PER_REQUEST),
-) {
+): Promise<DeleteThreadStreamsResult> {
   const allStreamMessages =
     schema.tables.streamingMessages.validator.fields.state.members
       .flatMap((state) => state.fields.kind.value)
@@ -899,19 +900,23 @@ export async function deleteStreamsPageForThreadId(
         reason: "Thread deleted",
       });
     }
-    return { isDone, streamOrder: undefined, deltaCursor: undefined };
+    return { isDone };
   }
   spend(budget, streamMessage);
   await endDeletedStreamReply(ctx, streamMessage._id);
   const result = await deletePageForStreamId(
     ctx,
-    { streamId: streamMessage._id, cursor: deltaCursor },
+    omitUndefined({ streamId: streamMessage._id, cursor: deltaCursor }),
     budget,
   );
   if (result.isDone) {
     deltaCursor = undefined;
   }
-  return { isDone: false, streamOrder: streamMessage.order, deltaCursor };
+  return omitUndefined({
+    isDone: false,
+    streamOrder: streamMessage.order,
+    deltaCursor,
+  });
 }
 
 const deleteThreadStreamsArgs = {
@@ -965,11 +970,11 @@ async function deleteAllStreamsForThreadIdBatch(
       (previous, transactionLimits): Promise<DeleteThreadStreamsResult> =>
         ctx.runMutation(
           internal.streams.deleteStreamsPageForThreadIdMutation,
-          {
+          omitUndefined({
             threadId: args.threadId,
             streamOrder: previous.streamOrder,
             deltaCursor: previous.deltaCursor,
-          },
+          }),
           { transactionLimits },
         ),
     );
@@ -978,11 +983,11 @@ async function deleteAllStreamsForThreadIdBatch(
     await ctx.scheduler.runAfter(
       0,
       internal.streams._deleteAllStreamsForThreadIdAsync,
-      {
+      omitUndefined({
         threadId: args.threadId,
         streamOrder: result.streamOrder,
         deltaCursor: result.deltaCursor,
-      },
+      }),
     );
   }
   return result;
@@ -1139,11 +1144,11 @@ export const deleteAllStreamsForThreadIdSync = action({
     while (!result.isDone) {
       result = await ctx.runMutation(
         internal.streams.deleteStreamsPageForThreadIdMutation,
-        {
+        omitUndefined({
           ...args,
           streamOrder: result.streamOrder,
           deltaCursor: result.deltaCursor,
-        },
+        }),
       );
     }
   },

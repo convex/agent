@@ -1,3 +1,4 @@
+import { omitUndefined } from "../../shared.js";
 import { describe, expect, test } from "vitest";
 import { v, type ObjectType } from "convex/values";
 import { isStepCount } from "ai";
@@ -128,15 +129,16 @@ async function readThread(ctx: ActionCtx, threadId: string) {
     },
   );
   return (page.page as MessageDoc[]).map(
-    (m): Row => ({
-      role: m.message?.role,
-      parts:
-        typeof m.message?.content === "string"
-          ? ["text"]
-          : (m.message?.content ?? []).map((p) => p.type),
-      status: m.status,
-      ...(m.error !== undefined ? { error: m.error } : {}),
-    }),
+    (m): Row =>
+      omitUndefined({
+        role: m.message?.role,
+        parts:
+          typeof m.message?.content === "string"
+            ? ["text"]
+            : (m.message?.content ?? []).map((p) => p.type),
+        status: m.status,
+        ...(m.error !== undefined ? { error: m.error } : {}),
+      }),
   );
 }
 
@@ -352,7 +354,8 @@ const run = app.action({
     let failedSaveAttempts = 0;
     const intercepted: ActionCtx = {
       ...ctx,
-      runMutation: (async (reference, mutationArgs) => {
+      runMutation: (async (reference, ...rest) => {
+        const [mutationArgs] = rest;
         const failsSave =
           args.failSave &&
           saves(mutationArgs, args.failSave === "first" ? "tool-call" : "text");
@@ -388,7 +391,7 @@ const run = app.action({
             ],
           });
         }
-        const result = await ctx.runMutation(reference, mutationArgs);
+        const result = await ctx.runMutation(reference, ...rest);
         if (failsSave) throw new Error(`${args.failSave} save failed`);
         const { pendingMessageId, format, createStream } = mutationArgs as {
           pendingMessageId?: string;
@@ -635,12 +638,14 @@ describe("generateText", () => {
   ] as const)(
     "an abort in onStepEnd saves the step first, or reports its failed save: $failSave",
     async ({ failSave, saved, error }) => {
-      const r = await go({
-        runner: "generateText",
-        stopFromStepEnd: true,
-        abortInStepEnd: true,
-        failSave,
-      });
+      const r = await go(
+        omitUndefined({
+          runner: "generateText",
+          stopFromStepEnd: true,
+          abortInStepEnd: true,
+          failSave,
+        }),
+      );
       expect(r.saved).toEqual(saved);
       expect(r.error).toBe(error);
     },
