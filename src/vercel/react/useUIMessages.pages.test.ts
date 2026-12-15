@@ -72,6 +72,7 @@ const lastQueriesResults = new WeakMap<object, Record<string, unknown>>();
 // for useUIMessages.
 const queries = {
   rows: makeFunctionReference<"query">("chat:listMessages"),
+  rowsAllStreams: makeFunctionReference<"query">("chat:listMessagesAllStreams"),
   ui: makeFunctionReference<"query">("chat:listUIMessages"),
   uiWithoutTools: makeFunctionReference<"query">(
     "chat:listUIMessagesWithoutTools",
@@ -1156,6 +1157,22 @@ describe("useThreadMessages when the first page ends inside an order", () => {
       "0/0 success what is the weather",
       "0/1 success checking",
     ]);
+  });
+
+  test("a retry's stream with only a step-start hides the stopped stream at its step", async () => {
+    const { pending } = await startReply([]);
+    // Created second for its greater id, which wins between two ended streams.
+    const stopped = await createStream(pending.order, pending.stepOrder);
+    await stopped.write([{ type: "start" }, ...checking]);
+    await client.t.run((ctx) =>
+      ctx.runMutation(components.agent.streams.abort, {
+        streamId: stopped.streamId,
+        reason: "Stopped",
+      }),
+    );
+    const thread = renderThreadMessages(10, "rowsAllStreams");
+    await thread.sync();
+    expect(thread.rows()).toEqual(["0/0 success what is the weather"]);
   });
 
   test("switching threads never applies one thread's stream to another's rows", async () => {

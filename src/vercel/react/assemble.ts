@@ -127,6 +127,18 @@ export type StreamCandidate<S> = {
   value: S;
 };
 
+export function blanksSavedSteps(
+  stream: Positioned & { parts: { type: string }[] },
+  savedSteps: Positioned[],
+) {
+  return (
+    stream.parts.every((part) => part.type === "step-start") &&
+    savedSteps.some(
+      (m) => m.order === stream.order && m.stepOrder >= stream.stepOrder,
+    )
+  );
+}
+
 const byStart = <S>(a: StreamCandidate<S>, b: StreamCandidate<S>) =>
   a.order - b.order ||
   a.stepOrder - b.stepOrder ||

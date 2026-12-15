@@ -27,7 +27,11 @@ import type {
 } from "../../validators.js";
 import type { StreamQueryArgs, StreamQuery } from "./types.js";
 import { useStreamingUIMessages } from "./useStreamingUIMessages.js";
-import { resolveStreams, usePaginatedOrders } from "./assemble.js";
+import {
+  blanksSavedSteps,
+  resolveStreams,
+  usePaginatedOrders,
+} from "./assemble.js";
 
 export type MessageDocLike = {
   order: number;
@@ -164,15 +168,18 @@ export function useThreadMessages<Query extends ThreadMessagesQuery<any, any>>(
   const threadId = args === "skip" ? undefined : args.threadId;
 
   const results = useMemo(() => {
+    const rows = paginated.results as MessageDocLike[];
+    const saved = rows.filter((m) => m.status !== "pending");
+    const loaded = (streams ?? []).filter(
+      ({ message }) => !blanksSavedSteps(message, saved),
+    );
     const resolved = resolveStreams(
-      paginated.results as MessageDocLike[],
-      (streams ?? []).map(({ message, docs }) => ({
+      rows,
+      loaded.map(({ message, docs }) => ({
         id: message.id,
         order: message.order,
         stepOrder: message.stepOrder,
-        live:
-          message.status === "streaming" &&
-          message.parts.some((part) => part.type !== "step-start"),
+        live: message.status === "streaming",
         value: docs,
       })),
     );
