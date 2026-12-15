@@ -30,6 +30,7 @@ import {
   MAX_DELTAS_PER_REQUEST,
   readWithin,
   repeatWhileHeadroom,
+  spend,
   type DeleteBudget,
 } from "./streams.js";
 
@@ -278,7 +279,9 @@ export async function deleteThreadStep(
   const turnsDone =
     claimsDone && (await deleteTurnsOf(ctx, args.threadId, budget));
   const keysDone = turnsDone && (await deleteKeysOfThread(ctx, args, budget));
-  const streams = keysDone
+  const decisionsDone =
+    keysDone && (await deleteDecisionsOfThread(ctx, args, budget));
+  const streams = decisionsDone
     ? await deleteStreamsPageForThreadId(
         ctx,
         args,
@@ -322,6 +325,31 @@ async function deleteKeysOfThread(
     keys.page.map((key) => ctx.db.delete("savedKeys", key._id)),
   );
   return keys.isDone;
+}
+
+async function deleteDecisionsOfThread(
+  ctx: MutationCtx,
+  args: DeleteThreadArgs,
+  budget: DeleteBudget,
+): Promise<boolean> {
+  for await (const decision of ctx.db
+    .query("decisions")
+    .withIndex("threadId", (q) => q.eq("threadId", args.threadId))) {
+    const left = spend(budget, decision);
+    // A decision goes after the last of its answers, so none outlives it.
+    // Each step deletes at least one answer, or the decision.
+    for await (const answer of ctx.db
+      .query("decisionAnswers")
+      .withIndex("decisionId_questionId", (q) =>
+        q.eq("decisionId", decision._id),
+      )) {
+      await ctx.db.delete("decisionAnswers", answer._id);
+      if (!spend(budget, answer)) return false;
+    }
+    await ctx.db.delete("decisions", decision._id);
+    if (!left) return false;
+  }
+  return true;
 }
 
 async function deleteClaimsOfThread(
