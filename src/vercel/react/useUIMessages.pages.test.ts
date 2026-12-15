@@ -1159,9 +1159,9 @@ describe("useThreadMessages when the first page ends inside an order", () => {
     ]);
   });
 
-  test("a retry's stream with only a step-start hides the stopped stream at its step", async () => {
+  test("a live stream with only a step-start hides a stopped one at its step, even one with a greater id", async () => {
     const { pending } = await startReply([]);
-    // Created second for its greater id, which wins between two ended streams.
+    // Created second, so its id is the greater one.
     const stopped = await createStream(pending.order, pending.stepOrder);
     await stopped.write([{ type: "start" }, ...checking]);
     await client.t.run((ctx) =>
