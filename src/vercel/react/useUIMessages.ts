@@ -178,9 +178,19 @@ export function mergeUIMessages<M extends UIMessageLike & { id: string }>(
   messages: M[],
   streamMessages: M[],
 ): M[] {
+  const loaded = streamMessages.filter(
+    (s) =>
+      s.parts.length > 0 ||
+      !messages.some(
+        (m) =>
+          m.order === s.order &&
+          m.stepOrder >= s.stepOrder &&
+          m.parts.length > 0,
+      ),
+  );
   const { rows, streams } = resolveStreams(
     messages.map(decodeUIMessageToolJson),
-    streamMessages.map((m) => ({
+    loaded.map((m) => ({
       id: m.id,
       order: m.order,
       stepOrder: m.stepOrder,
