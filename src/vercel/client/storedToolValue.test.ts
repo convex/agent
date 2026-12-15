@@ -280,20 +280,19 @@ describe("a tool result too large for a document", () => {
       });
       const { runQuery, runMutation, runAction } = ctx;
       const step = { runQuery, runMutation, runAction } as ActionCtx;
-      const lengths = async (ctx: ActionCtx) => {
+      const read = async (ctx: ActionCtx) => {
         const docs = await fetchContextMessages(ctx, components.agent, {
           userId: undefined,
           threadId,
           contextOptions: {},
         });
-        return outputsOf(docs).map(
-          (o) => (o as { value: string }).value.length,
-        );
+        return outputsOf(docs).map((o) => ({
+          length: (o as { value: string }).value.length,
+          stored: isStored(o),
+        }));
       };
-      expect([await lengths(ctx), await lengths(step)]).toEqual([
-        [600_000],
-        [0],
-      ]);
+      expect(await read(ctx)).toEqual([{ length: 600_000, stored: false }]);
+      expect(await read(step)).toEqual([{ length: 0, stored: true }]);
     });
   });
 });
