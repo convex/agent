@@ -5,6 +5,9 @@
   // inside dist, src and other packages, to the copy that run.sh unpacks here.
   "compilerOptions": {
     "strict": true,
+    // An app's own strict options apply to `/test`'s source too (#686).
+    "noUncheckedIndexedAccess": true,
+    "noPropertyAccessFromIndexSignature": true,
     "target": "ESNext",
     "module": "ESNext",
     "moduleResolution": "Bundler",

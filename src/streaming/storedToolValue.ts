@@ -1,4 +1,3 @@
-import { v, type Infer } from "convex/values";
 import { fromConvexJsonText, toConvexJsonText } from "./convexJsonText.js";
 import { NAMESPACE } from "./toolJson.js";
 
@@ -32,8 +31,7 @@ export type SavedValue =
  * A string is stored as its text. Anything else is stored as Convex's JSON
  * encoding, by `toConvexJsonText`.
  */
-export const vStoredEncoding = v.union(v.literal("text"), v.literal("convex"));
-export type StoredEncoding = Infer<typeof vStoredEncoding>;
+export type StoredEncoding = "text" | "convex";
 
 /** The output types whose `value` can be kept in file storage. */
 export type StoredValueType = "text" | "error-text" | "json" | "error-json";
