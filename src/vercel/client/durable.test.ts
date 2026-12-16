@@ -31,6 +31,7 @@ import {
   createThread,
   createTool,
   hasSuccessfulToolCall,
+  listStreams,
   mockModel,
   vOnSaveMessagesArgs,
   type GenerateAction,
@@ -3148,6 +3149,47 @@ test("a retry of a turn its last save answered replays the answer and takes no n
     ],
     retryAfter: false,
   });
+});
+
+test("a retry of a turn its last save answered leaves no stream open", async () => {
+  let replayed!: () => void;
+  const replay = new Promise<void>((resolve) => (replayed = resolve));
+  const run = (model: MockModel) => async (ctx: ActionCtx, ids: Ids) => {
+    const r = await chat.streamText(
+      ctx,
+      { threadId: ids.threadId },
+      {
+        ...turnOf(ids),
+        model,
+        // Delays prepareStep past the AI SDK's `start` part, as in Convex's
+        // runtime.
+        onStart: () => new Promise((resolve) => setTimeout(resolve)),
+      },
+      deltas,
+    );
+    await r.consumeStream();
+  };
+  job.push(run(scripted("Hello.")), async (ctx, ids) => {
+    await run(scripted())(ctx, ids);
+    replayed();
+  });
+  const s = await sent(custom);
+  const restore = crashOnce();
+  await s.drain();
+  restore();
+  expect(await s.retry()).toBe(true);
+  await replay;
+  const open = await s.t.query((ctx) =>
+    listStreams(ctx, components.agent, { threadId: s.ids.threadId }),
+  );
+  expect({ open, rows: await s.rows() }).toEqual({
+    open: [],
+    rows: [
+      ["user", "success", "Go."],
+      ["assistant", "success", "Hello."],
+    ],
+  });
+  await s.drain();
 });
 
 test("a retry after step 1's mutation tool ran, before its save, replays step 0 and runs step 1's call once under its own step, though both calls share an id", async () => {
