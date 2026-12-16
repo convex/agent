@@ -104,7 +104,7 @@ export async function authorizeThreadAccess(
     components.agent,
     { threadId },
   );
-  if (requireUser && threadUserId !== userId) {
+  if ((requireUser || threadUserId) && threadUserId !== userId) {
     throw new Error("Unauthorized: user does not match thread user");
   }
 }
