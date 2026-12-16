@@ -45,6 +45,15 @@ describe("mergeUIMessages", () => {
     });
   });
 
+  it("keeps a saved step until its stream loads more than a step-start", () => {
+    const saved = message("saved-1", "1/1", "pending", "checking");
+    const stream = message("stream-1", "1/1", "streaming", "");
+    for (const parts of [[], [{ type: "step-start" as const }]]) {
+      const result = mergeUIMessages([saved], [{ ...stream, parts }]);
+      expect(result.map((m) => m.parts)).toEqual([saved.parts]);
+    }
+  });
+
   it("returns messages in order whatever order they arrive in", () => {
     const result = mergeUIMessages(
       [

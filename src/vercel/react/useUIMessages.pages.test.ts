@@ -72,6 +72,7 @@ const lastQueriesResults = new WeakMap<object, Record<string, unknown>>();
 // for useUIMessages.
 const queries = {
   rows: makeFunctionReference<"query">("chat:listMessages"),
+  rowsAllStreams: makeFunctionReference<"query">("chat:listMessagesAllStreams"),
   ui: makeFunctionReference<"query">("chat:listUIMessages"),
   uiWithoutTools: makeFunctionReference<"query">(
     "chat:listUIMessagesWithoutTools",
@@ -115,9 +116,13 @@ function runQuery({ name, args }: { name: string; args: any }) {
   });
 }
 
-async function sync(rerender: () => void) {
+async function sync(rerender: () => void, roundTrips = Infinity) {
   // Results can open new subscriptions, so repeat until the set settles.
-  for (let size = -1; size !== client.subscriptions.size; ) {
+  for (
+    let size = -1;
+    size !== client.subscriptions.size && roundTrips > 0;
+    roundTrips--
+  ) {
     size = client.subscriptions.size;
     for (const [key, request] of [...client.subscriptions]) {
       const value = await runQuery(request);
@@ -344,7 +349,7 @@ function renderUIMessages(shape: Shape, initialNumItems: number) {
     }),
   );
   return {
-    sync: () => sync(hook.rerender),
+    sync: (roundTrips?: number) => sync(hook.rerender, roundTrips),
     results: () => hook.result.current.results as UIMessage[],
     messages: () => summarize(hook.result.current.results as UIMessage[]),
     status: () => hook.result.current.status,
@@ -714,6 +719,20 @@ describe("useUIMessages when a page ends inside an order", () => {
     await generation.finish();
     await ui.sync();
     expect(ui.messages()).toEqual([prompt, finishedAnswer]);
+  });
+
+  test("a streaming generation's saved steps stay shown until its stream's text arrives", async () => {
+    await startToolLoopGeneration();
+    const ui = renderUIMessages("ui", 10);
+    const savedSteps = {
+      ...streamingAnswer,
+      status: "pending",
+      parts: streamingAnswer.parts.slice(0, 2),
+    };
+    for (const shown of [savedSteps, savedSteps, streamingAnswer]) {
+      await ui.sync(1);
+      expect(ui.messages()).toEqual([prompt, shown]);
+    }
   });
 
   test("a generation longer than many pages streams with its prompt", async () => {
@@ -1097,7 +1116,7 @@ describe("useThreadMessages when the first page ends inside an order", () => {
       }),
     );
     return {
-      sync: () => sync(hook.rerender),
+      sync: (roundTrips?: number) => sync(hook.rerender, roundTrips),
       rerender: () => act(() => hook.rerender()),
       rows: () =>
         hook.result.current.results.map(
@@ -1106,6 +1125,55 @@ describe("useThreadMessages when the first page ends inside an order", () => {
         ),
     };
   }
+
+  test("a streaming generation's saved steps stay shown until its stream's text arrives", async () => {
+    await startToolLoopGeneration();
+    const thread = renderThreadMessages(10);
+    for (let trip = 0; trip < 2; trip++) {
+      await thread.sync(1);
+      expect(thread.rows()).toEqual([
+        "0/0 success what is the weather",
+        "0/1 success checking",
+        "0/2 success",
+        "0/3 pending",
+      ]);
+    }
+    await thread.sync();
+    expect(thread.rows().at(-1)).toBe("0/3 pending streaming It is");
+  });
+
+  test("a saved step stays shown while its stream has only a step-start", async () => {
+    const { messages } = await addMessages({
+      messages: [
+        { message: { role: "user", content: "what is the weather" } },
+        { message: { role: "assistant", content: "checking" } },
+      ],
+    });
+    const stream = await createStream(messages[1].order, messages[1].stepOrder);
+    await stream.write([{ type: "start" }, { type: "start-step" }]);
+    const thread = renderThreadMessages(10);
+    await thread.sync();
+    expect(thread.rows()).toEqual([
+      "0/0 success what is the weather",
+      "0/1 success checking",
+    ]);
+  });
+
+  test("a live stream with only a step-start hides a stopped one at its step, even one with a greater id", async () => {
+    const { pending } = await startReply([]);
+    // Created second, so its id is the greater one.
+    const stopped = await createStream(pending.order, pending.stepOrder);
+    await stopped.write([{ type: "start" }, ...checking]);
+    await client.t.run((ctx) =>
+      ctx.runMutation(components.agent.streams.abort, {
+        streamId: stopped.streamId,
+        reason: "Stopped",
+      }),
+    );
+    const thread = renderThreadMessages(10, "rowsAllStreams");
+    await thread.sync();
+    expect(thread.rows()).toEqual(["0/0 success what is the weather"]);
+  });
 
   test("switching threads never applies one thread's stream to another's rows", async () => {
     const threadB = threadId;

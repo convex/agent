@@ -21,12 +21,14 @@ import {
   approvalClaim,
   deleteMessages,
   endOrphanedReply,
+  isRemovedFunction,
   orderedMessagesStream,
   pendingAt,
   publicMessage,
   replaceAnswer,
   reportSavedMessages,
   restartPending,
+  scheduleHook,
   writeMessage,
   type Saved,
 } from "./messages.js";
@@ -43,7 +45,7 @@ import { vFailureKind } from "./schema.js";
 import { addMessagesArgs, vOnSaveMessages, vSaved } from "./saveArgs.js";
 import { omit, pick } from "convex-helpers";
 import { cancelQueued, turnOfRow, turnsAt } from "./stamps.js";
-import type { MessageDoc, OnSaveMessagesArgs } from "../validators.js";
+import type { MessageDoc } from "../validators.js";
 import { stepWaits } from "../shared.js";
 
 // The durable module: a turn is answered by the one generation its job hands
@@ -324,15 +326,11 @@ export async function markEnded(
     continuation: undefined,
   });
   if (turn.status === "ended" || !hook) return;
-  await ctx.scheduler.runAfter(
-    0,
-    hook as FunctionHandle<"mutation", OnSaveMessagesArgs>,
-    {
-      threadId: turn.threadId,
-      messages: [],
-      ended: { promptMessageId: turn.promptMessageId, outcome: kind, reason },
-    },
-  );
+  await scheduleHook(ctx, hook, {
+    threadId: turn.threadId,
+    messages: [],
+    ended: { promptMessageId: turn.promptMessageId, outcome: kind, reason },
+  });
 }
 
 /** The turn's pending rows. */
@@ -394,8 +392,15 @@ async function jobOver(
     !writing && kind === "transient"
       ? RETRY_DELAYS_MS[turn.retries]
       : undefined;
-  if (delayMs === undefined) await endReturned(ctx, turn, error);
-  else await runAgain(ctx, turn, delayMs);
+  if (delayMs !== undefined) {
+    try {
+      return await runAgain(ctx, turn, delayMs);
+    } catch (e) {
+      if (!isRemovedFunction(e)) throw e;
+      console.error("[@convex-dev/agent] generateAction was removed:", e);
+    }
+  }
+  await endReturned(ctx, turn, error);
 }
 
 /**
@@ -534,13 +539,14 @@ export async function hold(ctx: MutationCtx, turn: Turn, at: number | "job") {
  * by a retry at once, or automatically after a delay.
  */
 async function runAgain(ctx: MutationCtx, turn: Turn, delayMs = 0) {
+  // Before any write: catching its error doesn't undo a mutation's writes.
+  await nextAttempt(ctx, turn, { retries: turn.retries + 1 }, delayMs);
   // The earlier attempt's writer, if it still runs, holds no row.
   for (const row of await rowsOf(ctx, turn)) {
     if (row.generationId !== undefined) {
       await writeMessage(ctx, row, { generationId: undefined });
     }
   }
-  await nextAttempt(ctx, turn, { retries: turn.retries + 1 }, delayMs);
 }
 
 async function endReturned(

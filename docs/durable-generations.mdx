@@ -333,10 +333,10 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
   result keeps its parts, and each stored text part has an empty `text` and the
   file's URL in its own `providerOptions.convexAgent.storedValue`. The model
   receives the full value, and so does `fetchContextMessages` called from an
-  action. A query or mutation reads the saved message as it is, with the empty
-  value and the URL. A result saved from a mutation or a workflow step, such as
-  one passed to `saveMessages` there, stays inline and must fit Convex's 1 MiB
-  document limit.
+  action. A query, a mutation or a workflow's handler reads the saved message as
+  it is, with the empty value and the URL. A result saved from a mutation or a
+  workflow step, such as one passed to `saveMessages` there, stays inline and
+  must fit Convex's 1 MiB document limit.
 - A step with several tool results saves each result as a tool message of its
   own, so the results together are not held to one document's 1 MiB.
 - While a step streams, its tool results keep at most 128 KiB inline across its

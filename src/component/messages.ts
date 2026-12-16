@@ -103,12 +103,33 @@ export async function reportSavedMessages(
     byThread.set(doc.threadId, messages);
   }
   for (const [threadId, messages] of byThread) {
+    await scheduleHook(ctx, onSaveMessages, { threadId, messages });
+  }
+}
+
+export async function scheduleHook(
+  ctx: MutationCtx,
+  hook: string,
+  args: OnSaveMessagesArgs,
+) {
+  try {
     await ctx.scheduler.runAfter(
       0,
-      onSaveMessages as FunctionHandle<"mutation", OnSaveMessagesArgs>,
-      { threadId, messages },
+      hook as FunctionHandle<"mutation", OnSaveMessagesArgs>,
+      args,
     );
+  } catch (error) {
+    if (!isRemovedFunction(error)) throw error;
+    console.error("[@convex-dev/agent] onSaveMessages was removed:", error);
   }
+}
+
+export function isRemovedFunction(error: unknown) {
+  // Convex throws a plain Error, with no code to check.
+  return (
+    error instanceof Error &&
+    error.message.includes("Function handle not found")
+  );
 }
 
 /** A save's restart of the pending rows at its order, but its own. */

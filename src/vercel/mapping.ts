@@ -48,7 +48,7 @@ import {
   vProviderReference,
 } from "../validators.js";
 import type { ActionCtx, AgentComponent } from "./client/types.js";
-import type { MutationCtx } from "./client/types.js";
+import type { MutationCtx, QueryCtx } from "./client/types.js";
 import {
   inlineBudget,
   type InlineBudget,
@@ -337,7 +337,13 @@ export const STORED_VALUE_GONE =
  */
 export async function loadStoredToolOutputs<
   T extends { message?: MessageDoc["message"] },
->(ctx: ActionCtx, component: AgentComponent, docs: T[]): Promise<T[]> {
+>(
+  ctx: ActionCtx | MutationCtx | QueryCtx,
+  component: AgentComponent,
+  docs: T[],
+): Promise<T[]> {
+  // A workflow handler's ctx has `runAction` but no `storage`.
+  if (!("runAction" in ctx && "storage" in ctx)) return docs;
   const load = async (doc: T): Promise<T> => {
     const content = doc.message?.content;
     if (!Array.isArray(content)) return doc;
@@ -367,8 +373,10 @@ async function loadOutput(
   if (!isStorableOutput(output)) return output;
   const where = savedValueOf(output);
   if (where.kind === "inline") return output;
-  const read = await readStoredValue(ctx, component, where.ref);
   const options = optionsWithoutRef(output.providerOptions);
+  const replacedByApp = output.value !== emptyValue(output.type);
+  if (replacedByApp) return withProviderOptions(output, options);
+  const read = await readStoredValue(ctx, component, where.ref);
   switch (read.kind) {
     case "found":
       return withProviderOptions({ ...output, value: read.value }, options);
@@ -388,12 +396,12 @@ async function loadContentText(
   if (!isRecord(part)) return part;
   const where = savedValueOf(part);
   if (where.kind === "inline") return part;
+  const options = optionsWithoutRef(part.providerOptions);
+  const replacedByApp = part.text !== "";
+  if (replacedByApp) return withProviderOptions(part, options);
   const read = await readStoredValue(ctx, component, where.ref);
   const text = read.kind === "found" ? read.value : STORED_VALUE_GONE;
-  return withProviderOptions(
-    { ...part, text },
-    optionsWithoutRef(part.providerOptions),
-  );
+  return withProviderOptions({ ...part, text }, options);
 }
 
 type StoredRead = { kind: "found"; value: unknown } | { kind: "deleted" };

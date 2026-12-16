@@ -26,7 +26,11 @@ import {
 } from "../UIMessages.js";
 import { sorted } from "../../shared.js";
 import { useStreamingUIMessages } from "./useStreamingUIMessages.js";
-import { resolveStreams, usePaginatedOrders } from "./assemble.js";
+import {
+  blanksSavedSteps,
+  resolveStreams,
+  usePaginatedOrders,
+} from "./assemble.js";
 
 export type UIMessageLike = {
   order: number;
@@ -178,9 +182,11 @@ export function mergeUIMessages<M extends UIMessageLike & { id: string }>(
   messages: M[],
   streamMessages: M[],
 ): M[] {
+  const saved = messages.filter((m) => m.parts.length > 0);
+  const loaded = streamMessages.filter((m) => !blanksSavedSteps(m, saved));
   const { rows, streams } = resolveStreams(
     messages.map(decodeUIMessageToolJson),
-    streamMessages.map((m) => ({
+    loaded.map((m) => ({
       id: m.id,
       order: m.order,
       stepOrder: m.stepOrder,

@@ -101,6 +101,7 @@ const { createTest } = app.defineModules({
   shop: {
     heard: heard.generateAction(),
     quiet: quiet.generateAction(),
+    other: other.generateAction(),
     approved: decided.generateAction({ toolApproval: () => "approved" }),
     denied: decided.generateAction({
       toolApproval: () => ({ type: "denied", reason: "No." }),
@@ -153,6 +154,25 @@ function crashing(also: { messages?: string[]; generations?: string[] } = {}) {
   return () => (heard.component = real);
 }
 
+// convex-test schedules a removed function. Convex throws this error instead.
+function removed(...names: string[]) {
+  const { Convex: real } = globalThis as any;
+  const asyncSyscall = async (op: string, args: string) => {
+    const handle: string | undefined = JSON.parse(args).functionHandle;
+    if (names.some((name) => handle?.endsWith(`;shop:${name}`))) {
+      throw new Error("Function handle not found");
+    }
+    return real.asyncSyscall(op, args);
+  };
+  vi.stubGlobal(
+    "Convex",
+    new Proxy(real, {
+      get: (target, key) =>
+        key === "asyncSyscall" ? asyncSyscall : target[key],
+    }),
+  );
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   vi.spyOn(console, "error").mockImplementation(() => {});
@@ -165,6 +185,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 async function sent(agent: Agent = heard, name: string = agent.options.name!) {
@@ -443,6 +464,48 @@ test("a job that died after a transient failure, before recording its return, ru
     after: ["answered"],
   });
 });
+
+test.each([
+  { gone: ["heard"], told: ["failed", "answered"] },
+  { gone: ["heard", "hook"], told: ["answered"] },
+])(
+  "a crashed turn ends failed at the next send, which is answered, after a deploy removed $gone",
+  async ({ gone, told }) => {
+    const s = await sent();
+    steps.push(new Error("socket hang up"));
+    const restore = crashing({ messages: ["finalizeGeneration"] });
+    await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
+    restore();
+    removed(...gone);
+    steps.push(answer("Still here."));
+    await s.t.mutation((ctx) =>
+      other.saveMessage(ctx, {
+        threadId: s.threadId,
+        prompt: "Hello?",
+        generate: job("other"),
+      }),
+    );
+    await s.drain();
+    const { page } = await s.t.query((ctx) =>
+      ctx.runQuery(component.messages.listMessagesByThreadId, {
+        threadId: s.threadId,
+        order: "asc",
+      }),
+    );
+    expect({
+      replies: page
+        .filter((m) => m.message?.role === "assistant")
+        .map((m) => [m.status, m.text ?? m.error]),
+      told: [...endings(), ...endings(otherReports)].map((e) => e.outcome),
+    }).toEqual({
+      replies: [
+        ["failed", "Crashed"],
+        ["success", "Still here."],
+      ],
+      told,
+    });
+  },
+);
 
 test("a job still queued an hour after it was due is checked once it runs, and its crash runs again", async () => {
   const held: (() => void)[] = [];

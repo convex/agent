@@ -659,7 +659,8 @@ type CallReplay =
   | { kind: "awaitingApproval" }
   /**
    * A replayed step's call its saved rows left waiting for the client's
-   * output, without asking approval or approved by a policy: it never ran.
+   * output, without asking approval or approved by a policy: it never ran, or
+   * its saved result was deleted.
    */
   | { kind: "awaitingOutput" }
   /** The open step's call whose mutation committed: what it returned. */
@@ -708,13 +709,13 @@ type ReplayedExecution =
 export function replayedExecution(replay: CallReplay): ReplayedExecution {
   switch (replay.kind) {
     case "none":
-    case "awaitingOutput":
     case "claimed":
       return { kind: "run" };
     case "recorded":
       return { kind: "return", output: replay.output };
     case "saved":
       return savedExecution(replay.output);
+    case "awaitingOutput":
     case "deleted":
       return {
         kind: "throw",
@@ -934,6 +935,7 @@ export function standInTools(
       execute: async (_input: unknown, options) => {
         generation.ran.add(options.toolCallId);
         const replay = callReplay(generation.replay, options.toolCallId);
+        if (replay.kind === "awaitingOutput") throw unavailable(name, replay);
         const replayed = replayedExecution(replay);
         switch (replayed.kind) {
           case "return":
