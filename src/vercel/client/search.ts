@@ -493,7 +493,10 @@ export async function embedMessages(
         model: string;
       }
     | undefined;
-  const messageTexts = messages.map((m) => !isTool(m) && extractText(m));
+  const messageTexts = messages.map(
+    (m) =>
+      !isTool(m) && extractText(m)?.trim().slice(0, MAX_EMBEDDING_TEXT_LENGTH),
+  );
   // Find the indexes of the messages that have text.
   const textIndexes = messageTexts
     .map((t, i) => (t ? i : undefined))
@@ -501,9 +504,7 @@ export async function embedMessages(
   if (textIndexes.length === 0) {
     return undefined;
   }
-  const values = messageTexts
-    .map((t) => t && t.trim().slice(0, MAX_EMBEDDING_TEXT_LENGTH))
-    .filter((t): t is string => !!t);
+  const values = messageTexts.filter((t): t is string => !!t);
   // Then embed those messages.
   const textEmbeddings = await embedMany(ctx, {
     ...options,
