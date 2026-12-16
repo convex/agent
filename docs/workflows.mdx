@@ -158,7 +158,7 @@ export const supportAgentWorkflow = workflow.define({
   handler: async (step, { prompt, userId }) => {
     // Some functions can be called directly from a workflow, passing `step`
     // instead of `ctx`. This doesn't work for anything action-related.
-    const { threadId } = await createThread(step, components.agent, {
+    const threadId = await createThread(step, components.agent, {
       userId,
       title: prompt,
     });

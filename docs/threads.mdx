@@ -49,7 +49,11 @@ You can generate a message in a thread via the agent functions:
 a thread created by any other agent.
 
 ```ts
-const agent = new Agent(components.agent, { languageModel, instructions });
+const agent = new Agent(components.agent, {
+  name: "My Agent",
+  languageModel,
+  instructions,
+});
 
 export const generateReplyToPrompt = action({
   args: { prompt: v.string(), threadId: v.string() },
@@ -79,8 +83,7 @@ The `thread` from `continueThread` or `createThread` (available in actions only)
 is a `Thread` object, which has convenience methods that are thread-specific:
 
 - `thread.getMetadata()` to get the `userId`, `title`, `summary` etc.
-- `thread.updateMetadata({ patch: { title, summary, userId} })` to update the
-  metadata
+- `thread.updateMetadata({ title, summary, userId })` to update the metadata
 - `thread.generateText({ prompt, ... })` - equivalent to
   `agent.generateText(ctx, { threadId }, { prompt, ... })`
 - `thread.streamText({ prompt, ... })` - equivalent to
@@ -113,7 +116,9 @@ stops its generation, and its deltas are deleted a few minutes later.
 You can also delete all threads by a user by their `userId`.
 
 ```ts
-await agent.deleteThreadsByUserId(ctx, { userId });
+await ctx.runMutation(components.agent.users.deleteAllForUserIdAsync, {
+  userId,
+});
 ```
 
 ## Getting all threads owned by a user
@@ -171,7 +176,7 @@ await ctx.runMutation(components.agent.users.deleteAllForUserIdAsync, {
 Synchronously (from an action):
 
 ```ts
-await ctx.runMutation(components.agent.users.deleteAllForUserId, { userId });
+await ctx.runAction(components.agent.users.deleteAllForUserId, { userId });
 ```
 
 ## Getting messages in a thread

@@ -30,9 +30,9 @@ import type {
   TransactionMetrics,
   WithoutSystemFields,
 } from "convex/server";
-import { projectPersistedUIMessageChunks } from "../streaming/materializePersistedUIMessageChunks.js";
+import { projectPersistedUIMessageChunkSteps } from "../streaming/materializePersistedUIMessageChunks.js";
 import { collectContiguousStreamParts } from "../streaming/persistedUIMessageChunks.js";
-import { changeRefcount } from "./files.js";
+import { changeRefcounts } from "./files.js";
 
 const SECOND = 1000;
 const MINUTE = 60 * SECOND;
@@ -186,11 +186,12 @@ export const addDelta = mutation({
         refsByUrl.set(ref.url, ref);
       }
       const next = [...refsByUrl.values()];
-      await changeRefcount(
-        ctx,
-        previous.map(({ fileId }) => fileId),
-        next.map(({ fileId }) => fileId),
-      );
+      await changeRefcounts(ctx, [
+        {
+          previous: previous.map(({ fileId }) => fileId),
+          next: next.map(({ fileId }) => fileId),
+        },
+      ]);
       await ctx.db.patch("streamingMessages", args.streamId, {
         fileRefs: next,
       });
@@ -259,6 +260,7 @@ export const create = mutation({
     "onSaveMessages",
     "turnId",
     "saved",
+    "savedSteps",
   ]),
   returns: v.id("streamingMessages"),
   handler: async (ctx, args) => {
@@ -683,11 +685,9 @@ async function releaseStreamFileOwnership(
   stream: Doc<"streamingMessages">,
 ) {
   if (!stream.fileRefs?.length) return;
-  await changeRefcount(
-    ctx,
-    stream.fileRefs.map(({ fileId }) => fileId),
-    [],
-  );
+  await changeRefcounts(ctx, [
+    { previous: stream.fileRefs.map(({ fileId }) => fileId), next: [] },
+  ]);
 }
 
 /** A stream that leaves every list now: its deltas go after. */
@@ -1185,6 +1185,9 @@ export async function getStreamingMessagesWithMetadata(
   streams?: Id<"streamingMessages">[],
 ): Promise<{
   messages: MessageWithMetadataInternal[];
+  // The stream each message is from, and its step there where the stream
+  // counts its saved steps.
+  sources: { streamId: Id<"streamingMessages">; step?: number }[];
   materializationFailures: Array<{
     streamId: Id<"streamingMessages">;
     reason: string;
@@ -1200,6 +1203,7 @@ export async function getStreamingMessagesWithMetadata(
     : await getStreamingMessages(ctx, threadId, order, stepOrder);
   const failure = (streamId: Id<"streamingMessages">, reason: string) => ({
     messages: [],
+    sources: [],
     materializationFailures: [{ streamId, reason }],
     streamsToRelease: [],
   });
@@ -1212,6 +1216,7 @@ export async function getStreamingMessagesWithMetadata(
   let bytesRemaining = MAX_MATERIALIZATION_BYTES;
   let rowsRemaining = MAX_MATERIALIZATION_ROWS;
   const messages: MessageWithMetadataInternal[] = [];
+  const sources: { streamId: Id<"streamingMessages">; step?: number }[] = [];
   const streamsToRelease: Id<"streamingMessages">[] = [];
   for (const streamingMessage of streamingMessages) {
     try {
@@ -1234,17 +1239,29 @@ export async function getStreamingMessagesWithMetadata(
         deltas.push(delta);
       }
       const { parts } = collectContiguousStreamParts(deltas);
-      // We don't save messages that have already been saved
-      const numToSkip = stepOrder - streamingMessage.stepOrder;
-      messages.push(
-        ...projectPersistedUIMessageChunks(
-          publicStreamMessage(streamingMessage),
-          parts,
-          metadata,
-          streamingMessage.fileRefs,
-          streamingMessage.toolResultRows === "perResult",
-        ).slice(numToSkip),
+      const projected = projectPersistedUIMessageChunkSteps(
+        publicStreamMessage(streamingMessage),
+        parts,
+        metadata,
+        streamingMessage.fileRefs,
+        streamingMessage.toolResultRows === "perResult",
+      ).flatMap((stepMessages, step) =>
+        stepMessages.map((message) => ({ message, step })),
       );
+      const { savedSteps } = streamingMessage;
+      // A stream that doesn't count its saved steps had one message saved
+      // per stepOrder up to the reply's.
+      const unsaved =
+        savedSteps === undefined
+          ? projected.slice(stepOrder - streamingMessage.stepOrder)
+          : projected.filter(({ step }) => step >= savedSteps);
+      for (const { message, step } of unsaved) {
+        messages.push(message);
+        sources.push({
+          streamId: streamingMessage._id,
+          ...(savedSteps === undefined ? {} : { step }),
+        });
+      }
       streamsToRelease.push(streamingMessage._id);
     } catch (error) {
       return failure(
@@ -1253,5 +1270,5 @@ export async function getStreamingMessagesWithMetadata(
       );
     }
   }
-  return { messages, materializationFailures: [], streamsToRelease };
+  return { messages, sources, materializationFailures: [], streamsToRelease };
 }

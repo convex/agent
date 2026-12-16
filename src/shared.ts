@@ -1,11 +1,15 @@
 import type { MessageDoc } from "./validators.js";
 
+// `| undefined` lets apps with `exactOptionalPropertyTypes` on pass a stored
+// message (#681).
 type MessagePartLike = {
   type: string;
-  text?: string;
-  providerExecuted?: boolean;
-  toolCallId?: string;
-  approvalId?: string;
+  text?: string | undefined;
+  providerExecuted?: boolean | undefined;
+  toolCallId?: string | undefined;
+  approvalId?: string | undefined;
+  approved?: boolean | undefined;
+  isAutomatic?: boolean | undefined;
 };
 
 type MessageLike =
@@ -28,77 +32,93 @@ export function isTool(message: MessageLike) {
 }
 
 /**
- * An assistant message that ends its reply: it has no call or approval request
- * the app has to answer.
+ * What a step's saved rows leave for the app to send: decisions on approval
+ * requests, by approval id with the call each names, and outputs of client
+ * calls, by call id. A step answered needs neither.
  */
-export function finishesAnswer(message: MessageLike | undefined): boolean {
-  if (message === undefined || message.role !== "assistant") return false;
-  return callsAsked([message]).size === 0;
-}
+export type StepWaits =
+  | { kind: "answered" }
+  | {
+      kind: "awaitsApproval";
+      approvals: Map<string, string>;
+      outputs: Set<string>;
+    }
+  | { kind: "awaitsOutput"; outputs: Set<string> };
 
 /**
- * Whether a step's messages leave a call or an approval request the app has to
- * answer: a call they ask that they don't answer.
+ * What a step waits on, over all of its rows in order: the step's own and
+ * those saved after it, its decisions and outputs. Only a `success` row holds
+ * a request, a call, or an answer: a pending or failed one is in no prompt.
+ * A model may reuse a call's id in a later step, so a request or result
+ * belongs to the latest call before it with its id, as in the continuation's
+ * context: a later call's result never answers an earlier call. A request a
+ * policy decided is saved with its response in the step's tool row. A call
+ * without a tool result waits for the client's output when it asked nothing,
+ * or a policy approved it: the AI SDK ran no execute for it. A call a user
+ * approved gets its result from the next generation.
  */
-export function waitsOnApp(messages: readonly MessageLike[]): boolean {
-  const answered = callsAnswered(messages);
-  return [...callsAsked(messages)].some((id) => !answered.has(id));
-}
-
-/**
- * The calls these messages ask the app to run or decide on: each tool call a
- * provider doesn't run itself. An approval request asks about its call, so it
- * asks the app exactly when its call does.
- */
-export function callsAsked(
-  messages: readonly (MessageLike | undefined)[],
-): Set<string | undefined> {
-  return new Set(
-    partsOf(messages)
-      .filter(
-        (part) => part.type === "tool-call" && part.providerExecuted !== true,
-      )
-      .map((part) => part.toolCallId),
+export function stepWaits(
+  rows: readonly { status: string; message?: MessageLike | undefined }[],
+): StepWaits {
+  const parts = partsOf(
+    rows.filter((row) => row.status === "success").map((row) => row.message),
   );
-}
-
-/** The approval requests these messages ask the app: one per call it asks. */
-export function approvalsAsked(
-  messages: readonly (MessageLike | undefined)[],
-): MessagePartLike[] {
-  const asked = callsAsked(messages);
-  return partsOf(messages).filter(
-    (part) =>
-      part.type === "tool-approval-request" && asked.has(part.toolCallId),
-  );
-}
-
-/**
- * The calls these messages answer: a tool result answers its call, and an
- * approval response the call its request names. The AI SDK saves the result
- * of an approved or denied call on the next generation.
- */
-export function callsAnswered(
-  messages: readonly (MessageLike | undefined)[],
-): Set<string | undefined> {
-  const parts = partsOf(messages);
-  const responded = new Set(
-    parts
-      .filter((part) => part.type === "tool-approval-response")
-      .map((part) => part.approvalId),
-  );
-  return new Set(
-    parts.flatMap((part) => {
-      if (part.type === "tool-result") return [part.toolCallId];
-      if (
-        part.type === "tool-approval-request" &&
-        responded.has(part.approvalId)
-      ) {
-        return [part.toolCallId];
+  type Call = {
+    call?: MessagePartLike;
+    request?: MessagePartLike;
+    answered: boolean;
+  };
+  const calls: Call[] = [];
+  const latest = new Map<string | undefined, Call>();
+  const responses = new Map<string | undefined, boolean | undefined>();
+  for (const part of parts) {
+    switch (part.type) {
+      case "tool-call": {
+        const call: Call = { call: part, answered: false };
+        calls.push(call);
+        latest.set(part.toolCallId, call);
+        break;
       }
-      return [];
-    }),
-  );
+      case "tool-approval-request": {
+        let call = latest.get(part.toolCallId);
+        if (call === undefined) {
+          call = { answered: false };
+          calls.push(call);
+          latest.set(part.toolCallId, call);
+        }
+        call.request = part;
+        break;
+      }
+      case "tool-result": {
+        const call = latest.get(part.toolCallId);
+        if (call !== undefined) call.answered = true;
+        break;
+      }
+      case "tool-approval-response":
+        responses.set(part.approvalId, part.approved);
+        break;
+    }
+  }
+  const approvals = new Map<string, string>();
+  const outputs = new Set<string>();
+  for (const { call, request, answered } of calls) {
+    if (answered) continue;
+    if (request !== undefined && !responses.has(request.approvalId)) {
+      approvals.set(request.approvalId!, request.toolCallId!);
+    }
+    if (
+      call !== undefined &&
+      call.providerExecuted !== true &&
+      (request === undefined ||
+        (request.isAutomatic === true &&
+          responses.get(request.approvalId) === true))
+    ) {
+      outputs.add(call.toolCallId!);
+    }
+  }
+  if (approvals.size > 0) return { kind: "awaitsApproval", approvals, outputs };
+  if (outputs.size > 0) return { kind: "awaitsOutput", outputs };
+  return { kind: "answered" };
 }
 
 function partsOf(messages: readonly (MessageLike | undefined)[]) {
@@ -177,6 +197,26 @@ export function sorted<T extends { order: number; stepOrder: number }>(
     order === "asc"
       ? (a, b) => a.order - b.order || a.stepOrder - b.stepOrder
       : (a, b) => b.order - a.order || b.stepOrder - a.stepOrder,
+  );
+}
+
+/**
+ * Search results in the order the model reads them: each thread's messages
+ * together and in order, threads in the order they first appear. Given hits
+ * ranked best first, threads come in order of their best hit.
+ */
+export function sortedByThread<
+  T extends { threadId: string; order: number; stepOrder: number },
+>(messages: T[]): T[] {
+  const rank = new Map<string, number>();
+  for (const m of messages) {
+    if (!rank.has(m.threadId)) rank.set(m.threadId, rank.size);
+  }
+  return [...messages].sort(
+    (a, b) =>
+      rank.get(a.threadId)! - rank.get(b.threadId)! ||
+      a.order - b.order ||
+      a.stepOrder - b.stepOrder,
   );
 }
 

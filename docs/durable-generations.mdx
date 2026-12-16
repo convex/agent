@@ -59,9 +59,9 @@ export const research = agent.generateAction({
 });
 ```
 
-For args that need `ctx`, such as tools or a step limit that depend on the
-user, pass `prepareCall`. Its args override the others. It runs on each of the
-job's attempts:
+For args that need `ctx`, such as tools or a step limit that depend on the user,
+pass `prepareCall`. Its args override the others. It runs on each of the job's
+attempts:
 
 ```ts
 export const respond = agent.generateAction({
@@ -105,15 +105,16 @@ until then. These are left to `retryGeneration` instead:
 - a step cut off after one of its `execute` tools started, which a retry runs
   again, whether the job threw or crashed
 
-A job that crashed without recording its return is noticed when its reply's
-stream times out, about 10 minutes after the stream's last heartbeat, even if it
-crashed before its first write, or at the thread's next send with `generate`,
-which also notices a job that crashed with no stream left to time out: before
-its reply began, or after its generation ended. Only some crashes then run again
-by themselves: one after an `execute` tool in its step started, an approved
-`execute` call's included, or in a job that set `retryFailures: false`, waits
-for `retryGeneration`. A crash before any tool ran calls the model again but
-runs no tool twice, since no tool runs before the model streams its call.
+A job that crashed without recording its return, as one that ran out of memory
+does, is noticed by a check of the job's state: 10 seconds after the job was due
+to start, at 30 and 60 seconds, then each minute while the job waits to start or
+runs. The thread's next send with `generate` notices it too, and so does its
+reply's stream timing out, about 10 minutes after the stream's last heartbeat.
+Only some crashes then run again by themselves: one after an `execute` tool in
+its step started, an approved `execute` call's included, or in a job that set
+`retryFailures: false`, waits for `retryGeneration`. A crash before any tool ran
+calls the model again but runs no tool twice, since no tool runs before the
+model streams its call.
 
 The delays count every time the turn ran again, `retryGeneration`'s included: a
 first failure waits 2 seconds, one after the turn ran again once waits 10, and
@@ -126,6 +127,8 @@ export const respond = agent.generateAction({ retryFailures: false });
 ```
 
 ## Retrying and stopping
+
+From a mutation:
 
 ```ts
 import { abortStream } from "@convex-dev/agent";
@@ -153,10 +156,9 @@ with no model call and no tool run again. A step that was cut off runs again on
 the same reply message. A model error the provider marks as not retryable (for
 example a 400) ends the turn instead of being retried. On a retry,
 `prepareStep`'s `steps` holds the replayed steps rebuilt from saved messages and
-records: same content, no request bodies, and zero usage for a step rebuilt from
-records. A saved message keeps only what the model read, so a replayed call of a
-tool with `toModelOutput` reports that value as its output, not what the tool
-returned.
+records: the same content, except that a tool with `toModelOutput` has its
+formatted output as its result, no request bodies, and zero usage for a step
+rebuilt from records.
 
 `abortStream` with the prompt's `order` stops the turn: its queued job never
 starts, and its reply ends failed with the reason, keeping what it streamed. A
@@ -294,21 +296,31 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
 
 - `generate` is typed to take only an action made with `generateAction`. Cast to
   `any`, another action gets past that check. It never records its return, so
-  its turn stays live until a retry reads the job's scheduled state, or until
-  its reply's stream times out or the thread's next send after the action
-  failed.
-- A crashed job runs again only once its reply's stream times out, 10 minutes
-  after the stream last wrote, or at the thread's next send with `generate`. A
-  job that crashed with no stream to time out, before its reply began or after
-  its generation ended, waits for that send or for `retryGeneration`.
+  the next check of its job's state ends its turn as a retry would, or runs it
+  again if the action failed.
+- A crashed job is noticed at the next check of its state, up to a minute after
+  it died, or at the thread's next send with `generate`. Each job adds at least
+  one scheduled mutation for these checks, and one more per minute it waits to
+  start or runs.
+- A step's tool results are all in the action's memory before they are saved. In
+  Convex's default runtime an action has 64 MB: a step with 10 MB of results
+  saves, and one with 17.5 MB runs out of memory. Its turn then runs again and
+  fails the same way, and ends failed with that error.
+- A retry replays a saved step's tool results as the model saw them. For a tool
+  with `toModelOutput`, `onStepEnd`, `prepareStep` and `stopWhen` get the
+  formatted output on a replayed step, not the value `execute` returned.
 - Deleting a finished step in the middle of a failed turn shifts the turn's
   replay: a retry replays the steps after it in its place. A call whose saved
   result alone was deleted gives the model an error on a retry, and doesn't run
   again.
 - Mutation calls committed in the step a turn ends with unsaved (out of retries,
   stopped or refused) stay out of the thread's history.
-- A turn's start reads every message at its prompt's order, so plain messages
-  saved at a durable prompt's order count toward the transaction read limit.
+- The mutation that begins each attempt of a turn, its first and every retry,
+  reads every message at its prompt's order, plain messages saved there
+  included, to replay the turn's saved steps. The model's context is read in
+  pages and isn't limited this way, but this one read is: once those messages
+  pass Convex's 16 MiB read limit, about four steps with 4 MiB of tool results
+  inline each, every retry of the turn fails with "Read too much data".
 - A tool result saved from an action keeps its value in file storage when its
   message's files and tool result values together would keep more than 512 KiB
   inline, or its step's files and tool result values more than 4 MiB: a text or
@@ -327,15 +339,15 @@ See [Tool Approval](./tool-approval.mdx) for defining tools that need approval.
   document limit.
 - A step with several tool results saves each result as a tool message of its
   own, so the results together are not held to one document's 1 MiB.
-- While a step streams, its tool results keep at most 128 KiB inline across
-  its stream deltas, and the rest stream with their value in file storage.
+- While a step streams, its tool results keep at most 128 KiB inline across its
+  stream deltas, and the rest stream with their value in file storage.
 - A UI tool part for a text, JSON or error result kept in file storage has an
   empty `output`, or an empty `errorText` for a failed call whether its error is
   text or JSON, and the URL in `resultProviderMetadata.convexAgent.storedValue`,
   while it streams and after it is saved. A UI tool part for a `content` result
   keeps its parts in `output`, and each stored text part has an empty `text` and
   the URL in its own `providerOptions.convexAgent.storedValue`.
-- A mutation tool's record keeps its mutation's result in file storage when
-  the result is over 32 KiB. The record also holds its step's model output so
-  far, generated files included, in one document, which must fit Convex's
-  1 MiB document limit.
+- A mutation tool's record keeps its mutation's result in file storage when the
+  result is over 32 KiB. The record also holds its step's model output so far,
+  generated files included, in one document, which must fit Convex's 1 MiB
+  document limit.

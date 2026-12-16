@@ -2,7 +2,12 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import { createThread } from "../../client/threads.js";
 import type { MutationCtx } from "../../client/types.js";
 import type { GenericSchema, SchemaDefinition } from "convex/server";
-import { streamText, toUIMessageStream, type UIMessageChunk } from "ai";
+import {
+  streamText,
+  toUIMessageStream,
+  type AsyncIterableStream,
+  type UIMessageChunk,
+} from "ai";
 import { components, initConvexTest } from "./setup.test.js";
 import { mockModel } from "./mockModel.js";
 import {
@@ -730,5 +735,110 @@ describe("DeltaStreamer", () => {
 
     expect(sent).toHaveLength(1);
     expect((sent[0] as { parts: string[] }).parts).toEqual(["A"]);
+  });
+
+  test("a finished stream drops later parts without aborting", async () => {
+    await t.action(async (ctx) => {
+      const aborts: string[] = [];
+      const streamer = new DeltaStreamer<string>(
+        components.agent,
+        ctx,
+        {
+          ...defaultTestOptions,
+          onAsyncAbort: async (reason) => {
+            aborts.push(reason);
+          },
+        },
+        { ...testMetadata, format: undefined, threadId },
+      );
+      await streamer.addParts(["A"]);
+      await streamer.finish();
+      await streamer.addParts(["late"]);
+      await streamer.finish();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(aborts).toEqual([]);
+      const streams = await ctx.runQuery(components.agent.streams.list, {
+        threadId,
+        statuses: ["streaming", "finished", "aborted"],
+      });
+      expect(streams.map((s) => s.status)).toEqual(["finished"]);
+      const deltas = await ctx.runQuery(components.agent.streams.listDeltas, {
+        threadId,
+        cursors: [{ streamId: streams[0].streamId, cursor: 0 }],
+      });
+      expect(deltas.flatMap((d) => d.parts)).toEqual(["A"]);
+    });
+  });
+
+  test("finishing a stream before it exists leaves no stream behind", async () => {
+    await t.action(async (ctx) => {
+      const streamer = new DeltaStreamer<string>(
+        components.agent,
+        ctx,
+        defaultTestOptions,
+        { ...testMetadata, format: undefined, threadId },
+      );
+      await streamer.consumeStream(
+        new ReadableStream<string>({
+          start: (controller) => controller.close(),
+        }) as AsyncIterableStream<string>,
+      );
+      await streamer.addParts(["late"]);
+      await expect(streamer.getStreamId()).rejects.toThrow(
+        "Cannot create a stream after it has finished",
+      );
+      expect(streamer.streamId).toBeUndefined();
+      const streams = await ctx.runQuery(components.agent.streams.list, {
+        threadId,
+        statuses: ["streaming", "finished", "aborted"],
+      });
+      expect(streams).toEqual([]);
+    });
+  });
+
+  test("finish() retries after the finish mutation fails", async () => {
+    const finishFailure = new Error("network error");
+    const runMutation = vi
+      .fn()
+      .mockResolvedValueOnce("stream-1")
+      .mockResolvedValueOnce(true)
+      .mockRejectedValueOnce(finishFailure)
+      .mockResolvedValueOnce(null);
+    const streamer = new DeltaStreamer<string>(
+      components.agent,
+      { runMutation } as unknown as MutationCtx,
+      defaultTestOptions,
+      { ...testMetadata, format: undefined, threadId },
+    );
+    await streamer.addParts(["A"]);
+    await expect(streamer.finish()).rejects.toBe(finishFailure);
+    await streamer.addParts(["late"]);
+    await expect(streamer.finish()).resolves.toBeUndefined();
+    expect(runMutation.mock.calls.map(([ref]) => ref)).toEqual([
+      components.agent.streams.create,
+      components.agent.streams.addDelta,
+      components.agent.streams.finish,
+      components.agent.streams.finish,
+    ]);
+  });
+
+  test("finish() twice finishes the stream once", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await t.action(async (ctx) => {
+        const streamer = new DeltaStreamer<string>(
+          components.agent,
+          ctx,
+          defaultTestOptions,
+          { ...testMetadata, format: undefined, threadId },
+        );
+        await streamer.addParts(["A"]);
+        await Promise.all([streamer.finish(), streamer.finish()]);
+        await streamer.finish();
+      });
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

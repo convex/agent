@@ -8,8 +8,10 @@ import {
   MAX_RECORD_INLINE_BYTES,
 } from "../streaming/valueSize.js";
 import type { FunctionHandle } from "convex/server";
+import { internal } from "./_generated/api.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import {
+  internalMutation,
   mutation,
   type MutationCtx,
   type QueryCtx,
@@ -17,7 +19,7 @@ import {
 import {
   addMessagesHandler,
   approvalClaim,
-  deleteMessage,
+  deleteMessages,
   endOrphanedReply,
   orderedMessagesStream,
   pendingAt,
@@ -36,13 +38,13 @@ import {
   spend,
   type DeleteBudget,
 } from "./streams.js";
-import { changeRefcount } from "./files.js";
+import { changeRefcounts } from "./files.js";
 import { vFailureKind } from "./schema.js";
 import { addMessagesArgs, vOnSaveMessages, vSaved } from "./saveArgs.js";
 import { omit, pick } from "convex-helpers";
 import { cancelQueued, turnOfRow, turnsAt } from "./stamps.js";
 import type { MessageDoc, OnSaveMessagesArgs } from "../validators.js";
-import { approvalsAsked } from "../shared.js";
+import { stepWaits } from "../shared.js";
 
 // The durable module: a turn is answered by the one generation its job hands
 // the turn's handle. Nothing here infers which generation that is.
@@ -78,6 +80,13 @@ const CRASHED = "Crashed";
 const MAX_RETRIES = 4;
 // The delay before each automatic run again: one run per delay.
 const RETRY_DELAYS_MS = [2_000, 10_000];
+// When `watchJob` checks a job after it was due to start: at 10, 30 and 60
+// seconds, then each minute while the job is waiting or running. An action
+// in the Convex runtime may run 30 minutes, so the checks stop after an hour
+// of checks that found it running.
+const WATCH_DELAYS_MS = [10_000, 20_000, 30_000];
+const WATCH_EVERY_MS = 60_000;
+const MAX_WATCH_CHECKS = 60;
 
 type Args = ObjectType<typeof addMessagesArgs>;
 type Turn = Doc<"turns">;
@@ -215,7 +224,7 @@ export async function requestStepOf(
     : undefined;
 }
 
-function schedule(
+async function schedule(
   ctx: MutationCtx,
   turn: Pick<Turn, "threadId" | "action" | "promptMessageId" | "userId"> & {
     anchorMessageId?: Id<"messages">;
@@ -225,7 +234,7 @@ function schedule(
   delayMs = 0,
 ): Promise<Id<"_scheduled_functions">> {
   // The app's generateAction: it records its own return (returned).
-  return ctx.scheduler.runAfter(
+  const job = await ctx.scheduler.runAfter(
     delayMs,
     turn.action as FunctionHandle<"action">,
     {
@@ -235,6 +244,15 @@ function schedule(
       userId: turn.userId,
     },
   );
+  // A job that dies without throwing, as one out of memory does, never calls
+  // `returned`. `watchJob` reads the job's state, so its turn doesn't wait for
+  // the reply's stream to time out.
+  await ctx.scheduler.runAfter(
+    delayMs + WATCH_DELAYS_MS[0],
+    internal.generations.watchJob,
+    { turnId, job, check: 0 },
+  );
+  return job;
 }
 
 /**
@@ -367,13 +385,57 @@ async function jobOver(
   error: string | undefined,
   writing: boolean,
 ) {
-  const kinds = [turn.job.failure?.kind, job].filter((k) => k !== undefined);
+  const prior = turn.job.failure?.kind;
+  const kind =
+    job === undefined || (prior !== undefined && outranks(prior, job))
+      ? prior
+      : job;
   const delayMs =
-    !writing && kinds.length > 0 && kinds.every((k) => k === "transient")
+    !writing && kind === "transient"
       ? RETRY_DELAYS_MS[turn.retries]
       : undefined;
   if (delayMs === undefined) await endReturned(ctx, turn, error);
   else await runAgain(ctx, turn, delayMs);
+}
+
+/**
+ * Where a live turn's current attempt is, as its scheduled job tells:
+ * - delayed: an automatic run waiting out its delay. It hasn't started, and
+ *   it was counted when it was scheduled.
+ * - queued: due, and waiting for the scheduler to start it.
+ * - running: started.
+ * - returned: it succeeded without recording its return.
+ * - crashed: it failed without recording its return.
+ * - lost: its job's row expired, or it was cancelled.
+ */
+type Attempt =
+  | { phase: "delayed"; jobId: Id<"_scheduled_functions"> }
+  | { phase: "queued" }
+  | { phase: "running" }
+  | { phase: "returned" }
+  | { phase: "crashed"; error: string }
+  | { phase: "lost" };
+
+async function attemptOf(ctx: QueryCtx, turn: Turn): Promise<Attempt> {
+  const job =
+    turn.job.id === undefined
+      ? null
+      : await ctx.db.system.get("_scheduled_functions", turn.job.id);
+  switch (job?.state.kind) {
+    case "pending":
+      return job.scheduledTime > Date.now()
+        ? { phase: "delayed", jobId: job._id }
+        : { phase: "queued" };
+    case "inProgress":
+      return { phase: "running" };
+    case "success":
+      return { phase: "returned" };
+    case "failed":
+      return { phase: "crashed", error: job.state.error || CRASHED };
+    case "canceled":
+    case undefined:
+      return { phase: "lost" };
+  }
 }
 
 /**
@@ -383,18 +445,64 @@ async function jobOver(
  * retryGeneration.
  */
 export async function crashed(ctx: MutationCtx, turn: Turn) {
-  const job =
-    turn.job.id &&
-    (await ctx.db.system.get("_scheduled_functions", turn.job.id));
-  if (turn.status !== "live" || job?.state.kind !== "failed") return false;
+  if (turn.status !== "live") return false;
+  const attempt = await attemptOf(ctx, turn);
+  if (attempt.phase !== "crashed") return false;
   const { held } = turn.job;
   const kind =
     held === "job" || (held !== undefined && held === turn.openStep)
       ? "retryable"
       : "transient";
-  await jobOver(ctx, turn, kind, job.state.error || CRASHED, false);
+  await jobOver(ctx, turn, kind, attempt.error, false);
   return true;
 }
+
+/**
+ * Checks a turn's job while the turn is live and the job is the turn's
+ * current one, and ends its attempt as `retry` would once it has stopped
+ * without recording its return. A job not yet started is checked again each
+ * WATCH_EVERY_MS; a running one after the next of WATCH_DELAYS_MS, then each
+ * WATCH_EVERY_MS, for MAX_WATCH_CHECKS checks.
+ */
+export const watchJob = internalMutation({
+  args: {
+    turnId: v.id("turns"),
+    job: v.id("_scheduled_functions"),
+    check: v.number(),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const turn = await ctx.db.get("turns", args.turnId);
+    if (turn?.status !== "live" || turn.job.id !== args.job) return null;
+    const attempt = await attemptOf(ctx, turn);
+    switch (attempt.phase) {
+      case "delayed":
+      case "queued":
+        await ctx.scheduler.runAfter(
+          WATCH_EVERY_MS,
+          internal.generations.watchJob,
+          args,
+        );
+        return null;
+      case "running":
+        if (args.check >= MAX_WATCH_CHECKS) return null;
+        await ctx.scheduler.runAfter(
+          WATCH_DELAYS_MS[args.check + 1] ?? WATCH_EVERY_MS,
+          internal.generations.watchJob,
+          { ...args, check: args.check + 1 },
+        );
+        return null;
+      case "crashed":
+        await crashed(ctx, turn);
+        return null;
+      case "returned":
+        await endReturned(ctx, turn);
+        return null;
+      case "lost":
+        return null;
+    }
+  },
+});
 
 /**
  * Leaves a crash of the turn's job to retryGeneration: the job calls this as
@@ -527,13 +635,11 @@ async function writerEnded(
 type Failure = { kind: Infer<typeof vFailureKind>; reason: string };
 
 /**
- * An attempt's failure after its earlier one: once a generation of the
- * attempt failed other than transiently, only a retry runs its job again.
+ * An attempt's failures rank transient < retryable < final, and the attempt
+ * keeps its worst: a later report replaces it unless it is strictly milder.
  */
-const failureAfter = (prior: Failure | undefined, next: Failure): Failure =>
-  next.kind === "transient" && prior && prior.kind !== "transient"
-    ? { ...next, kind: "retryable" }
-    : next;
+const RANK = { transient: 0, retryable: 1, final: 2 } as const;
+const outranks = (a: Failure["kind"], b: Failure["kind"]) => RANK[a] > RANK[b];
 
 /**
  * A turn generation's failure, reported with its handle and id: a retryable
@@ -558,10 +664,14 @@ export async function generationFailed(
   if (!turn) return;
   if (turn.status === "ended") await writerEnded(ctx, turn);
   else if (turn.status === "live") {
+    const prior = turn.job.failure;
     await ctx.db.patch("turns", turn._id, {
       job: {
         ...turn.job,
-        failure: failureAfter(turn.job.failure, args.failure),
+        failure:
+          prior !== undefined && outranks(prior.kind, args.failure.kind)
+            ? prior
+            : args.failure,
         generation: undefined,
       },
     });
@@ -576,16 +686,6 @@ type Part = {
 };
 const partsOf = (m: { message?: { content: unknown } }) =>
   Array.isArray(m.message?.content) ? (m.message.content as Part[]) : [];
-
-/**
- * The saved message that asks the app for a tool approval, which its turn
- * waits on. A client tool's call asks for nothing: its step ends the turn.
- */
-export function approvalRequestOf(saved: MessageDoc[]) {
-  return saved.find((m) => approvalsAsked([m.message]).length > 0)?._id as
-    | Id<"messages">
-    | undefined;
-}
 
 /**
  * A step's save by the turn's generation `k`: only while `k` is the turn's
@@ -628,14 +728,26 @@ async function saveTurnStep(
   );
   // A save into a row something else failed fails every row it writes.
   if (saved.messages.some((m) => m.status === "failed")) return saved;
-  // A step that asks for approvals ends the generation: the turn waits.
-  const requestMessageId = continues
-    ? undefined
-    : approvalRequestOf(saved.messages);
+  // A last step that asks for approvals ends the generation: the turn waits
+  // on the row asking. One that waits only on a client's output answers it.
+  const waits = continues ? undefined : stepWaits(saved.messages);
+  const request =
+    waits?.kind === "awaitsApproval"
+      ? saved.messages.find((m) =>
+          partsOf(m).some(
+            (p) =>
+              p.type === "tool-approval-request" &&
+              waits.approvals.has(p.approvalId!),
+          ),
+        )
+      : undefined;
   await ctx.db.patch("turns", turn._id, {
     openStep: next,
     nextStep: next !== undefined ? next + 1 : turn.nextStep,
-    ...(requestMessageId && { status: "waiting", requestMessageId }),
+    ...(request && {
+      status: "waiting",
+      requestMessageId: request._id as Id<"messages">,
+    }),
   });
   return next !== undefined ? { ...saved, resume: { step: next } } : saved;
 }
@@ -730,7 +842,7 @@ async function beginGeneration(
     return { ...saved, resume: { ...resume, steps } };
   }
   const left = rest.filter((r) => r.step === open && r.status === "failed");
-  for (const r of left) await deleteMessage(ctx, r);
+  await deleteMessages(ctx, left);
   await reportSavedMessages(
     ctx,
     args.onSaveMessages,
@@ -755,6 +867,7 @@ async function beginGeneration(
       userId: row.userId,
       order: row.order,
       stepOrder,
+      savedSteps: 0,
       turnId: turn._id,
     }));
   if (args.failPendingSteps) {
@@ -831,6 +944,9 @@ export async function send(ctx: MutationCtx, args: Args): Promise<Saved> {
       await replaceAnswer(ctx, doc, doc.answer, rest.onSaveMessages),
     );
     prompt = doc;
+  }
+  if (prompt.status === "failed") {
+    throw new Error(`Prompt ${prompt._id} failed: no prompt holds it`);
   }
   // Turns at the prompt's order, and waiting turns before it, end. Both use
   // the sending call's hook.
@@ -1016,14 +1132,19 @@ export async function retry(
     // A job that never recorded its return and has no row crashed: a job
     // that returned recorded so before its row could expire. One that
     // succeeded without recording (not a generateAction) returned.
-    const job = await ctx.db.system.get("_scheduled_functions", turn.job.id!);
-    const kind = job?.state.kind;
-    // A job waiting out its delay is cancelled, and runs again at once.
-    if (kind === "pending" && job!.scheduledTime > Date.now()) {
-      await ctx.scheduler.cancel(job!._id);
-    } else if (kind === "pending" || kind === "inProgress") return true;
+    const attempt = await attemptOf(ctx, turn);
+    if (attempt.phase === "queued" || attempt.phase === "running") {
+      return true;
+    }
+    if (attempt.phase === "delayed") {
+      // The same attempt, at once: it was counted when it was scheduled.
+      await ctx.scheduler.cancel(attempt.jobId);
+      const id = await schedule(ctx, turn, turn._id, turn.attempt);
+      await ctx.db.patch("turns", turn._id, { job: { ...turn.job, id } });
+      return true;
+    }
     // A final failure ends the turn, whether or not its job returned.
-    if (kind === "success" || turn.job.failure?.kind === "final") {
+    if (attempt.phase === "returned" || turn.job.failure?.kind === "final") {
       await endReturned(ctx, turn, undefined, args.onSaveMessages);
       turn = (await ctx.db.get("turns", turn._id))!;
     }
@@ -1201,12 +1322,14 @@ export async function deleteTurnsOf(
     const left = spend(budget, turn);
     // A turn goes after the last of its records, so none outlives it. Each
     // step deletes at least one of them, or the turn, even past the budget's
-    // rows. A record's files are read and written with it, under the budget.
-    // One at a time: a step's records share its files' refcounts.
+    // rows. A record's files are released with it, not summed with the
+    // other records', so the budget counts them before the next record.
     for await (const record of ctx.db
       .query("records")
       .withIndex("turnId_step_contentParts", (q) => q.eq("turnId", turn._id))) {
-      const files = await changeRefcount(ctx, record.fileIds ?? [], []);
+      const files = await changeRefcounts(ctx, [
+        { previous: record.fileIds ?? [], next: [] },
+      ]);
       if (record.storedOutput !== undefined) {
         await ctx.storage.delete(record.storedOutput.storageId);
       }
@@ -1269,39 +1392,16 @@ export async function respond(
     awaited ? { turnId: turn._id, step: request.step! } : undefined,
   );
   const messageId = saved.messages[0]._id as Id<"messages">;
-  // The request's step: its row and what was saved after it at its order,
-  // less failed rows, which no prompt holds. The awaited request's are those
-  // stamped with its step, as each of its decisions is; a plain generation
-  // can save at the same order.
+  // The request's step: its row and what was saved after it at its order.
+  // The awaited request's are those stamped with its step, as each of its
+  // decisions is; a plain generation can save at the same order.
   const stepRows = [
     request,
     ...(await rowsAt(ctx, request, request.stepOrder)),
   ].filter(
-    (r) =>
-      r.status !== "failed" &&
-      (!awaited || (r.turnId === request.turnId && r.step === request.step)),
+    (r) => !awaited || (r.turnId === request.turnId && r.step === request.step),
   );
-  const parts = stepRows.flatMap(partsOf);
-  const decided = new Set(
-    parts
-      .filter((p) => p.type === "tool-approval-response")
-      .map((p) => p.approvalId),
-  );
-  const settled = new Set([
-    ...parts.filter((p) => p.type === "tool-result").map((p) => p.toolCallId),
-    ...parts
-      .filter(
-        (p) => p.type === "tool-approval-request" && decided.has(p.approvalId),
-      )
-      .map((p) => p.toolCallId),
-  ]);
-  // Every call the step left open has its decision or its output, and every
-  // approval it asked for has its decision, a provider-executed call's too.
-  const allAnswered = parts.every((p) =>
-    p.type === "tool-call" && !p.providerExecuted
-      ? settled.has(p.toolCallId)
-      : p.type !== "tool-approval-request" || decided.has(p.approvalId),
-  );
+  const allAnswered = stepWaits(stepRows).kind === "answered";
   const continuation = args.generate
     ? { action: args.generate, onSaveMessages: args.onSaveMessages }
     : awaited
@@ -1380,7 +1480,7 @@ async function insertRecord(
   const fileIds = [
     ...new Set(parts.flatMap((p) => (p.fileId ? [p.fileId] : []))),
   ];
-  await changeRefcount(ctx, [], fileIds);
+  await changeRefcounts(ctx, [{ previous: [], next: fileIds }]);
   await ctx.db.insert("records", {
     ...record,
     ...stored,

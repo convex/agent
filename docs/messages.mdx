@@ -165,7 +165,7 @@ const sendMessage = useMutation(
 ).withOptimisticUpdate(
   (store, args) => {
     optimisticallySendMessage(api.chatStreaming.listThreadMessages)(store, {
-      threadId:
+      threadId: args.threadId,
       prompt: /* change your args into the user prompt. */,
     })
   }
@@ -216,7 +216,7 @@ const { messageId } = await saveMessage(ctx, components.agent, {
   threadId,
   userId,
   message: { role: "assistant", content: result },
-  metadata: [{ reasoning, usage, ... }] // See MessageWithMetadata type
+  metadata: { reasoning, usage }, // See MessageWithMetadata type
   agentName: "my-agent",
   embedding: { vector: [0.1, 0.2, ...], model: "text-embedding-3-small" },
 });
@@ -286,11 +286,14 @@ is the user's actual request. e.g.
 prompt and all output messages.
 
 ```ts
-const result = await thread.generateText({ messages }, {
-  storageOptions: {
-    saveMessages: "all" | "none" | "promptAndOutput";
+const result = await thread.generateText(
+  { messages },
+  {
+    storageOptions: {
+      saveMessages: "promptAndOutput", // or "all" | "none"
+    },
   },
-});
+);
 ```
 
 ## Message ordering
@@ -309,16 +312,36 @@ To associate a response message with a previous message, you can pass in the
 `promptMessageId` to `generateText` and others.
 
 To start a standalone message at the next order, pass `order: "next"` to
-`saveMessage` or `saveMessages`. The component allocates that order
-atomically. To place a standalone message at a specific order, pass a number
-instead. If that order is empty, the first message is saved with `stepOrder: 0`;
-otherwise it is appended at the next `stepOrder`. `order` cannot be combined
-with `promptMessageId` or `pendingMessageId`; numeric orders must be
-non-negative safe integers less than `Number.MAX_SAFE_INTEGER`.
+`saveMessage` or `saveMessages`. The component allocates that order atomically.
+To place a standalone message at a specific order, pass a number instead. If
+that order is empty, the first message is saved with `stepOrder: 0`; otherwise
+it is appended at the next `stepOrder`. `order` cannot be combined with
+`promptMessageId` or `pendingMessageId`; numeric orders must be non-negative
+safe integers less than `Number.MAX_SAFE_INTEGER`.
 
 Note: if the `promptMessageId` is not the latest message in the thread, the
 context for the message generation will not include any messages following the
 `promptMessageId`.
+
+## Updating messages
+
+`agent.updateMessage` replaces a finished message and sets its status. It throws
+for a message that is still pending, such as a reply that is streaming: end it
+first with `finalizeMessage`.
+
+```ts
+await agent.finalizeMessage(ctx, {
+  messageId,
+  result: { status: "failed", error: "Stopped" },
+});
+await agent.updateMessage(ctx, {
+  messageId,
+  patch: {
+    message: { role: "assistant", content: "Edited" },
+    status: "success",
+  },
+});
+```
 
 ## Deleting messages
 
@@ -354,6 +377,20 @@ await agent.deleteMessageRange(ctx, {
 });
 ```
 
+Each call deletes up to 64 messages or about 1 MiB of them. Call it again until
+`isDone` is true:
+
+```ts
+let isDone = false;
+while (!isDone) {
+  ({ isDone } = await agent.deleteMessageRange(ctx, {
+    threadId,
+    startOrder: 1,
+    endOrder: 3,
+  }));
+}
+```
+
 ## Reacting to saved messages
 
 Pass an internal mutation as `onSaveMessages` to run it after each save the
@@ -382,6 +419,7 @@ export const onSaveMessages = internalMutation({
 });
 
 const agent = new Agent(components.agent, {
+  name: "My Agent",
   languageModel: convexGateway("openai/gpt-5-mini"),
   onSaveMessages: internal.myModule.onSaveMessages,
 });

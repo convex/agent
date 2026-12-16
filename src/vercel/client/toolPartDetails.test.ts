@@ -276,7 +276,9 @@ describe("tool part details after reload", () => {
       );
     });
     const pages = await listed(t, threadId, 1);
+    // The decision's page names it only by its approval id.
     expect(pages.flatMap((page) => Object.values(page))).toStrictEqual([
+      { type: "dynamic-tool", toolName: "", state: "approval-responded" },
       { type: "tool-pay", state: "output-available" },
       { type: "tool-pay", state: "approval-requested" },
     ]);

@@ -416,6 +416,109 @@ describe("agent.start", () => {
   });
 });
 
+describe("generateObject's save after its generation stopped rejects, as generateText's does", () => {
+  const objectText = JSON.stringify({ hello: "world" });
+  const schema = z.object({ hello: z.string() });
+
+  test("stopped by its abortSignal while the provider answered", async () => {
+    const controller = new AbortController();
+    const model = mockModel({ content: [{ type: "text", text: objectText }] });
+    const doGenerate = model.doGenerate.bind(model);
+    model.doGenerate = async (options) => {
+      const result = await doGenerate(options);
+      controller.abort(new Error("user stopped"));
+      await sleep(5);
+      return result;
+    };
+    const agent = new Agent(components.agent, {
+      name: "object",
+      languageModel: model,
+    });
+    const out = await initConvexTest().action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const outcome = await agent
+        .generateObject(
+          ctx,
+          { threadId },
+          { schema, prompt: "hi", abortSignal: controller.signal },
+        )
+        .then(
+          (r) => `resolved ${JSON.stringify(r.object)}`,
+          (e: Error) => `rejected ${e.message}`,
+        );
+      return { outcome, rows: await threadRows(ctx, threadId) };
+    });
+    expect(out).toEqual({
+      outcome: "rejected user stopped",
+      rows: [
+        ["user", "success", null],
+        ["assistant", "failed", "user stopped"],
+      ],
+    });
+  });
+
+  test("failed by a second generation at the same prompt", async () => {
+    let second: (() => Promise<unknown>) | undefined;
+    let first = true;
+    const model = mockModel({ content: [{ type: "text", text: objectText }] });
+    const doGenerate = model.doGenerate.bind(model);
+    model.doGenerate = async (options) => {
+      if (first) {
+        first = false;
+        await second!();
+      }
+      return doGenerate(options);
+    };
+    let usageReports = 0;
+    const agent = new Agent(components.agent, {
+      name: "object",
+      languageModel: model,
+      usageHandler: async () => {
+        usageReports++;
+      },
+    });
+    const out = await initConvexTest().action(async (ctx) => {
+      const threadId = await createThread(ctx, components.agent, {});
+      const { messageId } = await agent.saveMessage(ctx, {
+        threadId,
+        prompt: "hi",
+      });
+      const call = () =>
+        agent
+          .generateObject(
+            ctx,
+            { threadId },
+            { schema, promptMessageId: messageId },
+          )
+          .then(
+            (r) => `resolved ${JSON.stringify(r.object)}`,
+            (e: Error) => `rejected ${e.message}`,
+          );
+      let secondOutcome: unknown;
+      second = async () => {
+        secondOutcome = await call();
+      };
+      const firstOutcome = await call();
+      return {
+        firstOutcome,
+        secondOutcome,
+        usageReports,
+        rows: await threadRows(ctx, threadId),
+      };
+    });
+    expect(out).toEqual({
+      firstOutcome: "rejected Restarting",
+      secondOutcome: 'resolved {"hello":"world"}',
+      usageReports: 2,
+      rows: [
+        ["user", "success", null],
+        ["assistant", "failed", "Restarting"],
+        ["assistant", "success", null],
+      ],
+    });
+  });
+});
+
 test("a missing model throws before the prompt is saved", async () => {
   const agent = new Agent(components.agent, {
     name: "no-model",

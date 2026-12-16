@@ -10,13 +10,12 @@ import { ConvexError, type Infer, type ObjectType } from "convex/values";
 import {
   DEFAULT_MESSAGE_RANGE,
   DEFAULT_RECENT_MESSAGES,
-  callsAnswered,
-  callsAsked,
   extractText,
-  finishesAnswer,
   isTool,
-  sorted,
+  sortedByThread,
+  stepWaits,
   withDerivedReasoning,
+  type StepWaits,
 } from "../shared.js";
 import {
   vMessageDoc,
@@ -47,7 +46,7 @@ import {
   type VectorTableId,
   vVectorId,
 } from "./vector/tables.js";
-import { changeRefcount } from "./files.js";
+import { changeRefcounts, type FileOwnership } from "./files.js";
 import * as generations from "./generations.js";
 import { leaveOutText, withText } from "../messageText.js";
 import {
@@ -61,6 +60,8 @@ import {
   removeStream,
   scheduleStreamCleanup,
   settleStream,
+  deleteBudget,
+  readWithin,
 } from "./streams.js";
 import { partial } from "convex-helpers/validators";
 import { cancelQueued, heldFrom, turnOfRow, turnsAt } from "./stamps.js";
@@ -142,6 +143,7 @@ export function publicMessage(message: Doc<"messages">): MessageDoc {
     generationId: _generationId,
     fillFrom: _fillFrom,
     filledFrom: _filledFrom,
+    fillStep: _fillStep,
     turnId: _turnId,
     step: _step,
     turnPrompt: _turnPrompt,
@@ -181,7 +183,9 @@ export async function replaceAnswer(
   }).collect();
   const plain = answering(prompt, rows, (row) => !row.turnId && replaces(row));
   const last = plain.filter((row) => row.status === "success").at(-1);
-  const plainGoes = last !== undefined && finishesAnswer(last.message);
+  const plainGoes =
+    last?.message?.role === "assistant" &&
+    stepWaits([last]).kind === "answered";
   const deleted = [
     ...(turn ? answering(prompt, rows, (row) => row.turnId === turn) : []),
     ...(plainGoes
@@ -194,8 +198,8 @@ export async function replaceAnswer(
     if (row.turnPrompt) {
       for (const at of await turnsAt(ctx, row._id)) ended.add(at._id);
     }
-    await deleteMessage(ctx, row);
   }
+  await deleteMessages(ctx, deleted);
   for (const id of ended) {
     const doc = await getInScope(ctx, "turns", id, {
       threadId: prompt.threadId,
@@ -265,18 +269,21 @@ function answering(
   return answer;
 }
 
-export async function deleteMessage(
+export async function deleteMessages(
   ctx: MutationCtx,
-  messageDoc: Doc<"messages">,
+  messages: Doc<"messages">[],
 ) {
-  await ctx.db.delete("messages", messageDoc._id);
-  if (messageDoc.embeddingId) {
-    const { tableName } = getVectorIdInfo(ctx, messageDoc.embeddingId);
-    await ctx.db.delete(tableName, messageDoc.embeddingId);
+  for (const message of messages) {
+    await ctx.db.delete("messages", message._id);
+    if (message.embeddingId) {
+      const { tableName } = getVectorIdInfo(ctx, message.embeddingId);
+      await ctx.db.delete(tableName, message.embeddingId);
+    }
   }
-  if (messageDoc.fileIds) {
-    await changeRefcount(ctx, messageDoc.fileIds, []);
-  }
+  await changeRefcounts(
+    ctx,
+    messages.map((m) => ({ previous: m.fileIds ?? [], next: [] })),
+  );
 }
 
 /**
@@ -344,17 +351,11 @@ export const deleteByIds = mutation({
   returns: v.array(v.id("messages")),
   handler: async (ctx, args) => {
     const deleted = await Promise.all(
-      args.messageIds.map(async (id) => {
-        const message = await ctx.db.get("messages", id);
-        if (message) {
-          await deleteMessage(ctx, message);
-          return message;
-        }
-        return null;
-      }),
+      [...new Set(args.messageIds)].map((id) => ctx.db.get("messages", id)),
     );
-    const { failed, prompted } = await stopGenerationsAtDeleted(ctx, deleted);
     const found = deleted.filter((m) => m !== null);
+    await deleteMessages(ctx, found);
+    const { failed, prompted } = await stopGenerationsAtDeleted(ctx, deleted);
     await generations.endTurnsDeleted(
       ctx,
       found,
@@ -405,7 +406,7 @@ export async function writeMessage(
     next.status !== undefined &&
     next.status !== "pending";
   // Both marks belong to the fill: any other write clears them.
-  const { fillFrom, filledFrom } = next;
+  const { fillFrom, filledFrom, fillStep } = next;
   const named =
     write === "replace" || "embeddingId" in next
       ? next.embeddingId
@@ -425,6 +426,7 @@ export async function writeMessage(
       generationId: leaves ? undefined : stored.generationId,
       fillFrom,
       filledFrom,
+      fillStep,
       turnPrompt: stored.turnPrompt,
       answer: stored.answer,
     });
@@ -444,8 +446,9 @@ export async function writeMessage(
             generationId: undefined,
             fillFrom,
             filledFrom,
+            fillStep,
           }
-        : { ...next, ...embedding, fillFrom, filledFrom },
+        : { ...next, ...embedding, fillFrom, filledFrom, fillStep },
     );
   }
 }
@@ -499,13 +502,14 @@ export const deleteByOrder = mutation({
     lastOrder?: number;
     lastStepOrder?: number;
   }> => {
-    const messages = await orderedMessagesStream(ctx, {
-      threadId: args.threadId,
-      sortOrder: "asc",
-      startOrder: args.startOrder,
-      startOrderBound: "gte",
-    })
-      .narrow({
+    const { page: messages, isDone } = await readWithin(
+      deleteBudget(64),
+      orderedMessagesStream(ctx, {
+        threadId: args.threadId,
+        sortOrder: "asc",
+        startOrder: args.startOrder,
+        startOrderBound: "gte",
+      }).narrow({
         lowerBound: args.startStepOrder
           ? [args.startOrder, args.startStepOrder]
           : [args.startOrder],
@@ -514,9 +518,9 @@ export const deleteByOrder = mutation({
           ? [args.endOrder, args.endStepOrder]
           : [args.endOrder],
         upperBoundInclusive: false,
-      })
-      .take(64);
-    await Promise.all(messages.map((m) => deleteMessage(ctx, m)));
+      }),
+    );
+    await deleteMessages(ctx, messages);
     const { failed, prompted } = await stopGenerationsAtDeleted(ctx, messages);
     await generations.endTurnsDeleted(
       ctx,
@@ -529,7 +533,7 @@ export const deleteByOrder = mutation({
       ...failed,
     ]);
     return {
-      isDone: messages.length < 64,
+      isDone,
       lastOrder: messages.at(-1)?.order,
       lastStepOrder: messages.at(-1)?.stepOrder,
     };
@@ -598,17 +602,21 @@ async function finishedReply(
   ) {
     return null;
   }
-  if (finishesAnswer(reply.message)) return reply;
+  const waits = stepWaits([reply]);
+  if (waits.kind === "answered") return reply;
   // A reply waiting on the app continues once a decision or output answers it.
   // A tool result the app saved with saveMessage has another parent, or none.
   // Another reply's or turn's call may reuse a call's id: its result answers
   // only its own call.
-  const asked = callsAsked([reply.message]);
+  const waiting = (w: StepWaits) =>
+    w.kind === "answered"
+      ? 0
+      : w.outputs.size + (w.kind === "awaitsApproval" ? w.approvals.size : 0);
   for await (const row of after(true, reply.stepOrder)) {
     const continuesReply = row.parentMessageId === reply._id;
-    const answered = callsAnswered([reply.message, row.message]);
     const answersACall =
-      writerOf(row) === "app" && [...asked].some((id) => answered.has(id));
+      writerOf(row) === "app" &&
+      waiting(stepWaits([reply, row])) < waiting(waits);
     if (continuesReply || answersACall) return null;
   }
   return reply;
@@ -775,8 +783,10 @@ export type Stamp = {
   turnId?: Id<"turns">;
   step?: number;
   next?: number;
-  // An orphan's fill's: the stream its rows stand in for.
+  // An orphan's fill's: the stream its rows stand in for, and the step of
+  // that stream each of its messages is from.
   filledFrom?: Id<"streamingMessages">;
+  fillSteps?: (number | undefined)[];
 };
 
 function incrementMessagePosition(value: number, field: "order" | "stepOrder") {
@@ -948,8 +958,15 @@ export async function addMessagesHandler(
   // Every row the save inserts answers what the row it fills answers.
   const parentMessageId = promptMessageId ?? pendingMessage?.parentMessageId;
   const toReturn: Doc<"messages">[] = [];
+  const ownership: FileOwnership[] = [];
   let streamId: Id<"streamingMessages"> | undefined;
-  let standIns: Doc<"messages">[] = [];
+  let standIns: Awaited<ReturnType<typeof standInsAfter>> = {
+    replaced: [],
+    later: [],
+    next: undefined,
+  };
+  // The last row the save inserts at the order of the row it fills.
+  let lastAtReply: number | undefined;
   if (embeddings) {
     assert(
       embeddings.vectors.length === messages.length,
@@ -1016,11 +1033,10 @@ export async function addMessagesHandler(
           messageDoc.error = error;
         }
       }
-      await changeRefcount(
-        ctx,
-        pendingMessage.fileIds ?? [],
-        message.fileIds ?? [],
-      );
+      ownership.push({
+        previous: pendingMessage.fileIds ?? [],
+        next: message.fileIds ?? [],
+      });
       await writeMessage(
         ctx,
         pendingMessage,
@@ -1032,6 +1048,7 @@ export async function addMessagesHandler(
           turnId: stamp?.turnId,
           step: stamp?.step,
           filledFrom: stamp?.filledFrom,
+          fillStep: stamp?.fillSteps?.[i],
         },
         "replace",
       );
@@ -1042,11 +1059,19 @@ export async function addMessagesHandler(
       saved.push({ kind: "update", doc: replaced });
       continue;
     }
-    // A pending message is the next step's, which no stand-in is this save's.
+    // A pending message opens the next step: a stand-in for that step is
+    // what the step streamed, so it stays, as the save's last row.
+    if (message.status === "pending" && standIns.next !== undefined) {
+      toReturn.push(standIns.next);
+      continue;
+    }
     const standIn =
-      message.status === "pending" ? undefined : standIns.shift();
+      message.status === "pending" ? undefined : standIns.replaced.shift();
     if (standIn !== undefined) {
-      await changeRefcount(ctx, standIn.fileIds ?? [], message.fileIds ?? []);
+      ownership.push({
+        previous: standIn.fileIds ?? [],
+        next: message.fileIds ?? [],
+      });
       await writeMessage(
         ctx,
         standIn,
@@ -1057,6 +1082,7 @@ export async function addMessagesHandler(
           turnId: stamp?.turnId,
           step: stamp?.step,
           filledFrom: stamp?.filledFrom,
+          fillStep: stamp?.fillSteps?.[i],
         },
         "replace",
       );
@@ -1087,20 +1113,23 @@ export async function addMessagesHandler(
         userId,
         order,
         stepOrder,
+        savedSteps: 0,
         onSaveMessages,
         turnId: stamp?.turnId,
       });
     }
+    // A step's save moves its stream's link to the pending message it adds.
+    const linked =
+      streamId ??
+      (i === messages.length - 1 && messageDoc.status === "pending"
+        ? pendingMessage?.streamId
+        : undefined);
+    if (order === pendingMessage?.order) lastAtReply = stepOrder;
     const messageId = await ctx.db.insert("messages", {
       ...messageDoc,
       order,
       stepOrder,
-      // A step's save moves its stream's link to the pending message it adds.
-      streamId:
-        streamId ??
-        (i === messages.length - 1 && messageDoc.status === "pending"
-          ? pendingMessage?.streamId
-          : undefined),
+      streamId: linked,
       ...(generationId && messageDoc.status === "pending"
         ? { generationId }
         : {}),
@@ -1111,18 +1140,50 @@ export async function addMessagesHandler(
           ? (stamp?.next ?? stamp?.step)
           : stamp?.step,
       filledFrom: stamp?.filledFrom,
+      fillStep: stamp?.fillSteps?.[i],
     });
-    if (message.fileIds) {
-      await changeRefcount(ctx, [], message.fileIds);
-    }
+    ownership.push({ previous: [], next: message.fileIds ?? [] });
     // TODO: delete the associated stream data for the order/stepOrder
     const inserted = (await ctx.db.get("messages", messageId))!;
     toReturn.push(inserted);
     saved.push({ kind: "insert", doc: inserted });
   }
-  for (const row of standIns) {
-    await deleteMessage(ctx, row);
-    saved.push({ kind: "delete", doc: row });
+  // Rows the save adds past its step's stand-ins come before later steps'.
+  if (lastAtReply !== undefined) {
+    for (const row of standIns.later) {
+      lastAtReply = incrementMessagePosition(lastAtReply, "stepOrder");
+      await writeMessage(ctx, row, {
+        stepOrder: lastAtReply,
+        filledFrom: row.filledFrom,
+        fillStep: row.fillStep,
+      });
+      const moved = (await ctx.db.get("messages", row._id))!;
+      const returned = toReturn.findIndex((m) => m._id === row._id);
+      if (returned !== -1) toReturn[returned] = moved;
+      saved.push({ kind: "update", doc: moved });
+    }
+  }
+  await changeRefcounts(ctx, ownership);
+  await deleteMessages(ctx, standIns.replaced);
+  saved.push(
+    ...standIns.replaced.map((doc) => ({ kind: "delete" as const, doc })),
+  );
+  // A save of the step a stream's row holds, linked or ended by a stop,
+  // saves that step of the stream. A stand-in's step was counted by the fill
+  // that wrote it.
+  const carried =
+    messages.length === 0 || pendingMessage?.filledFrom !== undefined
+      ? undefined
+      : (pendingMessage?.streamId ??
+        pendingMessage?.fillFrom ??
+        finishing?._id);
+  if (carried !== undefined) {
+    const stream = await ctx.db.get("streamingMessages", carried);
+    if (stream?.savedSteps !== undefined) {
+      await ctx.db.patch("streamingMessages", carried, {
+        savedSteps: stream.savedSteps + 1,
+      });
+    }
   }
   await orders.save();
   // Atomically finish the stream if requested, preventing UI flickering
@@ -1173,16 +1234,31 @@ async function stopOf(ctx: QueryCtx, reply: Doc<"messages">) {
 
 /**
  * The rows an orphan's fill wrote after the reply, in order. They stand in for
- * what its writer streamed, so the writer's save of the reply supersedes them.
+ * what its writer streamed, so the writer's save of the reply's step
+ * supersedes those of that step (`replaced`), keeps those of later steps
+ * (`later`), and the first of the next step's is the row the save opens for
+ * it (`next`). A fill before 0.7.12 marked no steps: a save supersedes all
+ * its stand-ins.
  */
 async function standInsAfter(ctx: QueryCtx, reply: Doc<"messages">) {
-  const { filledFrom } = reply;
-  if (filledFrom === undefined) return [];
-  return (await rowsAt(ctx, reply, "failed"))
+  const { filledFrom, fillStep } = reply;
+  if (filledFrom === undefined) {
+    return { replaced: [], later: [], next: undefined };
+  }
+  const rows = (await rowsAt(ctx, reply, "failed"))
     .filter(
       (row) => row.filledFrom === filledFrom && row.stepOrder > reply.stepOrder,
     )
     .sort((a, b) => a.stepOrder - b.stepOrder);
+  if (fillStep === undefined) {
+    return { replaced: rows, later: [], next: undefined };
+  }
+  const later = rows.filter((row) => (row.fillStep ?? -1) > fillStep);
+  return {
+    replaced: rows.filter((row) => row.fillStep === fillStep),
+    later,
+    next: later.find((row) => row.fillStep === fillStep + 1),
+  };
 }
 
 /** The pending messages at an order: few, as each generation has one. */
@@ -1692,7 +1768,7 @@ export const _recoverReply = internalMutation({
   ) => {
     const message = await ctx.db.get("messages", messageId);
     assert(message, `Message ${messageId} not found`);
-    const { messages, materializationFailures, streamsToRelease } =
+    const { messages, sources, materializationFailures, streamsToRelease } =
       await getStreamingMessagesWithMetadata(ctx, message, result, streams);
     if (materializationFailures.length > 0) {
       throw new Error(
@@ -1700,6 +1776,7 @@ export const _recoverReply = internalMutation({
       );
     }
     if (messages.length === 0) return null;
+    const written = sources.slice(0, maxMessages);
     const saved = await addMessagesHandler(
       ctx,
       {
@@ -1713,9 +1790,28 @@ export const _recoverReply = internalMutation({
       undefined,
       // What the reply's own stream carried: a turn's row stays the turn's
       // step, so a retry runs the step again instead of skipping it.
-      { turnId: message.turnId, step: message.step, filledFrom },
+      {
+        turnId: message.turnId,
+        step: message.step,
+        filledFrom,
+        fillSteps:
+          filledFrom === undefined ? undefined : written.map((s) => s.step),
+      },
       message,
     );
+    // A step with a row written is saved: what the rest of it carried goes
+    // to its stand-ins' writer, whose save of the step replaces them. A step
+    // past maxMessages has no row, and a later recovery still writes it.
+    const lastStep = new Map<Id<"streamingMessages">, number>();
+    for (const { streamId, step } of written) {
+      if (step !== undefined) lastStep.set(streamId, step);
+    }
+    for (const [streamId, step] of lastStep) {
+      const stream = (await ctx.db.get("streamingMessages", streamId))!;
+      await ctx.db.patch("streamingMessages", streamId, {
+        savedSteps: Math.max(stream.savedSteps ?? 0, step + 1),
+      });
+    }
     await releaseStreamFileOwnershipByIds(ctx, streamsToRelease);
     return saved.messages;
   },
@@ -1738,15 +1834,20 @@ async function endReply(
   }
 }
 
+/**
+ * Edits a row. Only a row that left pending takes a new status: a pending
+ * row is its writer's until it or finalizeMessage ends it, and nothing but a
+ * save's insert and a turn's begin makes a row pending.
+ */
 export const updateMessage = mutation({
   args: {
     messageId: v.id("messages"),
-    patch: v.object(
-      partial(
+    patch: v.object({
+      status: v.optional(v.union(v.literal("success"), v.literal("failed"))),
+      ...partial(
         pick(schema.tables.messages.validator.fields, [
           "message",
           "fileIds",
-          "status",
           "error",
           "model",
           "provider",
@@ -1756,16 +1857,23 @@ export const updateMessage = mutation({
           "reasoningDetails",
         ]),
       ),
-    ),
+    }),
     onSaveMessages: vOnSaveMessages,
   },
   returns: vMessageDoc,
   handler: async (ctx, args) => {
     const message = await ctx.db.get("messages", args.messageId);
     assert(message, `Message ${args.messageId} not found`);
+    if (args.patch.status !== undefined && message.status === "pending") {
+      throw new ConvexError(
+        `Message ${args.messageId} is pending: its generation ends it, or finalizeMessage does`,
+      );
+    }
 
     if (args.patch.fileIds) {
-      await changeRefcount(ctx, message.fileIds ?? [], args.patch.fileIds);
+      await changeRefcounts(ctx, [
+        { previous: message.fileIds ?? [], next: args.patch.fileIds },
+      ]);
     }
 
     const patch: Partial<Doc<"messages">> = { ...args.patch };
@@ -2092,13 +2200,12 @@ export const answerApprovals = mutation({
       }
     }
     const updated: SavedMessage[] = [];
+    const ownership: FileOwnership[] = [];
     for (const { doc, content, fileIds, changed } of rows.values()) {
       if (!changed) continue;
       const message = { role: "tool" as const, content };
       const text = extractText(message);
-      if (fileIds.length !== (doc.fileIds ?? []).length) {
-        await changeRefcount(ctx, doc.fileIds ?? [], fileIds);
-      }
+      ownership.push({ previous: doc.fileIds ?? [], next: fileIds });
       const patch = {
         text,
         fileIds: fileIds.length ? fileIds : undefined,
@@ -2107,6 +2214,7 @@ export const answerApprovals = mutation({
       await writeMessage(ctx, doc, patch);
       updated.push({ kind: "update", doc: { ...doc, ...patch } });
     }
+    await changeRefcounts(ctx, ownership);
     await reportSavedMessages(ctx, args.onSaveMessages, updated);
     return null;
   },
@@ -2155,6 +2263,7 @@ export const cloneMessageBatch = internalMutation({
     ctx,
     args,
   ): Promise<{
+    numRead: number;
     numCopied: number;
     continueCursor: string;
     isDone: boolean;
@@ -2171,92 +2280,95 @@ export const cloneMessageBatch = internalMutation({
       upToAndIncludingMessageId: args.upToAndIncludingMessageId,
     });
 
-    const existing =
+    // A source row goes to (its order + insertAtOrder, its stepOrder), and
+    // is copied only if no target row is there, so a clone run again copies
+    // nothing twice.
+    const orders = result.page.map((m) => orderOffset + m.order);
+    const taken = new Set(
       result.page.length === 0
         ? []
-        : await mergedStream(
-            [true, false].flatMap((tool) =>
-              messageStatuses.map((status) =>
-                stream(ctx.db, schema)
-                  .query("messages")
-                  .withIndex("threadId_status_tool_order_stepOrder", (q) =>
-                    q
-                      .eq("threadId", args.targetThreadId)
-                      .eq("status", status)
-                      .eq("tool", tool)
-                      .gte("order", result.page[0].order)
-                      .lte("order", result.page[result.page.length - 1].order),
-                  ),
+        : (
+            await mergedStream(
+              [true, false].flatMap((tool) =>
+                messageStatuses.map((status) =>
+                  stream(ctx.db, schema)
+                    .query("messages")
+                    .withIndex("threadId_status_tool_order_stepOrder", (q) =>
+                      q
+                        .eq("threadId", args.targetThreadId)
+                        .eq("status", status)
+                        .eq("tool", tool)
+                        .gte("order", Math.min(...orders))
+                        .lte("order", Math.max(...orders)),
+                    ),
+                ),
               ),
-            ),
-            ["order", "stepOrder"],
-          ).collect();
+              ["order", "stepOrder"],
+            ).collect()
+          ).map((e) => `${e.order}:${e.stepOrder}`),
+    );
 
+    const copying = result.page.filter(
+      (m) => !taken.has(`${orderOffset + m.order}:${m.stepOrder}`),
+    );
     await Promise.all(
-      result.page
-        .filter(
-          (m) =>
-            !existing.some(
-              (e) => e.order === m.order && e.stepOrder === m.stepOrder,
-            ),
-        )
-        .map(async (m) => {
-          // update file refs
-          if (m.fileIds) {
-            await changeRefcount(ctx, [], m.fileIds);
-          }
-          let embeddingId: VectorTableId | undefined = undefined;
-          // A reply still in progress is copied failed, and a failed row keeps
-          // no vector.
-          if (m.embeddingId && m.status !== "pending") {
-            const { tableName } = getVectorIdInfo(ctx, m.embeddingId);
-            const vector = await ctx.db.get(tableName, m.embeddingId);
-            assert(vector, `Vector ${m.embeddingId} not found`);
-            const dimension = vector.vector.length;
-            validateVectorDimension(dimension);
-            embeddingId = await insertVector(ctx, dimension, {
-              ...pick(vector, ["model", "table", "vector"]),
-              userId: args.copyUserIdForVectorSearch
-                ? vector.userId
-                : undefined,
-              threadId: args.targetThreadId,
-            });
-          }
-          // parentMessageId would point into the source thread, and
-          // remapping needs the parent copied first, which descending batches
-          // do not guarantee, so the copy carries none, nor a prompt's
-          // answer: a turn at a copied prompt replaces nothing.
-          const copyId = await ctx.db.insert("messages", {
-            ...omit(m, [
-              "_id",
-              "_creationTime",
-              "threadId",
-              "order",
-              "embeddingId",
-              "parentMessageId",
-              "streamId",
-              "generationId",
-              "fillFrom",
-              "filledFrom",
-              "turnId",
-              "step",
-              "turnPrompt",
-              "answer",
-              "replyKey",
-            ]),
-            // Nothing will finish the copy of a reply still in progress.
-            ...(m.status === "pending"
-              ? { status: "failed" as const, error: COPIED_IN_PROGRESS }
-              : {}),
-            embeddingId,
+      copying.map(async (m) => {
+        let embeddingId: VectorTableId | undefined = undefined;
+        // A reply still in progress is copied failed, and a failed row keeps
+        // no vector.
+        if (m.embeddingId && m.status !== "pending") {
+          const { tableName } = getVectorIdInfo(ctx, m.embeddingId);
+          const vector = await ctx.db.get(tableName, m.embeddingId);
+          assert(vector, `Vector ${m.embeddingId} not found`);
+          const dimension = vector.vector.length;
+          validateVectorDimension(dimension);
+          embeddingId = await insertVector(ctx, dimension, {
+            ...pick(vector, ["model", "table", "vector"]),
+            userId: args.copyUserIdForVectorSearch ? vector.userId : undefined,
             threadId: args.targetThreadId,
-            order: orderOffset + m.order,
           });
-          await copyApprovalClaims(ctx, m, copyId, args.targetThreadId);
-        }),
+        }
+        // parentMessageId would point into the source thread, and
+        // remapping needs the parent copied first, which descending batches
+        // do not guarantee, so the copy carries none, nor a prompt's
+        // answer: a turn at a copied prompt replaces nothing.
+        const copyId = await ctx.db.insert("messages", {
+          ...omit(m, [
+            "_id",
+            "_creationTime",
+            "threadId",
+            "order",
+            "embeddingId",
+            "parentMessageId",
+            "streamId",
+            "generationId",
+            "fillFrom",
+            "filledFrom",
+            "fillStep",
+            "turnId",
+            "step",
+            "turnPrompt",
+            "answer",
+            "replyKey",
+          ]),
+          // Nothing will finish the copy of a reply still in progress.
+          ...(m.status === "pending"
+            ? { status: "failed" as const, error: COPIED_IN_PROGRESS }
+            : {}),
+          embeddingId,
+          threadId: args.targetThreadId,
+          order: orderOffset + m.order,
+        });
+        await copyApprovalClaims(ctx, m, copyId, args.targetThreadId);
+      }),
+    );
+    await changeRefcounts(
+      ctx,
+      copying.map((m) => ({ previous: [], next: m.fileIds ?? [] })),
     );
     return {
-      numCopied: result.page.length,
+      numRead: result.page.length,
+      numCopied: copying.length,
       continueCursor: result.continueCursor,
       isDone: result.isDone,
     };
@@ -2291,20 +2403,24 @@ export const cloneThread = action({
   args: {
     ...cloneMessageArgs,
     batchSize: v.optional(v.number()),
-    // how many messages to copy
+    // how many of the source's newest messages to copy
     limit: v.optional(v.number()),
   },
+  // How many messages this call inserted: a source message whose place in
+  // the target is taken is not copied, nor counted.
   returns: v.number(),
   handler: async (ctx, args) => {
     const { batchSize, limit, ...batchArgs } = args;
     let cursor: string | null = null;
+    let readSoFar = 0;
     let copiedSoFar = 0;
-    while (copiedSoFar < (limit ?? Infinity)) {
+    while (readSoFar < (limit ?? Infinity)) {
       const numToCopy = Math.min(
         batchSize ?? DEFAULT_RECENT_MESSAGES,
-        (limit ?? Infinity) - copiedSoFar,
+        (limit ?? Infinity) - readSoFar,
       );
       const result: {
+        numRead: number;
         numCopied: number;
         continueCursor: string;
         isDone: boolean;
@@ -2315,6 +2431,7 @@ export const cloneThread = action({
           numItems: numToCopy,
         },
       });
+      readSoFar += result.numRead;
       copiedSoFar += result.numCopied;
       cursor = result.continueCursor;
       if (result.isDone) {
@@ -2483,6 +2600,30 @@ export const getSavedMessages = query({
   returns: v.union(v.null(), v.array(vMessageDoc)),
 });
 
+/**
+ * Whether a message can come back from search: the same rows the recent
+ * window reads. Surrounding ranges read them through the
+ * threadId_status_tool_order_stepOrder index instead.
+ */
+function searchable(message: Doc<"messages">) {
+  return message.status === "success" && !message.tool;
+}
+
+/**
+ * Whether a hit comes before the message being searched for. Orders of
+ * different threads are independent, so another thread's hits all count.
+ */
+function precedes(
+  message: Doc<"messages">,
+  target: Doc<"messages"> | null | undefined,
+) {
+  if (!target || message.threadId !== target.threadId) return true;
+  return (
+    message.order < target.order ||
+    (message.order === target.order && message.stepOrder < target.stepOrder)
+  );
+}
+
 export const searchMessages = action({
   args: {
     threadId: v.optional(v.id("threads")),
@@ -2575,7 +2716,7 @@ export const searchMessages = action({
       );
       return messages;
     }
-    return textSearchMessages?.flat() ?? [];
+    return sortedByThread(textSearchMessages ?? []);
   },
 });
 
@@ -2616,37 +2757,24 @@ export const _fetchSearchMessages = internalQuery({
             )
             // eslint-disable-next-line @convex-dev/no-filter-in-query -- We do not expect many messages with the same embeddingId for different users / threads
             .filter((q) =>
-              q.and(
-                q.eq(q.field("status"), "success"),
-                searchAllMessagesForUserId
-                  ? q.eq(q.field("userId"), searchAllMessagesForUserId)
-                  : q.eq(q.field("threadId"), threadId),
-              ),
+              searchAllMessagesForUserId
+                ? q.eq(q.field("userId"), searchAllMessagesForUserId)
+                : q.eq(q.field("threadId"), threadId),
             )
             .first(),
         ),
       )
     )
-      .filter((m): m is Doc<"messages"> => {
-        if (m === undefined || m === null || m.tool) return false;
-        if (!beforeMessage) return true;
-        // The order filter is only meaningful within the same thread.
-        // Messages from other threads have independent order sequences.
-        if (m.threadId !== beforeMessage.threadId) return true;
-        return (
-          m.order < beforeMessage.order ||
-          (m.order === beforeMessage.order &&
-            m.stepOrder < beforeMessage.stepOrder)
-        );
-      })
+      .filter(
+        (m): m is Doc<"messages"> =>
+          !!m && searchable(m) && precedes(m, beforeMessage),
+      )
       .map(publicMessage);
+    // Hits are ranked best first: vector hits, then the remaining text hits.
     messages.push(...(args.textSearchMessages ?? []));
-    // TODO: prioritize more recent messages
-    messages = sorted(messages);
     messages = messages.slice(0, args.limit);
-    // Fetch the surrounding messages
     if (!threadId) {
-      return messages;
+      return sortedByThread(messages);
     }
     const included: Record<string, Set<number>> = {};
     for (const m of messages) {
@@ -2699,12 +2827,11 @@ export const _fetchSearchMessages = internalQuery({
         messages.push(publicMessage(r));
       }
     }
-    return sorted(messages);
+    return sortedByThread(messages);
   },
 });
 
-// returns ranges of messages in order of text search relevance,
-// excluding duplicates in later ranges.
+// returns searchable messages in order of text search relevance.
 export const textSearch = query({
   args: {
     threadId: v.optional(v.id("threads")),
@@ -2731,41 +2858,29 @@ export const textSearch = query({
       console.warn("No text to search", targetMessage, args.text);
       return [];
     }
-    // When searching across threads (searchAllMessagesForUserId), the
-    // targetMessage's order is only meaningful within its own thread, so we
-    // can't apply it as a database-level filter. We still apply it post-fetch
-    // for same-thread results below.
-    const restrictOrderInDb = !args.searchAllMessagesForUserId && targetMessage;
-    const messages = await ctx.db
+    const hits = await ctx.db
       .query("messages")
-      .withSearchIndex("text_search", (q) =>
-        args.searchAllMessagesForUserId
+      .withSearchIndex("text_search", (q) => {
+        const scoped = args.searchAllMessagesForUserId
           ? q.search("text", text).eq("userId", args.searchAllMessagesForUserId)
-          : q.search("text", text).eq("threadId", args.threadId!),
+          : q.search("text", text).eq("threadId", args.threadId!);
+        return scoped.eq("status", "success").eq("tool", false);
+      })
+      // eslint-disable-next-line @convex-dev/no-filter-in-query -- a search index filters by equality only, and this is the same rule as `precedes`
+      .filter((q) =>
+        targetMessage
+          ? q.or(
+              q.neq(q.field("threadId"), targetMessage.threadId),
+              q.lt(q.field("order"), targetMessage.order),
+              q.and(
+                q.eq(q.field("order"), targetMessage.order),
+                q.lt(q.field("stepOrder"), targetMessage.stepOrder),
+              ),
+            )
+          : true,
       )
-      // Just in case tool messages slip through
-      // eslint-disable-next-line @convex-dev/no-filter-in-query -- we can't do this in the search index, but text search ideally isn't for really old orders
-      .filter((q) => {
-        const qq = q.eq(q.field("tool"), false);
-        if (restrictOrderInDb) {
-          return q.and(qq, q.lte(q.field("order"), targetMessage.order));
-        }
-        return qq;
-      })
       .take(args.limit);
-    return messages
-      .filter((m) => {
-        if (!targetMessage) return true;
-        // Order is only meaningful within the same thread; cross-thread
-        // results have independent order sequences and should pass through.
-        if (m.threadId !== targetMessage.threadId) return true;
-        return (
-          m.order < targetMessage.order ||
-          (m.order === targetMessage.order &&
-            m.stepOrder < targetMessage.stepOrder)
-        );
-      })
-      .map(publicMessage);
+    return hits.map(publicMessage);
   },
   returns: v.array(vMessageDoc),
 });

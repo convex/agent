@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { api } from "./_generated/api.js";
 import schema from "./schema.js";
 import { modules } from "./setup.test.js";
-import type { Doc } from "./_generated/dataModel.js";
+import type { Doc, Id } from "./_generated/dataModel.js";
 import type { PaginationResult } from "convex/server";
 
 describe("files", () => {
@@ -252,6 +252,77 @@ describe("files", () => {
       t.query(api.files.get, { fileId: referenced }),
     ).resolves.toMatchObject({ refcount: 1 });
     error.mockRestore();
+  });
+
+  test("a file two messages share stays owned through a thread copy and deletes of rows that share it", async () => {
+    const t = convexTest(schema, modules);
+    const { fileId } = await t.mutation(api.files.addFile, {
+      storageId: "shared-storage",
+      hash: "shared-hash",
+      filename: "shared.png",
+      mediaType: "image/png",
+    });
+    const refcount = async () =>
+      (await t.query(api.files.get, { fileId }))?.refcount;
+    const newThread = async () =>
+      (await t.mutation(api.threads.createThread, {}))._id as Id<"threads">;
+    const saveTwo = async () => {
+      const threadId = await newThread();
+      const { messages } = await t.mutation(api.messages.addMessages, {
+        threadId,
+        messages: ["first", "second"].map((text) => ({
+          message: { role: "user" as const, content: text },
+          fileIds: [fileId],
+        })),
+      });
+      return { threadId, ids: messages.map((m) => m._id as Id<"messages">) };
+    };
+    const source = await saveTwo();
+    const target = await newThread();
+    await t.action(api.messages.cloneThread, {
+      sourceThreadId: source.threadId,
+      targetThreadId: target,
+    });
+    const afterClone = await refcount();
+    await t.mutation(api.messages.deleteByIds, { messageIds: source.ids });
+    const afterSourceDeleted = await refcount();
+    const copies = await t.query(api.messages.listMessagesByThreadId, {
+      threadId: target,
+      order: "asc",
+      paginationOpts: { numItems: 10, cursor: null },
+    });
+    await t.mutation(api.messages.deleteByIds, {
+      messageIds: [copies.page[0]._id as Id<"messages">],
+    });
+    const afterOneCopyDeleted = await refcount();
+    const other = await saveTwo();
+    await t.mutation(api.messages.deleteByOrder, {
+      threadId: other.threadId,
+      startOrder: 0,
+      endOrder: 10,
+    });
+    const afterOrderDeleted = await refcount();
+    const third = await saveTwo();
+    await t.action(api.threads.deleteAllForThreadIdSync, {
+      threadId: third.threadId,
+    });
+    const afterThreadDeleted = await refcount();
+    await t.action(api.threads.deleteAllForThreadIdSync, { threadId: target });
+    expect({
+      afterClone,
+      afterSourceDeleted,
+      afterOneCopyDeleted,
+      afterOrderDeleted,
+      afterThreadDeleted,
+      atLast: await refcount(),
+    }).toEqual({
+      afterClone: 4,
+      afterSourceDeleted: 2,
+      afterOneCopyDeleted: 1,
+      afterOrderDeleted: 1,
+      afterThreadDeleted: 1,
+      atLast: 0,
+    });
   });
 
   test.each([NaN, Date.now() + 60_000])(

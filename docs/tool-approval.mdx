@@ -72,7 +72,7 @@ The typical approval flow involves four server functions:
 2. **Generate a response.** If the model calls a tool that needs approval,
    generation pauses and the `tool-approval-request` is persisted in the thread.
 3. **Submit an approval or denial** for each pending tool call.
-   `approveToolCall` and `denyToolCall` work from both mutations and actions.
+   `approveToolCall` and `denyToolCall` take a mutation's `ctx`.
 4. **Continue generation** by running the same action with the returned message
    ID as the prompt. Schedule it from the mutation that saves the last pending
    decision in the step, so continuation does not depend on the client staying
@@ -144,9 +144,8 @@ export const submitApproval = mutation({
 
 <Admonition type="tip">
 
-You can approve a tool call and continue generation in the same server function.
-For example, an action can call `approveToolCall` and then immediately call
-`streamText` to resume — no separate scheduling step needed.
+You can approve a tool call and continue generation from one mutation: approve
+the call, then schedule the continuation action in the same transaction.
 
 </Admonition>
 

@@ -30,6 +30,7 @@ import {
   Agent,
   createThread,
   createTool,
+  hasSuccessfulToolCall,
   mockModel,
   vOnSaveMessagesArgs,
   type GenerateAction,
@@ -611,6 +612,61 @@ test("a done generation's replay returns what the SDK returned, without running 
   expect({ replayed: out[1], ran }).toEqual({
     replayed: { ...(out[0] as object), sources: ["https://example.com/a"] },
     ran: ["lookup", "boom"],
+  });
+});
+
+test("a retry replays a saved tool error as an error: stopWhen and onStepEnd see the step it saved, and the model gets the saved error", async () => {
+  const seen: string[][] = [];
+  const run = (model: MockModel) => async (ctx: ActionCtx, ids: Ids) => {
+    const r = await chat.streamText(
+      ctx,
+      { threadId: ids.threadId },
+      {
+        ...turnOf(ids),
+        model,
+        stopWhen: [hasSuccessfulToolCall("boom"), stepCountIs(3)],
+        onStepEnd: (step) => {
+          seen.push(step.content.map((part) => part.type));
+        },
+      },
+      deltas,
+    );
+    await r.consumeStream();
+  };
+  const again = scripted("Sorry, boom is down.");
+  job.push(
+    run(
+      scripted(toolStep([{ id: "b1", tool: "boom" }]), new Error("overloaded")),
+    ),
+    async (ctx, ids) => {
+      seen.length = 0;
+      await run(again)(ctx, ids);
+    },
+  );
+  const s = await sent(custom);
+  await s.drain();
+  const retried = await s.retry();
+  await s.drain();
+  const prompt = (
+    again as unknown as {
+      doStreamCalls: { prompt: { role: string; content: unknown }[] }[];
+    }
+  ).doStreamCalls[0]?.prompt;
+  expect({
+    retried,
+    seen,
+    ran,
+    sent: prompt
+      ?.filter((message) => message.role === "tool")
+      .flatMap((message) => message.content as { output: unknown }[])
+      .map((part) => part.output),
+    last: (await s.rows()).at(-1),
+  }).toEqual({
+    retried: true,
+    seen: [["tool-call", "tool-error"], ["text"]],
+    ran: ["boom"],
+    sent: [{ type: "error-text", value: "Error: boom failed" }],
+    last: ["assistant", "success", "Sorry, boom is down."],
   });
 });
 
@@ -2147,6 +2203,69 @@ test("a step ending in a client tool's call answers the turn; addToolOutput with
     last: ["assistant", "success", "Thanks."],
     request: [["user:Go.", "assistant:c1", "tool:c1"]],
   });
+});
+
+test("a toolApproval that asks approval for a client tool's call fails the generation, which saves no request nothing could answer", async () => {
+  const t = createTest();
+  const policies = [
+    { ask: "user-approval" as const },
+    () => "user-approval" as const,
+  ];
+  const outcomes = [];
+  for (const toolApproval of policies) {
+    const threadId = await t.mutation((ctx) =>
+      createThread(ctx, components.agent, {}),
+    );
+    const outcome = await t.action((ctx) =>
+      chat
+        .generateText(
+          ctx,
+          { threadId },
+          {
+            prompt: "Ask.",
+            model: mockModel({
+              contentSteps: [
+                [
+                  {
+                    type: "tool-call",
+                    toolCallId: "k1",
+                    toolName: "ask",
+                    input: "{}",
+                  },
+                ],
+              ],
+            }),
+            toolApproval,
+          },
+        )
+        .then(
+          () => "answered",
+          (error: unknown) => String(error),
+        ),
+    );
+    const docs = (
+      await t.query((ctx) =>
+        ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+          threadId,
+          order: "asc",
+        }),
+      )
+    ).page as MessageDoc[];
+    outcomes.push({
+      outcome,
+      rows: docs.map((doc) => [doc.message?.role, doc.status]),
+    });
+  }
+  const refused = {
+    outcome: expect.stringContaining(
+      "The tool ask has no execute, so a call to it can't wait for approval",
+    ),
+    rows: [
+      ["user", "success"],
+      ["assistant", "failed"],
+    ],
+  };
+  expect(outcomes).toEqual([refused, refused]);
 });
 
 test("a turn's continuations run as its send's userId: an approval's, and a new turn at a client tool's output", async () => {

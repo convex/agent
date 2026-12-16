@@ -32,6 +32,7 @@ const refund: LanguageModelV4StreamPart[] = [
   { type: "finish", finishReason: { unified: "tool-calls", raw: "" }, usage },
 ];
 let steps: (LanguageModelV4StreamPart[] | Error)[] = [];
+let effects: string[] = [];
 let reports: OnSaveMessagesArgs[] = [];
 let otherReports: OnSaveMessagesArgs[] = [];
 const endings = (from = reports) =>
@@ -63,7 +64,10 @@ const options = {
     refund: createTool({
       inputSchema: z.object({}),
       needsApproval: true,
-      execute: async () => "refunded",
+      execute: async () => {
+        effects.push("refund");
+        return "refunded";
+      },
     }),
   },
 };
@@ -73,6 +77,21 @@ const heard = new Agent(component, {
   onSaveMessages: makeFunctionReference<"mutation">("shop:hook") as never,
 });
 const quiet = new Agent(component, { ...options, name: "quiet" });
+const decided = new Agent(component, {
+  ...options,
+  name: "decided",
+  tools: {
+    ask: createTool({ inputSchema: z.object({}) }),
+    lookup: createTool({
+      inputSchema: z.object({}),
+      execute: async () => {
+        effects.push("lookup");
+        return "found";
+      },
+    }),
+  },
+  onSaveMessages: makeFunctionReference<"mutation">("shop:hook") as never,
+});
 const other = new Agent(component, {
   ...options,
   name: "other",
@@ -82,6 +101,10 @@ const { createTest } = app.defineModules({
   shop: {
     heard: heard.generateAction(),
     quiet: quiet.generateAction(),
+    approved: decided.generateAction({ toolApproval: () => "approved" }),
+    denied: decided.generateAction({
+      toolApproval: () => ({ type: "denied", reason: "No." }),
+    }),
     hook: app.internalMutation({
       args: vOnSaveMessagesArgs,
       handler: async (_ctx, args) => {
@@ -135,6 +158,7 @@ beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(console, "warn").mockImplementation(() => {});
   steps = [];
+  effects = [];
   reports = [];
   otherReports = [];
 });
@@ -143,7 +167,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function sent(agent = heard, name = agent.options.name!) {
+async function sent(agent: Agent = heard, name: string = agent.options.name!) {
   const t = createTest();
   const generate = job(name);
   const threadId = await t.mutation((ctx) => createThread(ctx, component, {}));
@@ -363,7 +387,7 @@ test("a job that died after its last save, before recording its return, ends its
   const restore = crashing();
   await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
   restore();
-  await s.drain();
+  // Not drained: `watchJob` would notice the dead job before the send does.
   const before = endings();
   steps.push(answer("Next."), answer("Hello."));
   const next = await s.send("Next?");
@@ -385,7 +409,7 @@ test("a job that died after a transient failure, before recording its return, ru
   const restore = crashing();
   await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
   restore();
-  await s.drain();
+  // Not drained: `watchJob` would notice the dead job before the send does.
   const before = endings();
   steps.push(answer("Next."), answer("Hello."));
   const next = await s.send("Next?");
@@ -403,14 +427,63 @@ test("a job that died after a transient failure, before recording its return, ru
   });
 });
 
+test("a job that died after a transient failure, before recording its return, runs again by itself when its job is checked", async () => {
+  const s = await sent();
+  steps.push(new Error("socket hang up"));
+  const restore = crashing();
+  await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
+  restore();
+  const before = endings();
+  steps.push(answer("Hello."));
+  // No send follows: `watchJob` reads the job's failed state 10 seconds
+  // after it was due, and the turn runs again.
+  await s.drain();
+  expect({ before, after: endings().map((e) => e.outcome) }).toEqual({
+    before: [],
+    after: ["answered"],
+  });
+});
+
+test("a job still queued an hour after it was due is checked once it runs, and its crash runs again", async () => {
+  const held: (() => void)[] = [];
+  // The scheduler is backed up: what the send queues to start at once, its
+  // job included, stays pending past its due time.
+  const later = globalThis.setTimeout;
+  const backedUp = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    start: () => void,
+    ms: number,
+  ) => {
+    if (ms > 0) return later(start, ms);
+    held.push(start);
+    return 0;
+  }) as typeof setTimeout);
+  const s = await sent();
+  backedUp.mockRestore();
+  for (let i = 0; i < 75; i++) await vi.advanceTimersByTimeAsync(60_000);
+  steps.push(new Error("socket hang up"), answer("Hello."));
+  const restore = crashing();
+  held.forEach((start) => start());
+  await s.t.finishInProgressScheduledFunctions();
+  restore();
+  for (let i = 0; i < 12; i++) await vi.advanceTimersByTimeAsync(10_000);
+  expect(endings().map((e) => e.outcome)).toEqual(["answered"]);
+});
+
+test("a job that returned without recording its return ends its turn when its job is checked", async () => {
+  await sent(heard, "noop");
+  for (let i = 0; i < 6; i++) await vi.advanceTimersByTimeAsync(10_000);
+  expect(endings().map((e) => e.outcome)).toEqual(["failed"]);
+});
+
 test("a continuation's job that crashed before its begin runs again at the thread's next send", async () => {
   const s = await sent();
   steps.push(refund);
   await s.drain();
   const restore = crashing({ generations: ["begin"] });
   await s.decide(true);
-  await s.drain();
+  await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
   restore();
+  // Not drained: `watchJob` would notice the dead job before the send does.
   const before = endings();
   steps.push(answer("Next."), answer("Refunded."));
   const next = await s.send("Next?");
@@ -430,16 +503,19 @@ test("a continuation's job that crashed before its begin runs again at the threa
 
 test("a retry that finds the job succeeded reports to the retrying Agent's hook", async () => {
   const s = await sent(heard, "noop");
-  await s.drain();
+  // Not drained: `watchJob` would end the turn before the retry does.
+  await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
   const retried = await s.t.mutation((ctx) =>
     other.retryGeneration(ctx, { threadId: s.threadId }),
   );
   await s.drain();
+  // The run the retry started returns without recording too, and its check
+  // ends it.
   expect({
     retried,
-    turns: endings(),
+    turns: endings().map((e) => e.outcome),
     retrier: endings(otherReports).map((e) => e.outcome),
-  }).toEqual({ retried: true, turns: [], retrier: ["failed"] });
+  }).toEqual({ retried: true, turns: ["failed"], retrier: ["failed"] });
 });
 
 test("deleting a failed reply during its automatic retry delay ends the turn deleted, and nothing runs again", async () => {
@@ -476,5 +552,86 @@ test("deleting a failed reply during its automatic retry delay ends the turn del
     ],
     unused: 1,
     replies: [],
+  });
+});
+
+const call = (toolName: string): LanguageModelV4StreamPart[] => [
+  { type: "stream-start", warnings: [] },
+  { type: "tool-call", toolCallId: "c1", toolName, input: "{}" },
+  { type: "finish", finishReason: { unified: "tool-calls", raw: "" }, usage },
+];
+
+test.each([
+  ["approved", ["lookup"]],
+  ["denied", []],
+])(
+  "a turn whose last step's call a policy %s reports answered",
+  async (name, ran) => {
+    const s = await sent(decided, name);
+    steps.push(call("lookup"));
+    await s.drain();
+    const afterJob = endings().map((e) => e.outcome);
+    steps.push(answer("Next."));
+    await s.send("Next.");
+    await s.drain();
+    expect({
+      effects,
+      afterJob,
+      outcomes: endings().map((e) => e.outcome),
+    }).toEqual({
+      effects: ran,
+      afterJob: ["answered"],
+      outcomes: ["answered", "answered"],
+    });
+  },
+);
+
+test("a client tool's call a policy approved takes its output, which starts the next turn", async () => {
+  const s = await sent(decided, "approved");
+  steps.push(call("ask"));
+  await s.drain();
+  const afterJob = endings().map((e) => e.outcome);
+  steps.push(answer("Thanks."));
+  await s.t.mutation((ctx) =>
+    decided.addToolOutput(ctx, {
+      threadId: s.threadId,
+      tool: "ask",
+      toolCallId: "c1",
+      output: "yes",
+      generate: job("approved"),
+    }),
+  );
+  await s.drain();
+  expect({ afterJob, outcomes: endings().map((e) => e.outcome) }).toEqual({
+    afterJob: ["answered"],
+    outcomes: ["answered", "answered"],
+  });
+});
+
+test("a failed step's approval request can't be decided, and its turn runs again", async () => {
+  const s = await sent();
+  steps.push([
+    { type: "stream-start", warnings: [] },
+    { type: "tool-call", toolCallId: "r1", toolName: "refund", input: "{}" },
+    { type: "error", error: new Error("overloaded") },
+  ]);
+  await s.t.finishAllScheduledFunctions(() => vi.advanceTimersByTime(1));
+  const refused = await s.decide(true).then(
+    () => "accepted",
+    (e: Error) => e.message,
+  );
+  steps.push(refund);
+  await s.drain();
+  steps.push(answer("Refunded."));
+  await s.decide(true);
+  await s.drain();
+  expect({
+    refused,
+    effects,
+    endings: endings().map((e) => [e.promptMessageId, e.outcome]),
+  }).toEqual({
+    refused: expect.stringContaining("is in a failed step"),
+    effects: ["refund"],
+    endings: [[s.promptMessageId, "answered"]],
   });
 });

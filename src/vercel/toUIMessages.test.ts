@@ -1,7 +1,9 @@
 import { assert } from "convex-helpers";
 import { describe, expect, it } from "vitest";
-import { toUIMessages } from "./UIMessages.js";
+import { isToolUIPart } from "ai";
+import { combineUIMessages, toUIMessages } from "./UIMessages.js";
 import type { MessageDoc } from "../validators.js";
+import type { UIMessage } from "./UIMessages.js";
 import { projectPersistedUIMessageChunks } from "../streaming/materializePersistedUIMessageChunks.js";
 
 // Helper to create a base message doc
@@ -1391,6 +1393,145 @@ describe("toUIMessages", () => {
         approved: false,
         reason: "Tool execution was denied by the user",
       });
+    });
+
+    it("pairs a reused tool call id with its own call, whole or split into pages", () => {
+      const row = (
+        stepOrder: number,
+        role: "assistant" | "tool",
+        content: unknown[],
+      ) =>
+        baseMessageDoc({
+          _id: `msg${stepOrder}`,
+          order: 1,
+          stepOrder,
+          tool: true,
+          message: { role, content } as MessageDoc["message"],
+        });
+      const call = (toolName: string, input: unknown) => ({
+        type: "tool-call",
+        toolCallId: "call_0",
+        toolName,
+        input,
+        args: input,
+      });
+      const result = (toolName: string, value: string) => ({
+        type: "tool-result",
+        toolCallId: "call_0",
+        toolName,
+        output: { type: "text", value },
+      });
+      const request = (approvalId: string) => ({
+        type: "tool-approval-request",
+        approvalId,
+        toolCallId: "call_0",
+      });
+      const decision = (approvalId: string, approved: boolean) => ({
+        type: "tool-approval-response",
+        approvalId,
+        approved,
+        reason: `reason ${approvalId}`,
+      });
+      const rows = [
+        row(1, "assistant", [call("lookup", {})]),
+        row(2, "tool", [result("lookup", "found")]),
+        row(3, "assistant", [call("place", { item: "a" }), request("a1")]),
+        row(4, "tool", [
+          decision("a1", false),
+          {
+            type: "tool-result",
+            toolCallId: "call_0",
+            toolName: "place",
+            output: { type: "execution-denied", reason: "reason a1" },
+          },
+        ]),
+        row(5, "assistant", [call("place", { item: "b" }), request("a2")]),
+        row(6, "tool", [decision("a2", true), result("place", "placed b")]),
+        row(7, "assistant", [call("place", { item: "c" }), request("a3")]),
+        // A provider-executed call saved with its result before its decision.
+        row(8, "assistant", [
+          call("search", {}),
+          request("a4"),
+          result("search", "searched"),
+        ]),
+        row(9, "tool", [decision("a4", false)]),
+        row(10, "assistant", [call("place", { item: "d" })]),
+        row(11, "assistant", [request("a5")]),
+        row(12, "tool", [decision("a5", true)]),
+      ];
+      const shown = (messages: UIMessage[]) =>
+        messages.flatMap((m) =>
+          m.parts.filter(isToolUIPart).map((p) => ({
+            type: p.type,
+            toolCallId: p.toolCallId,
+            state: p.state,
+            input: p.input,
+            output: p.output,
+            approval: p.approval && {
+              id: p.approval.id,
+              approved: p.approval.approved,
+              reason: p.approval.reason,
+            },
+          })),
+        );
+      const whole = toUIMessages(rows);
+      expect(shown(whole)).toEqual([
+        {
+          type: "tool-lookup",
+          toolCallId: "call_0",
+          state: "output-available",
+          input: {},
+          output: "found",
+          approval: undefined,
+        },
+        {
+          type: "tool-place",
+          toolCallId: "call_0",
+          state: "output-denied",
+          input: { item: "a" },
+          output: undefined,
+          approval: { id: "a1", approved: false, reason: "reason a1" },
+        },
+        {
+          type: "tool-place",
+          toolCallId: "call_0",
+          state: "output-available",
+          input: { item: "b" },
+          output: "placed b",
+          approval: { id: "a2", approved: true, reason: "reason a2" },
+        },
+        {
+          type: "tool-place",
+          toolCallId: "call_0",
+          state: "approval-requested",
+          input: { item: "c" },
+          output: undefined,
+          approval: { id: "a3", approved: undefined, reason: undefined },
+        },
+        {
+          type: "tool-search",
+          toolCallId: "call_0",
+          state: "output-available",
+          input: {},
+          output: "searched",
+          approval: { id: "a4", approved: false, reason: "reason a4" },
+        },
+        {
+          type: "tool-place",
+          toolCallId: "call_0",
+          state: "approval-responded",
+          input: { item: "d" },
+          output: undefined,
+          approval: { id: "a5", approved: true, reason: "reason a5" },
+        },
+      ]);
+      for (const size of [1, 2, 3, 4]) {
+        const pages = [];
+        for (let i = 0; i < rows.length; i += size) {
+          pages.push(...toUIMessages(rows.slice(i, i + size)));
+        }
+        expect(combineUIMessages(pages)).toEqual(whole);
+      }
     });
 
     it("handles full approval flow: request → approved → executed → output-available", () => {

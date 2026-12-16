@@ -18,7 +18,7 @@ import {
   query,
 } from "./_generated/server.js";
 import {
-  deleteMessage,
+  deleteMessages,
   deleteThreadOrder,
   reportSavedMessages,
   vOnSaveMessages,
@@ -356,7 +356,7 @@ async function deletePageForThreadIdHandler(
         q.eq("threadId", args.threadId),
       ),
   );
-  await Promise.all(messages.page.map((m) => deleteMessage(ctx, m)));
+  await deleteMessages(ctx, messages.page);
   await reportSavedMessages(
     ctx,
     args.onSaveMessages,
