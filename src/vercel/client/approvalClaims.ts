@@ -393,26 +393,24 @@ export function approvalClaims(
     );
   };
 
-  // A tool's output as `answerApprovals` takes it, in file storage if the
-  // claim's budget can't fit it. An output with no JSON text, such as
-  // one with a cycle, is not saved: a reuse reports the model's value.
+  // Undefined if the output has no JSON text, as with a cycle, or its upload
+  // fails. The tool has already run, so neither may stop its result being saved.
   const storeRawOutput = async (output: unknown, budget: InlineBudget) => {
-    let value: string;
     try {
-      value = toConvexJsonText(output);
-    } catch {
+      const rawOutput = await storeLargeToolOutput(
+        ctx,
+        component,
+        { type: "text", value: toConvexJsonText(output) },
+        budget,
+      );
+      return {
+        rawOutput,
+        fileIds: storedRefsOf(rawOutput).map((ref) => ref.fileId),
+      };
+    } catch (error) {
+      console.warn("Saving an approved call without its return value", error);
       return undefined;
     }
-    const rawOutput = await storeLargeToolOutput(
-      ctx,
-      component,
-      { type: "text", value },
-      budget,
-    );
-    return {
-      rawOutput,
-      fileIds: storedRefsOf(rawOutput).map((ref) => ref.fileId),
-    };
   };
 
   return {

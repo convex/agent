@@ -397,6 +397,33 @@ test.for([
   },
 );
 
+test("an approved call's result is saved when storing its large return value fails", async () => {
+  const { t, threadId, messageId, results, settled, continueAt } =
+    await approved(["book"], "placeDetailed");
+  const first = await settled(
+    t.action(async (ctx) => {
+      const storage = {
+        ...ctx.storage,
+        store: async () => {
+          throw new Error("Storage down.");
+        },
+      } as typeof ctx.storage;
+      await agent.generateText(
+        { ...ctx, storage },
+        { threadId },
+        { promptMessageId: messageId, model: textModel("Done.") },
+      );
+    }),
+  );
+  const retry = await settled(continueAt(messageId));
+  expect({ first, retry, saved: outputs(await results()) }).toEqual({
+    first: "ok",
+    retry: "ok",
+    saved: placedBook,
+  });
+  expect(placed).toEqual(["book"]);
+});
+
 test("six approved 200 KB results answered in one decision keep its row under a document's 1 MiB", async () => {
   const items = ["book", "lamp", "desk", "sofa", "vase", "door"];
   const { continueAt, messageId, docs, results } = await approved(
