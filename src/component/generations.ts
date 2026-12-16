@@ -1591,7 +1591,8 @@ async function recordAt(
 
 /**
  * What a call's mutation returned, if it ran, wherever it was recorded: a
- * retry replays it for a call whose tool it no longer has.
+ * retry replays it for a call whose tool it no longer has. `tookKey`: the call
+ * only took its idempotencyKey, so it may have acted outside Convex.
  */
 export const recordedOutput = mutation({
   args: vCallAt,
