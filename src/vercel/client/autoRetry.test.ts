@@ -145,6 +145,21 @@ const chat = new Agent(components.agent, {
         return { type: "text", value: "charged" };
       },
     }),
+    limitedCharge: createTool({
+      inputSchema: z.object({ amount: z.number() }),
+      needsApproval: async () => charges.length > 0,
+      execute: async (_ctx, { amount }, { idempotencyKey }) => {
+        charges.push([await idempotencyKey(), amount]);
+        return "charged";
+      },
+      toModelOutput: () => {
+        if (cutAfterCharge) {
+          cutAfterCharge = false;
+          throw new Error("cut off");
+        }
+        return { type: "text", value: "charged" };
+      },
+    }),
     approvedCharge: createTool({
       inputSchema: z.object({ amount: z.number() }),
       needsApproval: true,
@@ -1022,6 +1037,24 @@ test("a retry runs the charge its crashed step started with the same key and inp
   steps.push(next, next);
   expect(await s.retry()).toBe(true);
   await s.drain();
+  expect(charges).toEqual([
+    [expect.any(String), 5],
+    [charges[0][0], 5],
+  ]);
+});
+
+test("a retry never asks approval for a charge its crashed step started", async () => {
+  const s = await sent();
+  cutAfterCharge = true;
+  steps.push(call("limitedCharge", { amount: 5 }));
+  const restore = crashing();
+  await s.now();
+  restore();
+  await s.drain();
+  steps.push(answer("Paid."));
+  expect(await s.retry()).toBe(true);
+  await s.drain();
+  expect((await s.replies()).at(-1)).toEqual(["success", "Paid."]);
   expect(charges).toEqual([
     [expect.any(String), 5],
     [charges[0][0], 5],

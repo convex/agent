@@ -1591,20 +1591,29 @@ async function recordAt(
 
 /**
  * What a call's mutation returned, if it ran, wherever it was recorded: a
- * retry replays it for a call whose tool it no longer has.
+ * retry replays it for a call whose tool it no longer has. `tookKey`: the call
+ * only took its idempotencyKey, so it may have acted outside Convex.
  */
 export const recordedOutput = mutation({
   args: vCallAt,
-  returns: v.union(v.null(), v.object({ output: v.any() })),
+  returns: v.union(
+    v.null(),
+    v.object({ output: v.any() }),
+    v.object({ tookKey: v.literal(true) }),
+  ),
   handler: async (ctx, args) => {
     const at = await recordAt(ctx, args);
     switch (at.kind) {
       case "keyed": {
-        const record = await ctx.db
-          .query("records")
-          .withIndex("key", (q) => q.eq("key", at.key))
-          .first();
-        return record && { output: await outputOfRecord(ctx, record) };
+        const recordAtKey = (key: string) =>
+          ctx.db
+            .query("records")
+            .withIndex("key", (q) => q.eq("key", key))
+            .first();
+        const record = await recordAtKey(at.key);
+        if (record) return { output: await outputOfRecord(ctx, record) };
+        const tookKey = await recordAtKey(`key:${at.key}`);
+        return tookKey && { tookKey: true as const };
       }
       case "claimed":
       case "refused":
