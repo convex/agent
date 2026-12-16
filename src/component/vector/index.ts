@@ -141,8 +141,11 @@ export async function insertVector(
 /** A message can name a vector `deleteBatch` already removed. */
 export async function deleteVector(ctx: MutationCtx, id: VectorTableId) {
   const { tableName } = getVectorIdInfo(ctx, id);
-  if (await ctx.db.get(tableName, id)) {
+  try {
     await ctx.db.delete(tableName, id);
+  } catch (error) {
+    // Checking first would count the vector's size twice against the read limit.
+    if (await ctx.db.get(tableName, id)) throw error;
   }
 }
 
