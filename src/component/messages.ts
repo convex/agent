@@ -39,7 +39,7 @@ import {
   type QueryCtx,
 } from "./_generated/server.js";
 import { schema, v, vFailureKind, vRawOutput } from "./schema.js";
-import { insertVector, searchVectors } from "./vector/index.js";
+import { deleteVector, insertVector, searchVectors } from "./vector/index.js";
 import {
   getVectorIdInfo,
   validateVectorDimension,
@@ -276,8 +276,7 @@ export async function deleteMessages(
   for (const message of messages) {
     await ctx.db.delete("messages", message._id);
     if (message.embeddingId) {
-      const { tableName } = getVectorIdInfo(ctx, message.embeddingId);
-      await ctx.db.delete(tableName, message.embeddingId);
+      await deleteVector(ctx, message.embeddingId);
     }
   }
   await changeRefcounts(
@@ -415,7 +414,7 @@ export async function writeMessage(
     (next.status ?? stored.status) === "failed" ? undefined : named;
   for (const id of new Set([stored.embeddingId, named])) {
     if (id && id !== embeddingId) {
-      await ctx.db.delete(getVectorIdInfo(ctx, id).tableName, id);
+      await deleteVector(ctx, id);
     }
   }
   if (write === "replace") {
@@ -2319,14 +2318,17 @@ export const cloneMessageBatch = internalMutation({
         if (m.embeddingId && m.status !== "pending") {
           const { tableName } = getVectorIdInfo(ctx, m.embeddingId);
           const vector = await ctx.db.get(tableName, m.embeddingId);
-          assert(vector, `Vector ${m.embeddingId} not found`);
-          const dimension = vector.vector.length;
-          validateVectorDimension(dimension);
-          embeddingId = await insertVector(ctx, dimension, {
-            ...pick(vector, ["model", "table", "vector"]),
-            userId: args.copyUserIdForVectorSearch ? vector.userId : undefined,
-            threadId: args.targetThreadId,
-          });
+          if (vector) {
+            const dimension = vector.vector.length;
+            validateVectorDimension(dimension);
+            embeddingId = await insertVector(ctx, dimension, {
+              ...pick(vector, ["model", "table", "vector"]),
+              userId: args.copyUserIdForVectorSearch
+                ? vector.userId
+                : undefined,
+              threadId: args.targetThreadId,
+            });
+          }
         }
         // parentMessageId would point into the source thread, and
         // remapping needs the parent copied first, which descending batches

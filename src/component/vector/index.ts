@@ -13,6 +13,7 @@ import {
   getVectorIdInfo,
   getVectorTableName,
   type VectorDimension,
+  type VectorTableId,
   vEmbeddingsWithoutDenormalizedFields,
   vVectorDimension,
   vVectorId,
@@ -104,18 +105,22 @@ export const insertBatch = mutation({
   },
   returns: v.array(vVectorId),
   handler: async (ctx, args) => {
-    return Promise.all(
-      args.vectors.map(async ({ messageId, ...v }) => {
-        const embeddingId = await insertVector(ctx, args.vectorDimension, v);
-        if (messageId) {
-          // Only the vector link, which an ended reply's fill drops with the
-          // vector (addMessagesHandler), so the fill mark stays.
-          // eslint-disable-next-line no-restricted-syntax
-          await ctx.db.patch("messages", messageId, { embeddingId });
+    const ids: VectorTableId[] = [];
+    for (const { messageId, ...v } of args.vectors) {
+      const embeddingId = await insertVector(ctx, args.vectorDimension, v);
+      if (messageId) {
+        const message = await ctx.db.get("messages", messageId);
+        if (message?.embeddingId) {
+          await deleteVector(ctx, message.embeddingId);
         }
-        return embeddingId;
-      }),
-    );
+        // Only the vector link, which an ended reply's fill drops with the
+        // vector (addMessagesHandler), so the fill mark stays.
+        // eslint-disable-next-line no-restricted-syntax
+        await ctx.db.patch("messages", messageId, { embeddingId });
+      }
+      ids.push(embeddingId);
+    }
+    return ids;
   },
 });
 
@@ -131,6 +136,17 @@ export async function insertVector(
       ? [v.model, v.table, v.threadId]
       : undefined,
   });
+}
+
+/** A message can name a vector `deleteBatch` already removed. */
+export async function deleteVector(ctx: MutationCtx, id: VectorTableId) {
+  const { tableName } = getVectorIdInfo(ctx, id);
+  try {
+    await ctx.db.delete(tableName, id);
+  } catch (error) {
+    // Checking first would count the vector's size twice against the read limit.
+    if (await ctx.db.get(tableName, id)) throw error;
+  }
 }
 
 export function searchVectors(
@@ -200,11 +216,8 @@ export const deleteBatch = mutation({
   },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await Promise.all(
-      args.ids.map((id) => {
-        const { tableName } = getVectorIdInfo(ctx, id);
-        return ctx.db.delete(tableName, id);
-      }),
-    );
+    for (const id of args.ids) {
+      await deleteVector(ctx, id);
+    }
   },
 });

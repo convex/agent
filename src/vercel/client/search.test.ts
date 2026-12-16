@@ -17,6 +17,7 @@ import type { Message, MessageDoc } from "../../validators.js";
 import type { ActionCtx, QueryCtx } from "./types.js";
 import {
   embedMany,
+  embedMessages,
   fetchContextWithPrompt,
   fetchContextMessages,
   filterOutOrphanedToolMessages,
@@ -138,6 +139,29 @@ describe("search.ts", () => {
         }),
       );
     });
+  });
+
+  it("embedMessages gives each message its own vector past a blank one", async () => {
+    const embedded = await embedMessages(
+      ctx,
+      {
+        userId: undefined,
+        threadId: undefined,
+        embeddingModel: new MockEmbeddingModelV4({
+          doEmbed: async ({ values }) => ({
+            embeddings: values.map((text) => Array(128).fill(text.length)),
+            warnings: [],
+          }),
+        }),
+      },
+      ["\n", "hi", "hello"].map((content) => ({ role: "user", content })),
+    );
+    expect(embedded?.vectors.map((vector) => vector?.[0])).toEqual([
+      undefined,
+      2,
+      5,
+    ]);
+    expect(embedded?.vectors[0]).toBeNull();
   });
 
   describe("getPromptArray", () => {
