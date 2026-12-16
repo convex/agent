@@ -1092,6 +1092,7 @@ export async function startTurnGeneration<
           decisions,
           savedCalls,
           onSaveMessages,
+          appTools: args.tools,
         })
       : undefined;
   const wrapped = wrapTools(toolCtx, generation, args.tools);

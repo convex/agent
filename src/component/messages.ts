@@ -38,7 +38,7 @@ import {
   query,
   type QueryCtx,
 } from "./_generated/server.js";
-import { schema, v, vFailureKind } from "./schema.js";
+import { schema, v, vFailureKind, vRawOutput } from "./schema.js";
 import { insertVector, searchVectors } from "./vector/index.js";
 import {
   getVectorIdInfo,
@@ -2044,7 +2044,11 @@ const vClaimTool = v.union(v.literal("execute"), v.literal("mutation"));
 const vClaim = v.union(
   // keyed: its run is recorded under its claim's key, the request's step.
   v.object({ kind: v.literal("run"), keyed: v.boolean() }),
-  v.object({ kind: v.literal("result"), part: vToolResultPart }),
+  v.object({
+    kind: v.literal("result"),
+    part: vToolResultPart,
+    rawOutput: v.optional(vRawOutput),
+  }),
   v.object({ kind: v.literal("refused") }),
 );
 
@@ -2082,7 +2086,11 @@ export const claimApproval = mutation({
         part.type === "tool-result" && part.toolCallId === args.toolCallId,
     );
     if (result?.type === "tool-result") {
-      return { kind: "result" as const, part: result };
+      return {
+        kind: "result" as const,
+        part: result,
+        rawOutput: claim?.rawOutput,
+      };
     }
     // Claimed, with no result: a mutation tool's call recorded under its
     // claim's key passes to this generation. Its earlier claimer's run is
@@ -2129,6 +2137,8 @@ export const answerApprovals = mutation({
         approvalId: v.string(),
         messageId: v.id("messages"),
         part: vToolResultPart,
+        rawOutput: v.optional(vRawOutput),
+        // Includes rawOutput's file, which the decision row owns too.
         fileIds: v.optional(v.array(v.id("files"))),
         // The kind of tool the generation claimed the call as.
         tool: v.optional(vClaimTool),
@@ -2148,7 +2158,8 @@ export const answerApprovals = mutation({
         changed: boolean;
       }
     >();
-    for (const { approvalId, messageId, part, fileIds, tool } of args.results) {
+    for (const result of args.results) {
+      const { approvalId, messageId, part, rawOutput, fileIds, tool } = result;
       const decision = await decisionRow(
         ctx,
         args.threadId,
@@ -2184,6 +2195,9 @@ export const answerApprovals = mutation({
           : row.content.map((p, i) => (i === at ? part : p));
       row.fileIds = [...new Set([...row.fileIds, ...(fileIds ?? [])])];
       row.changed = true;
+      if (claim && byClaimant) {
+        await ctx.db.patch("approvalClaims", claim._id, { rawOutput });
+      }
     }
     const updated: SavedMessage[] = [];
     const ownership: FileOwnership[] = [];
@@ -2378,7 +2392,7 @@ async function copyApprovalClaims(
     if (claim?.messageId !== source._id) continue;
     if (await approvalClaim(ctx, targetThreadId, part.approvalId)) continue;
     await ctx.db.insert("approvalClaims", {
-      ...pick(claim, ["approvalId", "generationId", "tool"]),
+      ...pick(claim, ["approvalId", "generationId", "tool", "rawOutput"]),
       threadId: targetThreadId,
       messageId: copyId,
     });
