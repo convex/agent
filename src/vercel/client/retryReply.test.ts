@@ -191,6 +191,31 @@ test("streamText returns a finished reply too, with saved deltas and generateTex
   expect(await s.rows()).toHaveLength(2);
 });
 
+test("streamText returning a finished reply leaves no stream open", async () => {
+  const s = await setup(text("First"));
+  const stream = () =>
+    s.run(async (ctx) => {
+      const result = await s.agent.streamText(
+        ctx,
+        { threadId: s.threadId },
+        {
+          ...s.at,
+          // Delays prepareStep past the AI SDK's `start` part, as in Convex's
+          // runtime.
+          onStart: () => new Promise((resolve) => setTimeout(resolve)),
+        },
+        { saveStreamDeltas: true },
+      );
+      await result.consumeStream();
+    });
+  await stream();
+  await stream();
+  const open = await s.run((ctx) =>
+    listStreams(ctx, components.agent, { threadId: s.threadId }),
+  );
+  expect(open).toEqual([]);
+});
+
 test("generateObject returns its finished object, and a text call at the prompt gets its own reply", async () => {
   const s = await setup(text('{"n":1}'), text("Words"));
   const object = () =>

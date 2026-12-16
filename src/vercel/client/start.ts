@@ -1604,7 +1604,8 @@ export async function startTurnGeneration<
       await report(toSave);
       if (stoppedBy !== undefined) throw failure!.error;
     },
-    replayed: (stepNumber) => !!steps[stepNumber]?.replayed,
+    // The AI SDK's `start` part comes before prepareStep fills `steps`.
+    replayed: (stepNumber) => !!resume?.done || !!steps[stepNumber]?.replayed,
     savedApproval,
   };
 }
