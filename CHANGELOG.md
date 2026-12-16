@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.14
+
+### Patch Changes
+
+- An approval continuation that reuses a result another one saved reports what
+  the tool returned as the call's output, where it reported the `toModelOutput`
+  value.
+
+  To do this, an approved call of a tool with `toModelOutput` saves what the
+  tool returned in a new optional `rawOutput` field on its `approvalClaims` row.
+  Once any row has that field, downgrading to an earlier version fails schema
+  validation until those rows are deleted or have `rawOutput` removed.
+
+- An app that sets `noUncheckedIndexedAccess` or
+  `noPropertyAccessFromIndexSignature` can import `@convex-dev/agent/test`
+  again. In 0.7.12 and 0.7.13 its typecheck failed inside the package, for
+  example with "Argument of type 'T | undefined' is not assignable to parameter
+  of type 'T'" in `src/streaming/toolJson.ts`.
+  ([#687](https://github.com/convex/agent/issues/687))
+
 ## 0.7.13
 
 ### Patch Changes
