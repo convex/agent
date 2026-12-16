@@ -597,11 +597,13 @@ async function recordOf(
   switch (at.kind) {
     case "caller":
       return null;
-    case "component":
-      return ctx.runMutation(
+    case "component": {
+      const record = await ctx.runMutation(
         generation.component.generations.recordedOutput,
         at.args,
       );
+      return record !== null && "output" in record ? record : null;
+    }
   }
 }
 
@@ -664,6 +666,8 @@ type CallReplay =
   | { kind: "awaitingOutput" }
   /** The open step's call whose mutation committed: what it returned. */
   | { kind: "recorded"; output: unknown }
+  /** Asking would repeat its effect: an approved call gets another key. */
+  | { kind: "tookKey" }
   /**
    * An approved call, run under its claim: its claim holds what an earlier
    * attempt's mutation recorded, if one committed.
@@ -689,10 +693,10 @@ export function callReplay(replay: StepReplay, toolCallId: string): CallReplay {
     }
     case "open": {
       const record = replay.recorded.get(toolCallId);
-      if (record !== undefined) {
-        return { kind: "recorded", output: record.output };
-      }
-      return { kind: "none" };
+      if (record === undefined) return { kind: "none" };
+      return "output" in record
+        ? { kind: "recorded", output: record.output }
+        : { kind: "tookKey" };
     }
     case "live":
       return { kind: "none" };
@@ -710,6 +714,7 @@ export function replayedExecution(replay: CallReplay): ReplayedExecution {
     case "none":
     case "awaitingOutput":
     case "claimed":
+    case "tookKey":
       return { kind: "run" };
     case "recorded":
       return { kind: "return", output: replay.output };
@@ -976,6 +981,7 @@ function unavailable(name: string, replay: CallReplay): Error {
     case "deleted":
     case "awaitingApproval":
     case "recorded":
+    case "tookKey":
     case "claimed":
       return new Error(`The tool ${name} is no longer available`);
   }
@@ -996,6 +1002,7 @@ function answersWithoutClient(replay: CallReplay): boolean {
     case "deleted":
     case "awaitingApproval":
     case "awaitingOutput":
+    case "tookKey":
     case "none":
       return false;
   }
@@ -1059,6 +1066,7 @@ export function replayedToolApproval(
         return { type: "not-applicable" };
       case "deleted":
       case "recorded":
+      case "tookKey":
         return { type: "not-applicable" };
       case "awaitingApproval":
         return { type: "user-approval" };

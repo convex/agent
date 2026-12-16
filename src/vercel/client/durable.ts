@@ -194,8 +194,10 @@ export type SavedStep = {
   awaitingOutput: Set<string>;
 };
 
-/** What the open step's mutations returned for its committed calls, by call. */
-export type RecordedOutputs = Map<string, { output: unknown }>;
+export type RecordedOutputs = Map<
+  string,
+  { output: unknown } | { tookKey: true }
+>;
 
 /** What the running step has from an earlier attempt of its generation. */
 export type StepReplay =

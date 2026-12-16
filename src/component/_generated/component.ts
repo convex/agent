@@ -960,7 +960,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           toolCallId: string;
           turn?: string;
         },
-        null | { output: any },
+        null | { output: any } | { tookKey: true },
         Name
       >;
       returned: FunctionReference<
