@@ -14,7 +14,6 @@ import {
   vStreamSaved,
 } from "../validators.js";
 import { typedV } from "convex-helpers/validators";
-import { vStoredEncoding } from "../streaming/storedToolValue.js";
 import vectorTables, { vVectorId } from "./vector/tables.js";
 
 // A turn generation's failure: a transient one runs the job again by itself, a
@@ -352,7 +351,10 @@ export const schema = defineSchema({
     output: v.any(),
     // Set when the output is kept in file storage, and `output` is null.
     storedOutput: v.optional(
-      v.object({ storageId: v.id("_storage"), encoding: vStoredEncoding }),
+      v.object({
+        storageId: v.id("_storage"),
+        encoding: v.union(v.literal("text"), v.literal("convex")),
+      }),
     ),
     // The step's model content as far as the client had read it.
     content: v.optional(v.any()),
